@@ -19,8 +19,8 @@ export default function EquityChart({ equityCurve = [], stats = {}, activePositi
   const plotH = Math.max(80, height - padT - padB);
 
   const isLight = theme === 'light';
-  const gridStroke = isLight ? '#e2e8f0' : '#1e293b';
-  const axisTextFill = isLight ? '#64748b' : '#94a3b8';
+  const gridStroke = isLight ? '#e2e8f0' : 'rgba(232, 200, 145, 0.10)';
+  const axisTextFill = isLight ? '#64748b' : '#8f8577';
 
   const { netLine, grossLine, netArea, zeroY, minV, maxV, coordPts } = useMemo(() => {
     const pts = [{ index: 0, net_pnl: 0, gross_pnl: 0, trade_pnl: 0, symbol: '初始基准' }, ...equityCurve];
@@ -172,7 +172,7 @@ export default function EquityChart({ equityCurve = [], stats = {}, activePositi
           {grossLine && (
             <polyline
               fill="none"
-              stroke="#94a3b8"
+              stroke={isLight ? '#94a3b8' : '#b8a484'}
               strokeWidth="1.5"
               strokeDasharray="4 3"
               points={grossLine}
@@ -182,7 +182,7 @@ export default function EquityChart({ equityCurve = [], stats = {}, activePositi
           {netLine && (
             <polyline
               fill="none"
-              stroke="#10b981"
+              stroke={isLight ? '#10b981' : '#34d399'}
               strokeWidth="2.4"
               strokeLinejoin="round"
               strokeLinecap="round"
@@ -201,7 +201,14 @@ export default function EquityChart({ equityCurve = [], stats = {}, activePositi
                 strokeDasharray="2 2"
                 strokeWidth="1"
               />
-              <circle cx={activePt.x} cy={activePt.yn} r="4" fill="#10b981" stroke="#fff" strokeWidth="1.2" />
+              <circle
+                cx={activePt.x}
+                cy={activePt.yn}
+                r="4"
+                fill={isLight ? '#10b981' : '#34d399'}
+                stroke={isLight ? '#fff' : '#f4ede2'}
+                strokeWidth="1.2"
+              />
             </g>
           )}
           </svg>

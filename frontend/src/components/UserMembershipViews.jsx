@@ -184,7 +184,7 @@ export function AuthModal({
           <button
             type="button"
             onClick={() => setMode('login')}
-            className={`py-2 rounded-xl transition ${mode === 'login' ? 'bg-white dark:bg-slate-800 text-main shadow-sm' : 'text-dim hover:text-main'
+            className={`py-2 rounded-xl transition ${mode === 'login' ? 'bg-white dark:bg-[#1d2027] text-main shadow-sm dark:border dark:border-[#d8b170]/30' : 'text-dim hover:text-main'
               }`}
           >
             账号登录
@@ -192,7 +192,7 @@ export function AuthModal({
           <button
             type="button"
             onClick={() => setMode('register')}
-            className={`py-2 rounded-xl transition ${mode === 'register' ? 'bg-white dark:bg-slate-800 text-main shadow-sm' : 'text-dim hover:text-main'
+            className={`py-2 rounded-xl transition ${mode === 'register' ? 'bg-white dark:bg-[#1d2027] text-main shadow-sm dark:border dark:border-[#d8b170]/30' : 'text-dim hover:text-main'
               }`}
           >
             免费注册账号
@@ -1083,7 +1083,7 @@ export function MembershipCenterView({
             <div
               key={plan.id}
               onClick={() => setSelectedPlan(plan)}
-              className={`surface-card p-5 sm:p-6 cursor-pointer transition flex flex-col justify-between relative ${isSelected ? 'ring-2 ring-slate-900 dark:ring-sky-400' : 'hover:opacity-95'
+              className={`surface-card p-5 sm:p-6 cursor-pointer transition flex flex-col justify-between relative ${isSelected ? 'ring-2 ring-slate-900 dark:ring-[#d8b170]/85 dark:shadow-[0_14px_34px_-10px_rgba(216,177,112,0.28)]' : 'hover:opacity-95'
                 }`}
             >
               <div>
@@ -1177,7 +1177,7 @@ export function MembershipCenterView({
               <button
                 type="button"
                 onClick={() => setSelectedChain('MULTI_EVM')}
-                className={`px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-semibold transition ${selectedChain === 'MULTI_EVM' ? 'btn-primary-pill' : 'bg-white dark:bg-slate-800 border border-line text-sub hover:text-main'
+                className={`px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-semibold transition ${selectedChain === 'MULTI_EVM' ? 'btn-primary-pill' : 'bg-white dark:bg-[#17191f] border border-line text-sub hover:text-main'
                   }`}
               >
                 全网络自动识别 (10链通用)
@@ -1187,7 +1187,7 @@ export function MembershipCenterView({
                   key={net}
                   type="button"
                   onClick={() => setSelectedChain(net)}
-                  className={`px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-medium transition ${selectedChain === net ? 'btn-primary-pill' : 'bg-white dark:bg-slate-800 border border-line text-sub hover:text-main'
+                  className={`px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-medium transition ${selectedChain === net ? 'btn-primary-pill' : 'bg-white dark:bg-[#17191f] border border-line text-sub hover:text-main'
                     }`}
                 >
                   {net}
@@ -1287,7 +1287,7 @@ export function MembershipCenterView({
                   </div>
 
                   {/* Countdown Progress Bar */}
-                  <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-[#1a1c22] overflow-hidden">
                     <div
                       className="h-full bg-emerald-500 transition-all duration-1000"
                       style={{ width: `${progressPct}%` }}
@@ -3016,7 +3016,7 @@ export function AdminSystemView({ currentUser, authToken, onCurrentUserRefresh, 
 
           {/* Grant / Modify VIP Inline Card */}
           {grantTarget && (
-            <div className="surface-card p-4 sm:p-6 ring-2 ring-slate-900 dark:ring-sky-400 flex flex-wrap items-center justify-between gap-3 sm:gap-4 text-xs">
+            <div className="surface-card p-4 sm:p-6 ring-2 ring-slate-900 dark:ring-[#d8b170]/85 flex flex-wrap items-center justify-between gap-3 sm:gap-4 text-xs">
               <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
                 <span className="font-bold text-sm text-main">
                   调整用户【{grantTarget.username}】会员资格：
@@ -3098,7 +3098,7 @@ export function AdminSystemView({ currentUser, authToken, onCurrentUserRefresh, 
 
           {/* Edit User / Reset Password Inline Card */}
           {editUserTarget && (
-            <div className="surface-card p-4 sm:p-6 ring-2 ring-slate-900 dark:ring-sky-400 space-y-4 text-xs">
+            <div className="surface-card p-4 sm:p-6 ring-2 ring-slate-900 dark:ring-[#d8b170]/85 space-y-4 text-xs">
               <div className="font-bold text-sm text-main">
                 编辑用户【{editUserTarget.username}】资料与重置密码
               </div>

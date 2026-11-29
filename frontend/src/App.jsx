@@ -3757,7 +3757,7 @@ export default function App() {
                                     ? 'bg-emerald-500'
                                     : jumpProgress >= 50
                                     ? 'bg-amber-500'
-                                    : 'bg-[#0f1419] dark:bg-sky-400'
+                                    : 'bg-[#0f1419] dark:bg-[#d8b170]'
                                 }`}
                                 style={{ width: `${Math.max(5, jumpProgress)}%` }}
                               />
@@ -4075,7 +4075,7 @@ export default function App() {
                       onClick={() => setSelectedSymbol(s.symbol)}
                       className={`w-[86vw] max-w-[335px] shrink-0 snap-start sm:w-auto sm:max-w-none surface-card interactive-card p-3.5 sm:p-5 lg:p-5 ${
                         isSelected
-                          ? 'ring-2 ring-[#0f1419] dark:ring-sky-400 shadow-[0_10px_28px_-8px_rgba(15,23,42,0.16)] dark:shadow-[0_12px_32px_-8px_rgba(56,189,248,0.22)]'
+                          ? 'ring-2 ring-[#0f1419] dark:ring-[#d8b170]/85 shadow-[0_10px_28px_-8px_rgba(15,23,42,0.16)] dark:shadow-[0_14px_36px_-8px_rgba(216,177,112,0.28)]'
                           : ''
                       }`}
                     >
@@ -4155,7 +4155,7 @@ export default function App() {
                             key={`${sm.strategyType}-${st.key}`}
                             className={`relative rounded-2xl px-2.5 sm:px-3 py-2.5 border transition-all flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2.5 min-w-0 ${
                               isCurrent
-                                ? 'bg-[#0f1419] dark:bg-sky-500/15 text-white dark:text-sky-100 border-[#0f1419] dark:border-sky-400/60 shadow-md -translate-y-0.5'
+                                ? 'bg-[#0f1419] dark:bg-gradient-to-br dark:from-[#262017] dark:to-[#131210] text-white dark:text-[#f6ebd7] border-[#0f1419] dark:border-[#d8b170]/60 shadow-md dark:shadow-[0_10px_28px_-8px_rgba(216,177,112,0.26)] -translate-y-0.5'
                                 : isPassed
                                 ? 'surface-subtle interactive-subtle border-emerald-500/30 bg-emerald-500/[0.04]'
                                 : 'surface-subtle interactive-subtle'
@@ -4165,7 +4165,7 @@ export default function App() {
                               <div
                                 className={`w-6 h-6 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl flex items-center justify-center font-mono text-[10px] sm:text-[11px] font-bold shrink-0 transition ${
                                   isCurrent
-                                    ? 'bg-white/15 dark:bg-sky-400 text-white dark:text-slate-950'
+                                    ? 'bg-white/15 dark:bg-gradient-to-br dark:from-[#eed3a7] dark:to-[#c69854] text-white dark:text-[#12100d]'
                                     : isPassed
                                     ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
                                     : 'bg-[var(--bg-card)] text-sub border border-line'
@@ -4176,7 +4176,7 @@ export default function App() {
                               <div className="sm:hidden flex items-center gap-1.5 min-w-0 flex-1">
                                 <span
                                   className={`text-xs font-bold leading-snug break-words ${
-                                    isCurrent ? 'text-white dark:text-sky-100' : 'text-main'
+                                    isCurrent ? 'text-white dark:text-[#f6ebd7]' : 'text-main'
                                   }`}
                                 >
                                   {st.label}
@@ -4190,7 +4190,7 @@ export default function App() {
                               <div className="hidden sm:flex items-center gap-1.5">
                                 <span
                                   className={`text-xs font-bold leading-snug break-words ${
-                                    isCurrent ? 'text-white dark:text-sky-100' : 'text-main'
+                                    isCurrent ? 'text-white dark:text-[#f6ebd7]' : 'text-main'
                                   }`}
                                 >
                                   {st.label}
@@ -4201,7 +4201,7 @@ export default function App() {
                               </div>
                               <div
                                 className={`text-[10px] sm:text-[11px] leading-snug break-words sm:mt-0.5 ${
-                                  isCurrent ? 'text-white/75 dark:text-sky-200/80' : 'text-dim'
+                                  isCurrent ? 'text-white/75 dark:text-[#d9c8ac]/85' : 'text-dim'
                                 }`}
                               >
                                 {st.desc}
@@ -5045,7 +5045,7 @@ export default function App() {
                             }}
                             className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold transition whitespace-nowrap shrink-0 ${
                               selectedExchangeFilter === exOpt.id
-                                ? 'bg-[#0f1419] text-white dark:bg-sky-500'
+                                ? 'bg-[#0f1419] text-white dark:bg-gradient-to-r dark:from-[#ebd0a3] dark:to-[#c69854] dark:text-[#12100d]'
                                 : 'bg-[var(--bg-card)] text-sub hover:text-main'
                             }`}
                           >
@@ -5140,7 +5140,7 @@ export default function App() {
                             onClick={() => setSelectedSymbol(item.symbol)}
                             className={`cursor-pointer p-3 sm:p-3.5 rounded-2xl transition flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0 ${
                               active
-                                ? 'bg-[#0f1419] text-white shadow-sm'
+                                ? 'bg-[#0f1419] text-white dark:bg-gradient-to-br dark:from-[#262017] dark:to-[#131210] dark:text-[#f6ebd7] dark:border dark:border-[#d8b170]/50 shadow-sm dark:shadow-[0_8px_22px_-8px_rgba(216,177,112,0.26)]'
                                 : 'surface-subtle text-main hover:opacity-90'
                             }`}
                           >
@@ -7503,7 +7503,7 @@ export default function App() {
                             }
                             className={`surface-subtle p-4 sm:p-5 cursor-pointer transition flex flex-col justify-between w-[85vw] max-w-[335px] snap-center shrink-0 sm:w-auto sm:max-w-none sm:snap-align-none ${
                               isFiltered
-                                ? 'ring-2 ring-slate-900 dark:ring-sky-400'
+                                ? 'ring-2 ring-slate-900 dark:ring-[#d8b170]/85 dark:shadow-[0_12px_30px_-8px_rgba(216,177,112,0.26)]'
                                 : 'hover:opacity-95'
                             }`}
                           >
@@ -7601,7 +7601,7 @@ export default function App() {
                                 {item.win_rate_pct}% ({item.wins}盈 / {item.losses}亏)
                               </span>
                             </div>
-                            <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                            <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-[#1a1c22] overflow-hidden">
                               <div
                                 className={`h-full transition-all duration-300 ${
                                   item.win_rate_pct >= 60 ? 'bg-emerald-500' : item.trades > 0 ? 'bg-amber-500' : 'bg-slate-400'

@@ -64,51 +64,54 @@
 }
 
 [data-theme="dark"] {
-  /* Obsidian Matte Soft-Neumorphism Palette */
-  --bg-page: #101521;
-  --bg-page-gradient: radial-gradient(ellipse 85% 55% at 18% 0%, #182135 0%, #101521 58%, #0b0f19 100%);
-  --bg-header: rgba(16, 21, 33, 0.84);
-  --bg-card: #151c2c;
-  --bg-card-grad: linear-gradient(145deg, #1a2235, #111726);
-  --bg-subtle: #111725;
-  --bg-well-grad: linear-gradient(145deg, #0c101b, #151d2e);
-  --bg-btn-soft-grad: linear-gradient(145deg, #1c263b, #121827);
-  --bg-btn-soft-pressed: linear-gradient(145deg, #0d121d, #161f31);
-  --bg-icon-box: linear-gradient(145deg, #1d273c, #121827);
-  --bg-input: #101624;
-  --bg-hover: #1e2940;
+  /* Obsidian Matte & Champagne Gold Luxury Palette (曜石黑金奢华质感) */
+  --bg-page: #0a0b0e;
+  --bg-page-gradient: radial-gradient(ellipse 84% 48% at 50% -6%, rgba(218, 178, 110, 0.09) 0%, #111318 44%, #090a0d 100%);
+  --bg-header: rgba(11, 12, 16, 0.86);
+  --bg-card: #13151a;
+  --bg-card-grad: linear-gradient(162deg, #191c22 0%, #121419 52%, #0e1014 100%);
+  --bg-subtle: #0d0f13;
+  --bg-well-grad: linear-gradient(165deg, #0b0c10 0%, #12141a 100%);
+  --bg-btn-soft-grad: linear-gradient(160deg, #1c1f26 0%, #111318 100%);
+  --bg-btn-soft-pressed: linear-gradient(160deg, #0b0d11 0%, #14171d 100%);
+  --bg-icon-box: radial-gradient(circle at 30% 24%, rgba(232, 194, 130, 0.17) 0%, #15171d 64%, #0d0f13 100%);
+  --bg-input: #0b0d11;
+  --bg-hover: #1b1e25;
 
-  --border-primary: rgba(255, 255, 255, 0.065);
-  --border-strong: rgba(255, 255, 255, 0.08);
-  --border-hover: rgba(125, 211, 252, 0.28);
-  --border-header: rgba(255, 255, 255, 0.07);
-  --ring-focus: rgba(56, 189, 248, 0.28);
+  --border-primary: rgba(236, 206, 158, 0.095);
+  --border-strong: rgba(236, 206, 158, 0.135);
+  --border-hover: rgba(232, 194, 130, 0.34);
+  --border-header: rgba(236, 206, 158, 0.11);
+  --ring-focus: rgba(226, 184, 114, 0.30);
 
-  --text-primary: #eef3fa;
-  --text-secondary: #b9c5d8;
-  --text-muted: #70819b;
+  /* Warm Alabaster Ivory & Champagne Taupe Ink Hierarchy */
+  --text-primary: #f4ede2;
+  --text-secondary: #b6ab9b;
+  --text-muted: #7f7669;
 
-  --btn-primary-bg: linear-gradient(145deg, #f5f8fc, #dce4ef);
-  --btn-primary-hover: linear-gradient(145deg, #ffffff, #e6edf6);
-  --btn-primary-pressed: linear-gradient(145deg, #cfd9e6, #e8eef6);
-  --btn-primary-text: #0f172a;
+  /* Brushed Champagne Gold Satin Primary Action */
+  --btn-primary-bg: linear-gradient(135deg, #edd2a6 0%, #d4ab6a 55%, #b88a46 100%);
+  --btn-primary-hover: linear-gradient(135deg, #f6e0ba 0%, #e0ba7c 55%, #c79852 100%);
+  --btn-primary-pressed: linear-gradient(135deg, #c69a58 0%, #a5793a 100%);
+  --btn-primary-text: #12100d;
 
-  --chart-grid: rgba(148, 163, 184, 0.12);
-  --chart-axis: #70819b;
-  --chart-leader: #f59e0b;
-  --chart-follower: #38bdf8;
+  --chart-grid: rgba(232, 200, 145, 0.10);
+  --chart-axis: #8c8274;
+  --chart-leader: #e5be7a;
+  --chart-follower: #7dd3fc;
 
-  --neu-raise-sm: -3px -3px 7px rgba(255, 255, 255, 0.04), 4px 5px 10px rgba(0, 0, 0, 0.56), inset 1px 1px 0 rgba(255, 255, 255, 0.06);
-  --neu-raise-md: -5px -5px 13px rgba(255, 255, 255, 0.036), 8px 10px 22px rgba(0, 0, 0, 0.60), inset 1px 1px 0 rgba(255, 255, 255, 0.065);
-  --neu-raise-lg: -6px -6px 16px rgba(255, 255, 255, 0.05), 11px 14px 28px rgba(0, 0, 0, 0.72), inset 1px 1px 0 rgba(125, 211, 252, 0.14);
-  --neu-inset-sm: inset 3px 3px 7px rgba(0, 0, 0, 0.64), inset -2px -2px 6px rgba(255, 255, 255, 0.04);
-  --neu-inset-md: inset 4px 4px 10px rgba(0, 0, 0, 0.68), inset -3px -3px 8px rgba(255, 255, 255, 0.045);
+  /* Velvety Obsidian Depth + Subtle Champagne Specular Hairline */
+  --neu-raise-sm: inset 0 1px 0 rgba(246, 224, 186, 0.10), 0 4px 12px -2px rgba(0, 0, 0, 0.74), 0 1px 2px rgba(0, 0, 0, 0.62);
+  --neu-raise-md: inset 0 1px 0 rgba(246, 224, 186, 0.11), inset 0 -1px 0 rgba(0, 0, 0, 0.50), 0 16px 38px -12px rgba(0, 0, 0, 0.86), 0 4px 12px -4px rgba(0, 0, 0, 0.70);
+  --neu-raise-lg: inset 0 1px 0 rgba(248, 220, 170, 0.22), 0 22px 46px -12px rgba(0, 0, 0, 0.92), 0 0 28px -8px rgba(218, 174, 102, 0.24);
+  --neu-inset-sm: inset 0 2px 7px rgba(0, 0, 0, 0.74), inset 0 -1px 0 rgba(242, 214, 166, 0.06);
+  --neu-inset-md: inset 0 3px 10px rgba(0, 0, 0, 0.80), inset 0 -1px 0 rgba(242, 214, 166, 0.08);
 
   --shadow-card: var(--neu-raise-md);
   --shadow-card-hover: var(--neu-raise-lg);
   --shadow-card-active: var(--neu-inset-sm);
-  --shadow-btn-hover: 0 8px 20px -4px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.14);
-  --shadow-header: 0 10px 30px -10px rgba(0, 0, 0, 0.68), inset 0 -1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-btn-hover: 0 10px 28px -6px rgba(226, 184, 114, 0.46), 0 4px 14px -2px rgba(0, 0, 0, 0.82), 0 0 0 1px rgba(250, 224, 174, 0.38);
+  --shadow-header: 0 12px 34px -10px rgba(0, 0, 0, 0.86), inset 0 -1px 0 rgba(232, 200, 145, 0.08);
 }
 
 @layer base {
@@ -213,7 +216,7 @@
 }
 
 [data-theme="dark"] .neu-bottom-bar {
-  box-shadow: 0 -10px 30px -10px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  box-shadow: 0 -12px 34px -10px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(232, 200, 145, 0.11);
 }
 
 /* Mobile Hamburger Slide-Over Ceramic Drawer */
@@ -238,7 +241,7 @@
 }
 
 [data-theme="dark"] .neu-drawer {
-  box-shadow: -16px 0 42px -8px rgba(0, 0, 0, 0.78);
+  box-shadow: -18px 0 48px -8px rgba(0, 0, 0, 0.90), inset 1px 0 0 rgba(232, 200, 145, 0.10);
 }
 
 /* Carved Recessed Track / Pill Well (Matches Reference Image Inset Channel) */
@@ -383,6 +386,28 @@ button.surface-subtle:not(:disabled):active,
   transform: scale(1.045);
 }
 
+/* Signature Champagne-Gold Luminous Icon Ring in Dark Mode */
+[data-theme="dark"] .icon-box {
+  color: #e6c68e;
+  border-color: rgba(232, 194, 130, 0.28);
+  box-shadow:
+    inset 0 1px 0 rgba(250, 228, 186, 0.22),
+    0 0 18px -6px rgba(224, 180, 108, 0.34),
+    0 6px 14px -4px rgba(0, 0, 0, 0.80);
+}
+
+[data-theme="dark"] .icon-box svg.text-main {
+  color: #e8c992;
+}
+
+[data-theme="dark"] .surface-card:hover .icon-box {
+  border-color: rgba(242, 206, 146, 0.46);
+  box-shadow:
+    inset 0 1px 0 rgba(252, 232, 194, 0.32),
+    0 0 24px -4px rgba(228, 184, 110, 0.46),
+    0 8px 16px -4px rgba(0, 0, 0, 0.86);
+}
+
 @media (min-width: 640px) {
   .icon-box {
     border-radius: 1.05rem;
@@ -396,7 +421,12 @@ button.surface-subtle:not(:disabled):active,
 }
 
 [data-theme="dark"] .brand-title-luxury {
-  text-shadow: 0 1px 10px rgba(125, 211, 252, 0.16);
+  background: linear-gradient(135deg, #fbf4e6 0%, #e7c68e 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 2px 12px rgba(224, 180, 108, 0.24));
+  text-shadow: none;
 }
 
 @layer components {
@@ -421,10 +451,26 @@ button.surface-subtle:not(:disabled):active,
   }
 
   [data-theme="dark"] .btn-primary-pill {
+    border-color: rgba(252, 232, 194, 0.44);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.65),
-      -2px -2px 6px rgba(255, 255, 255, 0.06),
-      4px 6px 14px rgba(0, 0, 0, 0.55);
+      inset 0 1px 0 rgba(255, 246, 224, 0.65),
+      0 8px 22px -6px rgba(212, 171, 106, 0.34),
+      0 4px 10px -2px rgba(0, 0, 0, 0.74);
+  }
+
+  [data-theme="dark"] select option,
+  [data-theme="dark"] select optgroup {
+    background-color: #13151a;
+    color: #f4ede2;
+  }
+
+  [data-theme="dark"] input[type="checkbox"] {
+    accent-color: #d8b170;
+  }
+
+  [data-theme="dark"] ::selection {
+    background: rgba(216, 177, 112, 0.28);
+    color: #fbf4e6;
   }
 
   .btn-primary-pill:not(:disabled):hover {
