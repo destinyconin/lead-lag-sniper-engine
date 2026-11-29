@@ -3436,6 +3436,9 @@ def test_reverse_oscillating_grid_core_lifecycle():
         price_precision=2,
         qty_precision=2,
         grid_recenter_enabled=True,
+        rev_l_pcts="100,50,30,10,5",
+        rev_s_pcts="100,100,50,30,20",
+        rev_sl_cooldown_min=60.0,
     )
     trk = LongShortGridTracker("SOL/USDT:USDT", strategy_type="REVERSE_GRID")
     trk.sync_config(cfg, current_mid=100.00)
@@ -3827,7 +3830,7 @@ def test_reverse_grid_engine_db_api_and_batch_e2e():
                 BatchSymbolUpdateRequest(action="validate", strategy_filter="REVERSE_GRID")
             )
             assert val_bad["anomaly_count"] == 1
-            assert any("单格止损" in iss for iss in val_bad["items"][0]["issues"])
+            assert any("全局止损距离" in iss for iss in val_bad["items"][0]["issues"])
 
             apply_fix = eng.validate_and_batch_update_symbols(
                 BatchSymbolUpdateRequest(action="apply", strategy_filter="REVERSE_GRID", auto_fix_anomalies=True)
@@ -6181,7 +6184,7 @@ def test_reverse_grid_10_levels_osc_decay_and_updated_cooldowns():
     )
 
     assert TP_CYCLE_COOLDOWN_MS == 1_800_000.0
-    assert GLOBAL_SL_COOLDOWN_MS == 3_600_000.0
+    assert GLOBAL_SL_COOLDOWN_MS == 7_200_000.0
     assert SLOT_CLOSE_COOLDOWN_MS == 1500.0
 
     cfg10 = SymbolStrategy(
@@ -6198,6 +6201,9 @@ def test_reverse_grid_10_levels_osc_decay_and_updated_cooldowns():
         price_precision=2,
         qty_precision=2,
         grid_recenter_enabled=True,
+        rev_l_pcts="100,50,30,10,5",
+        rev_s_pcts="100,100,50,30,20",
+        rev_sl_cooldown_min=60.0,
     )
 
     # --- 1. LONG Mode with 10 levels ---
@@ -7477,6 +7483,188 @@ def test_reverse_grid_breakeven_immediate_maker_tp_and_private_ws_settlement():
                 await adb.stop_worker()
 
         asyncio.run(run_check())
+
+
+def test_reverse_grid_live_param_sync_and_new_symbol_defaults():
+    """
+    Verifies all 3 live parameter-propagation bug fixes and the updated new-symbol default preset:
+      1. New-symbol defaults in SymbolStrategy and /api/symbol/verify match the exact screenshot preset:
+         REVERSE_GRID, order_usdt=10, leverage=5, grid_levels=5, grid_step_pct=0.008,
+         rev_trail_retracement_pct=0.008, grid_range_pct=0.046, grid_stop_loss_pct=0.038,
+         sl_trigger_px_type='mark', slippage_pct=0.0005, rev_trail_start_level=2,
+         rev_max_level_mode='CAP_TP', rev_c_pct=100, rev_tp_cooldown_min=30,
+         rev_sl_cooldown_min=120, rev_l_pcts='100,70,40,100,0', rev_s_pcts='40,40,40,40,40'.
+      2. Bug 1 fix: Updating `grid_stop_loss_pct` or `sl_trigger_px_type` while slots are OPEN
+         is NOT swallowed by `sync_config()` before `evaluate_tick()` — every OPEN slot updates
+         `sl_price` to `new_gsl` and flags `sl_needs_amend=True` (except Maker-TP-only slots).
+      3. Bug 2 fix: Updating `order_usdt`, `rev_l_pcts`, `rev_s_pcts`, `rev_c_pct`, `grid_levels`,
+         `grid_step_pct`, or `rev_max_level_mode` mid-cycle immediately refreshes all IDLE slots
+         while leaving OPEN slots untouched.
+      4. Bug 3 fix: Saving updated cooldown minutes via `add_or_update_symbol()` while a REVERSE_GRID
+         symbol is in `COOLDOWN` recalculates the deadline instead of wiping cooldown to 0, and
+         `export_state()`/`restore_state()` preserves `restart_cooldown_elapsed_ms`.
+    """
+    import backend.main as main_mod
+    from backend.grid_engine import LongShortGridTracker
+    from backend.math_engine import mono_ms
+    from backend.sniper_engine import BidirectionalSniperEngine
+
+    # 1) Verify SymbolStrategy & /api/symbol/verify exact defaults
+    default_cfg = SymbolStrategy(symbol="PEP/USDT:USDT", strategy_type="REVERSE_GRID")
+    assert default_cfg.order_usdt == 10.0
+    assert default_cfg.leverage == 5
+    assert default_cfg.grid_levels == 5
+    assert default_cfg.grid_step_pct == 0.008
+    assert default_cfg.rev_trail_retracement_pct == 0.008
+    assert default_cfg.grid_range_pct == 0.046
+    assert default_cfg.grid_stop_loss_pct == 0.038
+    assert default_cfg.sl_trigger_px_type == "mark"
+    assert default_cfg.slippage_pct == 0.0005
+    assert default_cfg.rev_trail_start_level == 2
+    assert default_cfg.rev_max_level_mode == "CAP_TP"
+    assert default_cfg.rev_c_pct == 100.0
+    assert default_cfg.rev_tp_cooldown_min == 30.0
+    assert default_cfg.rev_sl_cooldown_min == 120.0
+    assert default_cfg.rev_l_pcts == "100,70,40,100,0"
+    assert default_cfg.rev_s_pcts == "40,40,40,40,40"
+
+    with (
+        patch.object(main_mod.engine_manager.gateway, "start", new=AsyncMock(return_value=None)),
+        patch.object(main_mod.engine_manager.gateway, "stop", new=AsyncMock(return_value=None)),
+        patch.object(main_mod.engine_manager.gateway, "fetch_exchange_instruments", new=AsyncMock(return_value=True)),
+        patch.object(main_mod.engine_manager.gateway, "fetch_real_bbo_snapshot", new=AsyncMock(return_value=True)),
+        patch.object(main_mod.payment_monitor, "start", return_value=None),
+        patch.object(main_mod.payment_monitor, "stop", new=AsyncMock(return_value=None)),
+    ):
+        with TestClient(main_mod.app) as client:
+            v = client.get("/api/symbol/verify?symbol=SOL&exchange_id=okx").json()
+            assert v["verified"] is True
+            assert v["recommended_strategy_type"] == "REVERSE_GRID"
+            assert v["recommended_order_usdt"] == 10.0
+            assert v["recommended_leverage"] == 5
+            rg = v["recommended_grid_params"]
+            assert rg["grid_levels"] == 5
+            assert rg["grid_step_pct"] == 0.008
+            assert rg["rev_trail_retracement_pct"] == 0.008
+            assert rg["grid_range_pct"] == 0.046
+            assert rg["grid_stop_loss_pct"] == 0.038
+            assert rg["sl_trigger_px_type"] == "mark"
+            assert rg["slippage_pct"] == 0.0005
+            assert rg["rev_trail_start_level"] == 2
+            assert rg["rev_max_level_mode"] == "CAP_TP"
+            assert rg["rev_c_pct"] == 100.0
+            assert rg["rev_tp_cooldown_min"] == 30.0
+            assert rg["rev_sl_cooldown_min"] == 120.0
+            assert rg["rev_l_pcts"] == "100,70,40,100,0"
+            assert rg["rev_s_pcts"] == "40,40,40,40,40"
+
+    # 2) & 3) Mid-cycle sync_config + evaluate_tick updates BOTH OPEN slots' SL & IDLE slots' sizing/levels!
+    old_cfg = SymbolStrategy(
+        symbol="TSLA/USDT:USDT",
+        strategy_type="REVERSE_GRID",
+        order_usdt=15.0,
+        leverage=5,
+        grid_levels=3,
+        grid_step_pct=0.008,
+        grid_range_pct=0.046,
+        grid_stop_loss_pct=0.05,
+        sl_trigger_px_type="mark",
+        rev_l_pcts="100,50,30,10,5",
+        rev_s_pcts="100,100,50,30,20",
+        rev_c_pct=100.0,
+        price_precision=3,
+    )
+    trk = LongShortGridTracker("TSLA/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk.sync_config(old_cfg, current_mid=100.0)
+    trk.levels["Q"]["status"] = "ENTERING"
+    trk.mark_entry_filled("Q", 100.80, 0.1488, 1.0, 0.1488, old_cfg, round_trip_fee=0.0010)
+    trk.levels["Q"]["cond_sl_live"] = True
+    trk.levels["Q"]["cond_sl_algo_id"] = "algo-q-old"
+    # Open C with Maker TP only (Option A) so we verify its sl_price updates without spamming sl_needs_amend
+    trk.levels["C"]["status"] = "ENTERING"
+    trk.mark_entry_filled("C", 100.00, 0.15, 1.0, 0.15, old_cfg, round_trip_fee=0.0010)
+    trk.levels["C"]["maker_tp_live"] = True
+    trk.levels["C"]["cond_sl_live"] = False
+
+    old_q_sl = trk.levels["Q"]["sl_price"]
+    assert trk.levels["L2"]["order_usdt"] == 7.5  # 15 * 50%
+    assert trk.levels["S1"]["order_usdt"] == 15.0  # 15 * 100%
+    assert "S4" not in trk.levels and "S5" not in trk.levels
+
+    # Now edit config mid-cycle to exact screenshot parameters!
+    new_cfg = old_cfg.model_copy(
+        update={
+            "order_usdt": 10.0,
+            "grid_levels": 5,
+            "grid_stop_loss_pct": 0.038,
+            "rev_l_pcts": "100,70,40,100,0",
+            "rev_s_pcts": "40,40,40,40,40",
+        }
+    )
+    # Mirror exact sniper_engine tick sequence: sync_config THEN evaluate_tick!
+    trk.sync_config(new_cfg, current_mid=100.5)
+    # OPEN slots stay completely intact
+    assert trk.levels["Q"]["status"] == "OPEN" and trk.levels["Q"]["entry_price"] == 100.80
+    assert trk.levels["C"]["status"] == "OPEN" and trk.levels["C"]["entry_price"] == 100.00
+    # IDLE slots immediately reflect new order_usdt, percentages, and expanded 5 levels!
+    assert trk.levels["L2"]["order_usdt"] == 7.0 and trk.levels["L2"]["weight_pct"] == 70.0
+    assert trk.levels["L3"]["order_usdt"] == 4.0 and trk.levels["L3"]["weight_pct"] == 40.0
+    assert trk.levels["L4"]["order_usdt"] == 10.0 and trk.levels["L4"]["weight_pct"] == 100.0
+    assert "L5" not in trk.levels  # CAP_TP
+    for k in range(1, 6):
+        assert trk.levels[f"S{k}"]["order_usdt"] == 4.0 and trk.levels[f"S{k}"]["weight_pct"] == 40.0
+
+    # evaluate_tick detects Q's stale sl_price != new_gsl and flags sl_needs_amend!
+    expected_new_gsl = round(round(100.0 * (1.0 - 5 * 0.008), 3) * (1.0 - 0.038), 3)
+    assert expected_new_gsl != old_q_sl
+    trk.evaluate_tick(100.49, 100.51, 100.50, new_cfg, is_net_mode=False, allow_entries=False, round_trip_fee=0.0010)
+    assert trk.strategy.global_sl_price == expected_new_gsl
+    assert trk.levels["Q"]["sl_price"] == expected_new_gsl
+    assert trk.levels["Q"].pop("sl_needs_amend", False) is True
+    assert trk.levels["C"]["sl_price"] == expected_new_gsl
+    assert trk.levels["C"].get("sl_needs_amend", False) is False  # Maker-TP-only slot doesn't spam OKX SL amend
+
+    # Flipping sl_trigger_px_type mark -> last also schedules atomic SL amend on live cond_sl slot
+    last_cfg = new_cfg.model_copy(update={"sl_trigger_px_type": "last"})
+    trk.sync_config(last_cfg, current_mid=100.5)
+    trk.evaluate_tick(100.49, 100.51, 100.50, last_cfg, is_net_mode=False, allow_entries=False, round_trip_fee=0.0010)
+    assert trk.levels["Q"].pop("sl_needs_amend", False) is True
+
+    # 4) Saving parameter edits via add_or_update_symbol during COOLDOWN preserves & recalculates cooldown (even after export/restore)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        adb = AsyncDatabaseManager(db_path=os.path.join(tmpdir, "cd_test.db"))
+        adb.init_sync()
+        adb.ensure_user_workspace_sync(99)
+        eng = BidirectionalSniperEngine(adb, user_id=99, is_guest_preview=False)
+        cd_cfg = SymbolStrategy(
+            symbol="PEP/USDT:USDT",
+            strategy_type="REVERSE_GRID",
+            rev_sl_cooldown_min=60.0,
+            is_running=True,
+        )
+        eng.add_or_update_symbol(cd_cfg)
+        pep_trk = eng.grid_trackers["PEP/USDT:USDT"]
+        pep_trk.sync_config(cd_cfg, current_mid=145.0)
+        pep_trk.strategy.locked_mode = "LONG"
+        now_m = mono_ms()
+        pep_trk.strategy._begin_post_cycle_restart(now_m - 600_000.0, is_global_sl=True)  # 10 min elapsed of 60 min
+        pep_trk.mark_reconcile_verified_clean()
+        assert pep_trk.strategy.cycle_phase == "COOLDOWN"
+
+        # Round-trip through export_state / restore_state to simulate server restart
+        exp = pep_trk.export_state()
+        assert exp["restart_cooldown_elapsed_ms"] >= 590_000.0
+        pep_trk2 = LongShortGridTracker("PEP/USDT:USDT", strategy_type="REVERSE_GRID")
+        pep_trk2.restore_state(exp, cd_cfg)
+        eng.grid_trackers["PEP/USDT:USDT"] = pep_trk2
+
+        # User edits rev_sl_cooldown_min 60 -> 120 and clicks Save (add_or_update_symbol)
+        cd_cfg_120 = cd_cfg.model_copy(update={"rev_sl_cooldown_min": 120.0})
+        eng.add_or_update_symbol(cd_cfg_120)
+        rem_min = (pep_trk2.strategy.restart_cooldown_until_mono - mono_ms()) / 60_000.0
+        # 10 min elapsed out of 120 min -> ~110 min remaining (NOT wiped to 0!)
+        assert 108.0 <= rem_min <= 112.0
+
 
 
 

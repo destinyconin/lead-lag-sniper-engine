@@ -92,7 +92,7 @@ class SymbolStrategy(BaseModel):
         description="Per-symbol running strategy: LEAD_LAG, LONG_SHORT_GRID, REVERSE_GRID, TREND_GRID, or ADAPTIVE_GRID",
     )
     direction: Literal["BOTH", "LONG_ONLY", "SHORT_ONLY"] = "BOTH"
-    order_usdt: float = Field(default=300.0, gt=0, le=1_000_000.0, allow_inf_nan=False, description="Notional order size in USDT")
+    order_usdt: float = Field(default=10.0, gt=0, le=1_000_000.0, allow_inf_nan=False, description="Notional order size in USDT")
     leverage: int = Field(default=5, ge=1, le=50, description="Leverage multiplier")
     window_ms: int = Field(default=150, ge=20, le=5000, description="Leader pulse detection window (ms)")
     min_jump_pct: float = Field(default=0.0060, gt=0, le=0.50, allow_inf_nan=False, description="Minimum Leader jump ratio (0.0060 = 0.60%)")
@@ -122,10 +122,10 @@ class SymbolStrategy(BaseModel):
     grid_side_mode: Literal["LONG_SHORT", "LONG_ONLY", "SHORT_ONLY"] = Field(
         default="LONG_SHORT", description="Grid directional mode: symmetrical LONG_SHORT, LONG_ONLY, or SHORT_ONLY"
     )
-    grid_levels: int = Field(default=3, ge=1, le=30, description="Number of grid levels per active side")
+    grid_levels: int = Field(default=5, ge=1, le=30, description="Number of grid levels per active side")
     grid_step_pct: float = Field(default=0.0080, ge=0.0001, le=0.50, allow_inf_nan=False, description="Price step between adjacent grid levels (0.008 = 0.80%)")
     grid_take_profit_pct: float = Field(default=0.0085, ge=0.0001, le=0.50, allow_inf_nan=False, description="Per-grid take-profit target ratio")
-    grid_range_pct: float = Field(default=0.028, ge=0.001, le=0.80, allow_inf_nan=False, description="Outer boundary +/- ratio around center price")
+    grid_range_pct: float = Field(default=0.046, ge=0.001, le=0.80, allow_inf_nan=False, description="Outer boundary +/- ratio around center price")
     grid_stop_loss_pct: float = Field(default=0.038, ge=0.002, le=0.90, allow_inf_nan=False, description="Breakout hard stop-loss ratio from grid center")
     grid_recenter_enabled: bool = Field(default=True, description="Auto-recenter grid when flat and price leaves range")
     # Reverse / Trend Breakout Grid & Adaptive VCP/BBW Dual-Mode parameters
@@ -149,12 +149,12 @@ class SymbolStrategy(BaseModel):
     )
     # Reverse Oscillating Grid (REVERSE_GRID) customizable sizing, trailing TP & cooldown parameters
     rev_l_pcts: str = Field(
-        default="100,50,30,10,5",
+        default="100,70,40,100,0",
         max_length=320,
         description="Comma-separated trend-side slot percentages L1..Ln (mirrored S1..Sn in SHORT mode)",
     )
     rev_s_pcts: str = Field(
-        default="100,100,50,30,20",
+        default="40,40,40,40,40",
         max_length=320,
         description="Comma-separated counter-oscillation slot percentages S1..Sn (mirrored L1..Ln in SHORT mode)",
     )
@@ -165,7 +165,7 @@ class SymbolStrategy(BaseModel):
         default=30.0, ge=0.0, le=10080.0, allow_inf_nan=False, description="Post-TP cycle restart cooldown in minutes"
     )
     rev_sl_cooldown_min: float = Field(
-        default=60.0, ge=0.0, le=10080.0, allow_inf_nan=False, description="Post-Global-SL cycle restart cooldown in minutes"
+        default=120.0, ge=0.0, le=10080.0, allow_inf_nan=False, description="Post-Global-SL cycle restart cooldown in minutes"
     )
     rev_trail_start_level: int = Field(
         default=2,

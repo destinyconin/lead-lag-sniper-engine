@@ -773,18 +773,9 @@ async def verify_symbol(
     )
     follower_supported = okx_spec is None or okx_spec.get("state") in ("live", "preopen")
 
-    # Infer sensible strategy & order_usdt defaults from the user's current portfolio
-    existing = list(eng.strategies.values())
-    grid_configs = [s for s in existing if is_grid_strategy(s.strategy_type) and not is_usd_equity_symbol(s.symbol, s.exchange_id)]
-    if grid_configs and len(grid_configs) >= len(existing) / 2:
-        rec_strategy = grid_configs[0].strategy_type
-        base_order_usdt = float(grid_configs[0].order_usdt or 20.0)
-    elif is_sp500_sym or not leader_supported:
-        rec_strategy = "TREND_GRID" if is_sp500_sym else "LONG_SHORT_GRID"
-        base_order_usdt = 20.0 if is_sp500_sym else 10.0
-    else:
-        rec_strategy = "LEAD_LAG"
-        base_order_usdt = float(existing[0].order_usdt if existing else 300.0)
+    # Default newly added crypto/OKX symbols to the exact REVERSE_GRID preset
+    rec_strategy = "REVERSE_GRID"
+    base_order_usdt = 10.0
 
     if min_notional_usdt > base_order_usdt * 1.35:
         rec_order_usdt = float(math.ceil(min_notional_usdt))
@@ -796,7 +787,7 @@ async def verify_symbol(
         sp_title = SP500_SYMBOL_NAMES.get(base_clean, base_clean)
         warnings.append(f"美股永续合约 {sp_title} 已绑定加密交易所 [{target_exchange_id.upper()}]（{native_sym} · USDT 计价）")
     elif _BINANCE_INSTRUMENT_CACHE and not leader_supported:
-        warnings.append(f"{norm_sym} 在主所 Binance 未上线，已自动设为 OKX「多空动态网格」策略")
+        warnings.append(f"{norm_sym} 在主所 Binance 未上线，已自动设为 OKX「多空震荡网格」策略")
     if okx_spec and okx_spec.get("state") == "preopen":
         warnings.append(f"提示：OKX 合约 {native_sym} 当前处于盘前预上线 (preopen) 阶段，待正式开盘后将自动触发深度与实盘委托")
     if min_notional_usdt > base_order_usdt * 1.35:
@@ -828,6 +819,25 @@ async def verify_symbol(
         "recommended_order_usdt": rec_order_usdt,
         "recommended_leverage": 5,
         "recommended_grid_side_mode": "LONG_SHORT",
+        "recommended_grid_params": {
+            "grid_levels": 5,
+            "grid_step_pct": 0.008,
+            "grid_take_profit_pct": 0.0085,
+            "grid_range_pct": 0.046,
+            "grid_stop_loss_pct": 0.038,
+            "sl_trigger_px_type": "mark",
+            "slippage_pct": 0.0005,
+            "grid_recenter_enabled": True,
+            "use_post_only_tp": True,
+            "rev_trail_start_level": 2,
+            "rev_trail_retracement_pct": 0.008,
+            "rev_max_level_mode": "CAP_TP",
+            "rev_c_pct": 100.0,
+            "rev_tp_cooldown_min": 30.0,
+            "rev_sl_cooldown_min": 120.0,
+            "rev_l_pcts": "100,70,40,100,0",
+            "rev_s_pcts": "40,40,40,40,40",
+        },
         "warning": "；".join(warnings) if warnings else "",
         "recommended_precision": {
             "price_precision": min(12, match["price_prec"] if (match and not okx_spec) else p_prec),

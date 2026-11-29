@@ -415,8 +415,8 @@ const suggestLinkedGridRange = (levels, stepRatio) => {
   return Math.min(0.8, Math.ceil(buffered * 1000) / 1000);
 };
 
-const DEFAULT_REV_L_PCTS = [100, 50, 30, 10, 5];
-const DEFAULT_REV_S_PCTS = [100, 100, 50, 30, 20];
+const DEFAULT_REV_L_PCTS = [100, 70, 40, 100, 0];
+const DEFAULT_REV_S_PCTS = [40, 40, 40, 40, 40];
 
 const parseLevelPctArray = (rawStr, count, fallbackArr, minFirst = 0) => {
   const n = Math.max(1, Math.min(30, Math.round(Number(count) || 1)));
@@ -511,13 +511,14 @@ const buildGridPreviewAndDiagnostics = (cfg, okxMinNotional = 0, followerMid = 0
         belowMin: okxMinNotional > 0 && legUsdt < okxMinNotional * 1.02,
       });
     }
-    // Max simultaneous dip exposure = Q(L1) + C + S1..Sn (plus any L2..L_{trig-1} if trig > 2)
+    // Max simultaneous single-side exposure = max(dip exposure Q+C+S1..Sn+un-trailed L, trend pyramid Q+L2..L_{end})
     const oscSumPct =
       revLPcts[0] +
       revCPct +
       revSPcts.reduce((a, b) => a + b, 0) +
       revLPcts.slice(1, Math.max(1, revEffTrigLvl - 1)).reduce((a, b) => a + b, 0);
-    sideBudget = (orderUsdt * oscSumPct) / 100;
+    const trendSumPct = revLPcts.slice(0, pyrEnd).reduce((a, b) => a + b, 0);
+    sideBudget = (orderUsdt * Math.max(oscSumPct, trendSumPct)) / 100;
   } else {
     const weights = isTrendLike ? calcPyramidWeights(n, decay) : Array.from({ length: n }, () => 1 / n);
     legs = weights.map((w, idx) => {
@@ -1513,12 +1514,22 @@ export default function App() {
       price_precision: Math.min(12, Math.max(0, Math.round(Number.isFinite(rawPricePrec) ? rawPricePrec : 4))),
       qty_precision: Math.min(12, Math.max(0, Math.round(Number.isFinite(rawQtyPrec) ? rawQtyPrec : 2))),
       min_qty: Math.max(0.00000001, Number(cfg.min_qty) || 0.1),
-      grid_levels: Math.min(30, Math.max(1, Math.round(Number(cfg.grid_levels ?? 3) || 3))),
+      grid_levels: Math.min(30, Math.max(1, Math.round(Number(cfg.grid_levels ?? 5) || 5))),
       grid_step_pct: Math.min(0.5, Math.max(0.0001, Number(cfg.grid_step_pct ?? 0.008) || 0.008)),
       grid_take_profit_pct: Math.min(0.5, Math.max(0.0001, Number(cfg.grid_take_profit_pct ?? 0.0085) || 0.0085)),
-      grid_range_pct: Math.min(0.8, Math.max(0.001, Number(cfg.grid_range_pct ?? 0.028) || 0.028)),
+      grid_range_pct: Math.min(0.8, Math.max(0.001, Number(cfg.grid_range_pct ?? 0.046) || 0.046)),
       grid_stop_loss_pct: Math.min(0.9, Math.max(0.002, Number(cfg.grid_stop_loss_pct ?? 0.038) || 0.038)),
       sl_trigger_px_type: cfg.sl_trigger_px_type === 'last' ? 'last' : 'mark',
+      rev_l_pcts: cfg.rev_l_pcts ?? '100,70,40,100,0',
+      rev_s_pcts: cfg.rev_s_pcts ?? '40,40,40,40,40',
+      rev_c_pct: Number.isFinite(Number(cfg.rev_c_pct)) ? Number(cfg.rev_c_pct) : 100,
+      rev_tp_cooldown_min: Number.isFinite(Number(cfg.rev_tp_cooldown_min)) ? Number(cfg.rev_tp_cooldown_min) : 30,
+      rev_sl_cooldown_min: Number.isFinite(Number(cfg.rev_sl_cooldown_min)) ? Number(cfg.rev_sl_cooldown_min) : 120,
+      rev_trail_start_level: Number.isFinite(Number(cfg.rev_trail_start_level)) ? Number(cfg.rev_trail_start_level) : 2,
+      rev_trail_retracement_pct: Number.isFinite(Number(cfg.rev_trail_retracement_pct))
+        ? Number(cfg.rev_trail_retracement_pct)
+        : 0.008,
+      rev_max_level_mode: cfg.rev_max_level_mode === 'TRAIL_ONLY' ? 'TRAIL_ONLY' : 'CAP_TP',
     };
     try {
       const res = await fetch('/api/symbol/update', {
@@ -1606,11 +1617,12 @@ export default function App() {
         setSearchQuery('');
         return;
       }
-      const defaultStrat = vRes.recommended_strategy_type || 'LEAD_LAG';
-      const defaultOrderUsdt = Number(vRes.recommended_order_usdt) > 0 ? Number(vRes.recommended_order_usdt) : 300;
+      const defaultStrat = vRes.recommended_strategy_type || 'REVERSE_GRID';
+      const defaultOrderUsdt = Number(vRes.recommended_order_usdt) > 0 ? Number(vRes.recommended_order_usdt) : 10;
       const targetExId = vRes.recommended_exchange_id || effExId || 'okx';
       const defaultLeverage = Number(vRes.recommended_leverage) > 0 ? Number(vRes.recommended_leverage) : 5;
       const defaultGridSide = vRes.recommended_grid_side_mode || 'LONG_SHORT';
+      const recGrid = vRes.recommended_grid_params || {};
       const newCfg = {
         symbol: vRes.symbol,
         exchange_id: targetExId,
@@ -1628,12 +1640,12 @@ export default function App() {
         trailing_stop_enabled: true,
         trailing_retracement_pct: 0.0008,
         max_hold_ms: 1500,
-        slippage_pct: 0.0005,
+        slippage_pct: recGrid.slippage_pct ?? 0.0005,
         beta_coeff: 0.88,
         auto_beta_enabled: true,
         require_volume_confirm: true,
-        use_post_only_tp: true,
-        sl_trigger_px_type: 'mark',
+        use_post_only_tp: recGrid.use_post_only_tp ?? true,
+        sl_trigger_px_type: recGrid.sl_trigger_px_type || 'mark',
         max_signal_age_ms: 80,
         max_book_staleness_ms: 600,
         contract_size: 1.0,
@@ -1641,18 +1653,26 @@ export default function App() {
         qty_precision: Math.min(12, Math.max(0, Number(vRes.recommended_precision?.qty_precision ?? 2))),
         price_precision: Math.min(12, Math.max(0, Number(vRes.recommended_precision?.price_precision ?? 4))),
         grid_side_mode: defaultGridSide,
-        grid_levels: 3,
-        grid_step_pct: 0.008,
-        grid_take_profit_pct: 0.0085,
-        grid_range_pct: 0.028,
-        grid_stop_loss_pct: 0.038,
-        grid_recenter_enabled: true,
+        grid_levels: recGrid.grid_levels ?? 5,
+        grid_step_pct: recGrid.grid_step_pct ?? 0.008,
+        grid_take_profit_pct: recGrid.grid_take_profit_pct ?? 0.0085,
+        grid_range_pct: recGrid.grid_range_pct ?? 0.046,
+        grid_stop_loss_pct: recGrid.grid_stop_loss_pct ?? 0.038,
+        grid_recenter_enabled: recGrid.grid_recenter_enabled ?? true,
         trend_dead_zone_mult: 1.25,
         trend_trailing_mult: 1.25,
         trend_pyramid_decay: true,
         trend_use_bb_breakout: true,
         bbw_timeframe: '15m',
         bbw_squeeze_percentile: 20.0,
+        rev_l_pcts: recGrid.rev_l_pcts ?? '100,70,40,100,0',
+        rev_s_pcts: recGrid.rev_s_pcts ?? '40,40,40,40,40',
+        rev_c_pct: recGrid.rev_c_pct ?? 100,
+        rev_tp_cooldown_min: recGrid.rev_tp_cooldown_min ?? 30,
+        rev_sl_cooldown_min: recGrid.rev_sl_cooldown_min ?? 120,
+        rev_trail_start_level: recGrid.rev_trail_start_level ?? 2,
+        rev_trail_retracement_pct: recGrid.rev_trail_retracement_pct ?? 0.008,
+        rev_max_level_mode: recGrid.rev_max_level_mode || 'CAP_TP',
         is_running: true,
       };
       const saved = await handleSaveSymbol(
@@ -5810,12 +5830,12 @@ export default function App() {
                             <PercentNumberInput
                               step="0.2"
                               valueRatio={currentStrategy.grid_stop_loss_pct}
-                              defaultRatio={isReverseGrid ? 0.05 : isTrendGrid ? 0.03 : 0.038}
+                              defaultRatio={isReverseGrid ? 0.038 : isTrendGrid ? 0.03 : 0.038}
                               onChangeRatio={(v) => updateGridParamWithLinkage('grid_stop_loss_pct', v)}
                             />
                             <div className="text-[10px] text-amber-600 dark:text-amber-300 mt-1 leading-snug">
                               {isReverseGrid
-                                ? `触发时 100% 清空在途槽位并进入 ${currentStrategy.rev_sl_cooldown_min ?? 60} 分钟止损冷却（${currentStrategy.leverage ?? 5}x 杠杆外推幅度≈${gridDiag.slRoePct.toFixed(1)}%）`
+                                ? `触发时 100% 清空在途槽位并进入 ${currentStrategy.rev_sl_cooldown_min ?? 120} 分钟止损冷却（${currentStrategy.leverage ?? 5}x 杠杆外推幅度≈${gridDiag.slRoePct.toFixed(1)}%）`
                                 : `当前 ${currentStrategy.leverage ?? 5}x 杠杆 → 保证金止损 ≈ ${gridDiag.slRoePct.toFixed(1)}%（如欲控制保证金止损 15%，此处设 ${(15 / Math.max(1, currentStrategy.leverage ?? 5)).toFixed(2)}%）`}
                             </div>
                           </div>
@@ -6120,7 +6140,7 @@ export default function App() {
                                     min={0}
                                     max={10080}
                                     step={5}
-                                    value={currentStrategy.rev_sl_cooldown_min ?? 60}
+                                    value={currentStrategy.rev_sl_cooldown_min ?? 120}
                                     onChange={(e) =>
                                       updateCurrentStrategyField({
                                         rev_sl_cooldown_min: Math.max(0, Number(e.target.value) || 0),
@@ -6129,7 +6149,7 @@ export default function App() {
                                     className="input-field font-mono"
                                   />
                                   <div className="flex flex-wrap gap-1 mt-1">
-                                    {[15, 30, 60, 180, 360].map((m) => (
+                                    {[15, 30, 60, 120, 180, 360].map((m) => (
                                       <button
                                         key={m}
                                         type="button"
@@ -6158,11 +6178,20 @@ export default function App() {
                                     <button
                                       type="button"
                                       onClick={() =>
+                                        updateCurrentStrategyField({ rev_l_pcts: '100,70,40,100,0' })
+                                      }
+                                      className="px-2.5 py-1 rounded-full surface-subtle text-[10px] font-semibold text-sub hover:text-main"
+                                    >
+                                      默认配置 (100/70/40/100/0%)
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
                                         updateCurrentStrategyField({ rev_l_pcts: '100,50,30,10,5' })
                                       }
                                       className="px-2.5 py-1 rounded-full surface-subtle text-[10px] font-semibold text-sub hover:text-main"
                                     >
-                                      默认递减 (100/50/30/10/5%)
+                                      递减 (100/50/30/10/5%)
                                     </button>
                                     <button
                                       type="button"
@@ -6239,11 +6268,20 @@ export default function App() {
                                     <button
                                       type="button"
                                       onClick={() =>
+                                        updateCurrentStrategyField({ rev_s_pcts: '40,40,40,40,40' })
+                                      }
+                                      className="px-2.5 py-1 rounded-full surface-subtle text-[10px] font-semibold text-sub hover:text-main"
+                                    >
+                                      默认均分 (40%×5)
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
                                         updateCurrentStrategyField({ rev_s_pcts: '100,100,50,30,20' })
                                       }
                                       className="px-2.5 py-1 rounded-full surface-subtle text-[10px] font-semibold text-sub hover:text-main"
                                     >
-                                      推荐递减 (100/100/50/30/20%)
+                                      递减 (100/100/50/30/20%)
                                     </button>
                                     <button
                                       type="button"

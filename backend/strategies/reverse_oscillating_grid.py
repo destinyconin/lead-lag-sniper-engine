@@ -60,15 +60,15 @@ from backend.strategies.base import BaseGridStrategy
 # Cooldown constants (default milliseconds; per-symbol overrides come from SymbolStrategy)
 SLOT_CLOSE_COOLDOWN_MS = 1500.0        # 1~2s per-slot post-close cooldown
 TP_CYCLE_COOLDOWN_MS = 1_800_000.0     # Default 30 min post-TP restart cooldown
-GLOBAL_SL_COOLDOWN_MS = 3_600_000.0    # Default 1 hour post-global-SL cooldown
+GLOBAL_SL_COOLDOWN_MS = 7_200_000.0    # Default 120 min (2 hour) post-global-SL cooldown
 REARM_OUTER_BUF_PCT = 0.0003               # 0.03% outer-side re-arm hysteresis
 DEEP_DIP_BREAKEVEN_LEVEL = 2               # Trigger global breakeven once S2 (LONG) / L2 (SHORT) is reached
 DEEP_DIP_BREAKEVEN_SLIPPAGE_PAD_PCT = 0.0008  # +0.08% slippage safety cushion on top of round-trip fee
 DEEP_DIP_BREAKEVEN_MIN_BUFFER_PCT = 0.0018    # Minimum 0.18% breakeven buffer
 DEEP_DIP_BREAKEVEN_BUFFER_PCT = DEEP_DIP_BREAKEVEN_MIN_BUFFER_PCT  # Default/compat alias
 
-DEFAULT_TREND_PCT_LIST = [100.0, 50.0, 30.0, 10.0, 5.0]
-DEFAULT_OSC_PCT_LIST = [100.0, 100.0, 50.0, 30.0, 20.0]
+DEFAULT_TREND_PCT_LIST = [100.0, 70.0, 40.0, 100.0, 0.0]
+DEFAULT_OSC_PCT_LIST = [40.0, 40.0, 40.0, 40.0, 40.0]
 
 # Legacy lookup dicts kept for backward compatibility
 PYRAMID_LEVEL_RATIOS = {
@@ -148,6 +148,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         self.restart_cooldown_until_mono: float = 0.0
         self.restart_reason: str = ""  # "" | "TP_COOLDOWN" | "GLOBAL_SL_COOLDOWN"
         self._last_cycle_ended_by_sl: bool = False
+        self._last_sl_trigger_px_type: str = "mark"
         self._pending_conversions: List[dict] = []
 
     # ---------------- Strategy capability & formatting hooks ----------------
@@ -296,7 +297,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
 
     def _sync_cfg_scalars(self, cfg: SymbolStrategy):
         tp_min = max(0.0, float(getattr(cfg, "rev_tp_cooldown_min", 30.0) if getattr(cfg, "rev_tp_cooldown_min", None) is not None else 30.0))
-        sl_min = max(0.0, float(getattr(cfg, "rev_sl_cooldown_min", 60.0) if getattr(cfg, "rev_sl_cooldown_min", None) is not None else 60.0))
+        sl_min = max(0.0, float(getattr(cfg, "rev_sl_cooldown_min", 120.0) if getattr(cfg, "rev_sl_cooldown_min", None) is not None else 120.0))
         self._tp_cooldown_ms = tp_min * 60_000.0
         self._sl_cooldown_ms = sl_min * 60_000.0
         self.trail_trigger_level = self._effective_trail_trigger_level(cfg)
@@ -324,11 +325,12 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             round(float(cfg.grid_range_pct), 6),
             round(float(cfg.grid_stop_loss_pct), 6),
             int(cfg.price_precision),
-            str(getattr(cfg, "rev_l_pcts", "100,50,30,10,5") or "100,50,30,10,5").strip(),
-            str(getattr(cfg, "rev_s_pcts", "100,100,50,30,20") or "100,100,50,30,20").strip(),
+            str(getattr(cfg, "sl_trigger_px_type", "mark") or "mark"),
+            str(getattr(cfg, "rev_l_pcts", "100,70,40,100,0") or "100,70,40,100,0").strip(),
+            str(getattr(cfg, "rev_s_pcts", "40,40,40,40,40") or "40,40,40,40,40").strip(),
             round(float(getattr(cfg, "rev_c_pct", 100.0)), 2),
             round(float(getattr(cfg, "rev_tp_cooldown_min", 30.0)), 2),
-            round(float(getattr(cfg, "rev_sl_cooldown_min", 60.0)), 2),
+            round(float(getattr(cfg, "rev_sl_cooldown_min", 120.0)), 2),
             int(getattr(cfg, "rev_trail_start_level", 2)),
             round(float(getattr(cfg, "rev_trail_retracement_pct", 0.0080)), 6),
             str(getattr(cfg, "rev_max_level_mode", "CAP_TP") or "CAP_TP"),
@@ -442,13 +444,13 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         c_px = round(self.center_price, prec)
 
         l_ratios = parse_level_pct_ratios(
-            getattr(cfg, "rev_l_pcts", "100,50,30,10,5"),
+            getattr(cfg, "rev_l_pcts", "100,70,40,100,0"),
             n,
             DEFAULT_TREND_PCT_LIST,
             min_first_pct=1.0,
         )
         s_ratios = parse_level_pct_ratios(
-            getattr(cfg, "rev_s_pcts", "100,100,50,30,20"),
+            getattr(cfg, "rev_s_pcts", "40,40,40,40,40"),
             n,
             DEFAULT_OSC_PCT_LIST,
             min_first_pct=0.0,
@@ -962,16 +964,35 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
 
     # ---------------- Strategy lifecycle contract ----------------
 
+    def _refresh_idle_levels_in_locked_mode(self, cfg: SymbolStrategy):
+        """
+        Rebuilds ONLY still-IDLE template levels when user edits parameters (`order_usdt`, `grid_levels`,
+        `grid_step_pct`, `rev_l_pcts`, `rev_s_pcts`, `rev_c_pct`, `rev_max_level_mode`) mid-cycle while
+        holding open positions — preserving every non-IDLE (`OPEN`/`ENTERING`/`EXITING`) slot completely
+        untouched and preserving prior `armed`/cooldown state on existing IDLE slots.
+        """
+        if self.center_price <= 0 or self.locked_mode not in ("LONG", "SHORT"):
+            return
+        prev_levels = dict(self.levels)
+        self._build_levels(cfg, preserve_cooldowns=True)
+        for sid, old_lv in prev_levels.items():
+            if old_lv.get("status") != "IDLE":
+                self.levels[sid] = old_lv
+            elif sid in self.levels:
+                self.levels[sid]["armed"] = bool(old_lv.get("armed", True))
+
     def sync_config(self, cfg: SymbolStrategy, current_mid: float = 0.0, bbw_info: Optional[dict] = None):
         self.active_grid_mode = "REVERSE_OSCILLATING"
         self._sync_cfg_scalars(cfg)
         sig_params = self._compute_sig_params(cfg)
+        cur_sl_trig = str(getattr(cfg, "sl_trigger_px_type", "mark") or "mark")
 
         if self.center_price <= 0 and current_mid > 0:
             self.center_price = current_mid
             self.locked_mode = "NONE"
             self.cycle_phase = "ACTIVE"
             self._build_levels(cfg)
+            self._last_sl_trigger_px_type = cur_sl_trig
             self._last_user_sig_params = sig_params
             self._last_sig_params = sig_params
             return
@@ -979,6 +1000,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         if not self._has_active_slots() and self.locked_mode == "NONE" and sig_params != self._last_sig_params:
             if self.center_price > 0:
                 self._build_levels(cfg)
+            self._last_sl_trigger_px_type = cur_sl_trig
             self._last_user_sig_params = sig_params
             self._last_sig_params = sig_params
             self.clear_cooldowns()
@@ -993,30 +1015,40 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                 self.restart_cooldown_until_mono = self._cooldown_started_mono + cd_ms
                 if self.restart_reason == "GLOBAL_SL_COOLDOWN":
                     self._post_sl_cooldown_until_mono = self._cooldown_started_mono + cd_ms
+            self._last_sl_trigger_px_type = cur_sl_trig
             self._last_user_sig_params = sig_params
             self._last_sig_params = sig_params
             self._update_regime_reason()
         elif self._has_active_slots() and self.locked_mode in ("LONG", "SHORT"):
-            # Dynamically sync global_sl_price, trail_trigger_price, and full_tp_price while cycle is active
-            prec = self._calc_prec(cfg)
-            step = max(0.0001, float(cfg.grid_step_pct))
-            sl_pct = max(0.002, float(cfg.grid_stop_loss_pct))
-            n = max(1, int(cfg.grid_levels))
-            cap_at_max = self._effective_cap_at_max(cfg)
-            trig_lvl = self.trail_trigger_level
-            if self.locked_mode == "LONG":
-                sn = round(self.center_price * max(0.05, 1.0 - n * step), prec)
-                self.global_sl_price = round(sn * max(0.05, 1.0 - sl_pct), prec)
-                self.full_tp_price = self._calc_effective_full_tp_price(cfg)
-                self.trail_trigger_price = round(self.center_price * (1.0 + trig_lvl * step), prec)
+            if sig_params != self._last_sig_params:
+                sl_trig_changed = bool(self._last_sl_trigger_px_type and cur_sl_trig != self._last_sl_trigger_px_type)
+                # Refresh still-IDLE slots with new sizing/step/levels/mode while keeping all OPEN slots intact
+                self._refresh_idle_levels_in_locked_mode(cfg)
+                if sl_trig_changed:
+                    for lv in self.levels.values():
+                        if lv.get("status") == "OPEN" and lv.get("cond_sl_live"):
+                            lv["sl_trig_type_changed"] = True
+                self._last_sl_trigger_px_type = cur_sl_trig
+                self._last_user_sig_params = sig_params
+                self._last_sig_params = sig_params
             else:
-                ln = round(self.center_price * (1.0 + n * step), prec)
-                self.global_sl_price = round(ln * (1.0 + sl_pct), prec)
-                self.full_tp_price = self._calc_effective_full_tp_price(cfg)
-                self.trail_trigger_price = round(self.center_price * max(0.05, 1.0 - trig_lvl * step), prec)
-            self._last_user_sig_params = sig_params
-            self._last_sig_params = sig_params
-            self._update_regime_reason()
+                # Keep scalar prices aligned even without full sig change (e.g. fee/precision refresh)
+                prec = self._calc_prec(cfg)
+                step = max(0.0001, float(cfg.grid_step_pct))
+                sl_pct = max(0.002, float(cfg.grid_stop_loss_pct))
+                n = max(1, int(cfg.grid_levels))
+                trig_lvl = self.trail_trigger_level
+                if self.locked_mode == "LONG":
+                    sn = round(self.center_price * max(0.05, 1.0 - n * step), prec)
+                    self.global_sl_price = round(sn * max(0.05, 1.0 - sl_pct), prec)
+                    self.full_tp_price = self._calc_effective_full_tp_price(cfg)
+                    self.trail_trigger_price = round(self.center_price * (1.0 + trig_lvl * step), prec)
+                else:
+                    ln = round(self.center_price * (1.0 + n * step), prec)
+                    self.global_sl_price = round(ln * (1.0 + sl_pct), prec)
+                    self.full_tp_price = self._calc_effective_full_tp_price(cfg)
+                    self.trail_trigger_price = round(self.center_price * max(0.05, 1.0 - trig_lvl * step), prec)
+                self._update_regime_reason()
 
     def recenter(self, new_center: float, cfg: SymbolStrategy, bbw_info: Optional[dict] = None) -> bool:
         if new_center <= 0 or self._has_active_slots():
@@ -1116,13 +1148,25 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                             q_lv_sync["maker_tp_touched_mono"] = 0.0
             self.trail_trigger_price = round(self.center_price * (1.0 + trig_lvl * step), prec)
             new_gsl = round(s_n * max(0.05, 1.0 - sl_pct), prec)
-            if abs(new_gsl - self.global_sl_price) > 1e-9:
-                self.global_sl_price = new_gsl
-                for lv in self.levels.values():
-                    if lv["side"] == "LONG" and (lv.get("role") == "OSC" or not self.group_trail_active):
+            self.global_sl_price = new_gsl
+            for lv in self.levels.values():
+                if lv["side"] != "LONG":
+                    continue
+                trig_changed = bool(lv.pop("sl_trig_type_changed", False))
+                if lv.get("role") == "OSC" or not self.group_trail_active:
+                    cur_lv_sl = float(lv.get("sl_price") or 0.0)
+                    if abs(cur_lv_sl - new_gsl) > 1e-9 or trig_changed:
                         lv["sl_price"] = new_gsl
-                        if lv["status"] == "OPEN" and bid >= new_gsl * 1.0025:
+                        if (
+                            lv["status"] == "OPEN"
+                            and bid >= new_gsl * 1.0025
+                            and not (lv.get("maker_tp_live") and not lv.get("cond_sl_live"))
+                        ):
                             lv["sl_needs_amend"] = True
+                elif trig_changed and lv["status"] == "OPEN" and lv.get("cond_sl_live"):
+                    cur_lv_sl = float(lv.get("sl_price") or 0.0)
+                    if cur_lv_sl > 0 and bid >= cur_lv_sl * 1.0008:
+                        lv["sl_needs_amend"] = True
         elif self.locked_mode == "SHORT":
             l_n = round(self.center_price * (1.0 + n * step), prec)
             if (
@@ -1156,13 +1200,25 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                             qs_lv_sync["maker_tp_touched_mono"] = 0.0
             self.trail_trigger_price = round(self.center_price * max(0.05, 1.0 - trig_lvl * step), prec)
             new_gsl = round(l_n * (1.0 + sl_pct), prec)
-            if abs(new_gsl - self.global_sl_price) > 1e-9:
-                self.global_sl_price = new_gsl
-                for lv in self.levels.values():
-                    if lv["side"] == "SHORT" and (lv.get("role") == "OSC" or not self.group_trail_active):
+            self.global_sl_price = new_gsl
+            for lv in self.levels.values():
+                if lv["side"] != "SHORT":
+                    continue
+                trig_changed = bool(lv.pop("sl_trig_type_changed", False))
+                if lv.get("role") == "OSC" or not self.group_trail_active:
+                    cur_lv_sl = float(lv.get("sl_price") or 0.0)
+                    if abs(cur_lv_sl - new_gsl) > 1e-9 or trig_changed:
                         lv["sl_price"] = new_gsl
-                        if lv["status"] == "OPEN" and ask <= new_gsl * 0.9975:
+                        if (
+                            lv["status"] == "OPEN"
+                            and ask <= new_gsl * 0.9975
+                            and not (lv.get("maker_tp_live") and not lv.get("cond_sl_live"))
+                        ):
                             lv["sl_needs_amend"] = True
+                elif trig_changed and lv["status"] == "OPEN" and lv.get("cond_sl_live"):
+                    cur_lv_sl = float(lv.get("sl_price") or 0.0)
+                    if cur_lv_sl > 0 and ask <= cur_lv_sl * 0.9992:
+                        lv["sl_needs_amend"] = True
 
         # 0. Post-cycle reconcile & cooldown -> auto-reanchor to NONE once verified flat and cooldown elapsed
         if self.locked_mode in ("LONG", "SHORT") and not self._has_active_slots():
@@ -2005,6 +2061,11 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             serialized_slots.append(s_item)
         now_m = mono_ms()
         cd_rem_ms = max(0.0, self.restart_cooldown_until_mono - now_m)
+        cd_elapsed_ms = (
+            max(0.0, now_m - self._cooldown_started_mono)
+            if (self._cooldown_started_mono > 0 and self.cycle_phase in ("PENDING_RECONCILE", "COOLDOWN"))
+            else 0.0
+        )
         return {
             "strategy_type": self.strategy_type,
             "center_price": float(self.center_price or 0.0),
@@ -2027,6 +2088,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             "needs_flat_reconcile": bool(self.needs_flat_reconcile),
             "reconcile_verified": bool(self.reconcile_verified),
             "restart_cooldown_rem_ms": round(cd_rem_ms, 1),
+            "restart_cooldown_elapsed_ms": round(cd_elapsed_ms, 1),
             "restart_reason": self.restart_reason,
             "completed_cycles": int(self.completed_cycles or 0),
             "total_net_pnl": float(self.total_net_pnl or 0.0),
@@ -2083,9 +2145,20 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         self.needs_flat_reconcile = bool(data.get("needs_flat_reconcile", False))
         self.reconcile_verified = bool(data.get("reconcile_verified", True))
         self.restart_reason = str(data.get("restart_reason") or "")
+        self._last_sl_trigger_px_type = str(getattr(cfg, "sl_trigger_px_type", "mark") or "mark")
+        self._sync_cfg_scalars(cfg)
         cd_rem = float(data.get("restart_cooldown_rem_ms") or 0.0)
         if cd_rem > 0:
-            self.restart_cooldown_until_mono = mono_ms() + cd_rem
+            now_r = mono_ms()
+            self.restart_cooldown_until_mono = now_r + cd_rem
+            saved_elapsed = float(data.get("restart_cooldown_elapsed_ms") or 0.0)
+            if saved_elapsed > 0:
+                self._cooldown_started_mono = max(1.0, now_r - saved_elapsed)
+            else:
+                total_cd = self._sl_cooldown_ms if self.restart_reason == "GLOBAL_SL_COOLDOWN" else self._tp_cooldown_ms
+                self._cooldown_started_mono = max(1.0, now_r - max(0.0, total_cd - cd_rem))
+            if self.restart_reason == "GLOBAL_SL_COOLDOWN":
+                self._post_sl_cooldown_until_mono = self.restart_cooldown_until_mono
 
         for slot in open_slots_raw:
             sid = str(slot.get("slot_id") or "")

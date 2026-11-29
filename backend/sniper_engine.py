@@ -2286,7 +2286,19 @@ class BidirectionalSniperEngine:
         self._grid_block_log_ts.pop(cfg.symbol, None)
         self._register_symbol_internal(cfg)
         if cfg.symbol in self.grid_trackers:
-            self.grid_trackers[cfg.symbol].clear_cooldowns()
+            trk_cur = self.grid_trackers[cfg.symbol]
+            in_rev_post_cycle_cd = (
+                cfg.strategy_type == "REVERSE_GRID"
+                and getattr(trk_cur.strategy, "cycle_phase", "ACTIVE") in ("PENDING_RECONCILE", "COOLDOWN")
+            )
+            should_clear_cd = (
+                is_new
+                or (prev_cfg is not None and prev_cfg.strategy_type != cfg.strategy_type)
+                or (prev_cfg is not None and not prev_cfg.is_running and cfg.is_running)
+                or not in_rev_post_cycle_cd
+            )
+            if should_clear_cd:
+                trk_cur.clear_cooldowns()
         if is_new and cfg.symbol in self.math_states:
             self._seed_initial_ticks(cfg.symbol, cfg, self.math_states[cfg.symbol])
         if not self.is_guest_preview:
@@ -2304,7 +2316,15 @@ class BidirectionalSniperEngine:
             f"切换为【{strat_label}】并更新参数" if (prev_cfg and prev_cfg.strategy_type != cfg.strategy_type) else "更新合约策略参数"
         )
         if is_grid_strategy(cfg.strategy_type):
-            if cfg.strategy_type in ("LONG_SHORT_GRID", "REVERSE_GRID"):
+            if cfg.strategy_type == "REVERSE_GRID":
+                detail = (
+                    f"单格={cfg.order_usdt:g}U×{cfg.leverage}x, 档位={cfg.grid_levels}层/侧, "
+                    f"间距={cfg.grid_step_pct*100:.2f}%, 回撤={cfg.rev_trail_retracement_pct*100:.2f}%, "
+                    f"全局止损={cfg.grid_stop_loss_pct*100:.2f}%({cfg.sl_trigger_px_type}), "
+                    f"重锚=±{cfg.grid_range_pct*100:.2f}%, L比例={cfg.rev_l_pcts}, S比例={cfg.rev_s_pcts}, "
+                    f"C={cfg.rev_c_pct:g}%, 冷却={cfg.rev_tp_cooldown_min:g}m/{cfg.rev_sl_cooldown_min:g}m"
+                )
+            elif cfg.strategy_type == "LONG_SHORT_GRID":
                 detail = f"模式={cfg.grid_side_mode}, 档位={cfg.grid_levels}层/侧, 间距={cfg.grid_step_pct*100:.2f}%, 止盈={cfg.grid_take_profit_pct*100:.2f}%, 区间=±{cfg.grid_range_pct*100:.1f}%"
             else:
                 detail = (
@@ -2417,13 +2437,18 @@ class BidirectionalSniperEngine:
                 # 1. Diagnose current config
                 if new_cfg.grid_step_pct < 0.0055:
                     issues.append(f"网格步长偏窄 ({new_cfg.grid_step_pct*100:.2f}% < 推荐 0.60%)")
-                if new_cfg.grid_take_profit_pct < new_cfg.grid_step_pct - 1e-6:
+                if new_cfg.strategy_type != "REVERSE_GRID":
+                    if new_cfg.grid_take_profit_pct < new_cfg.grid_step_pct - 1e-6:
+                        issues.append(
+                            f"止盈低于步长倒挂 (TP={new_cfg.grid_take_profit_pct*100:.2f}% < Step={new_cfg.grid_step_pct*100:.2f}%)"
+                        )
+                    if new_cfg.grid_take_profit_pct <= eff_rt_fee:
+                        issues.append(
+                            f"止盈未覆盖双边费率 ({new_cfg.grid_take_profit_pct*100:.2f}% ≤ {eff_rt_fee*100:.2f}%)"
+                        )
+                elif new_cfg.grid_step_pct <= eff_rt_fee:
                     issues.append(
-                        f"止盈低于步长倒挂 (TP={new_cfg.grid_take_profit_pct*100:.2f}% < Step={new_cfg.grid_step_pct*100:.2f}%)"
-                    )
-                if new_cfg.grid_take_profit_pct <= eff_rt_fee:
-                    issues.append(
-                        f"止盈未覆盖双边费率 ({new_cfg.grid_take_profit_pct*100:.2f}% ≤ {eff_rt_fee*100:.2f}%)"
+                        f"网格步长未覆盖双边费率 ({new_cfg.grid_step_pct*100:.2f}% ≤ {eff_rt_fee*100:.2f}%)"
                     )
                 total_span = int(new_cfg.grid_levels) * float(new_cfg.grid_step_pct)
                 if new_cfg.strategy_type not in ("TREND_GRID", "REVERSE_GRID") and total_span > new_cfg.grid_range_pct + 1e-6:
@@ -2436,13 +2461,29 @@ class BidirectionalSniperEngine:
                     )
                 elif new_cfg.strategy_type == "REVERSE_GRID" and new_cfg.grid_stop_loss_pct <= new_cfg.grid_step_pct + 1e-6:
                     issues.append(
-                        f"单格止损小于等于步长 (SL={new_cfg.grid_stop_loss_pct*100:.2f}% ≤ Step={new_cfg.grid_step_pct*100:.2f}%)"
+                        f"全局止损距离小于等于步长 (SL={new_cfg.grid_stop_loss_pct*100:.2f}% ≤ Step={new_cfg.grid_step_pct*100:.2f}%)"
                     )
                 sl_roe_pct_cur = new_cfg.grid_stop_loss_pct * max(1, int(new_cfg.leverage)) * 100.0
                 if sl_roe_pct_cur > 35.0:
                     issues.append(
                         f"杠杆折算保证金止损偏高 ({new_cfg.grid_stop_loss_pct*100:.1f}%×{new_cfg.leverage}x={sl_roe_pct_cur:.0f}%)"
                     )
+                if new_cfg.strategy_type == "REVERSE_GRID":
+                    from backend.strategies.reverse_oscillating_grid import (
+                        DEFAULT_OSC_PCT_LIST,
+                        DEFAULT_TREND_PCT_LIST,
+                        ReverseOscillatingGridStrategy,
+                        parse_level_pct_ratios,
+                    )
+                    rev_n = max(1, int(new_cfg.grid_levels))
+                    rev_l_r = parse_level_pct_ratios(new_cfg.rev_l_pcts, rev_n, DEFAULT_TREND_PCT_LIST, min_first_pct=1.0)
+                    rev_s_r = parse_level_pct_ratios(new_cfg.rev_s_pcts, rev_n, DEFAULT_OSC_PCT_LIST, min_first_pct=0.0)
+                    cap_top = ReverseOscillatingGridStrategy._effective_cap_at_max(new_cfg)
+                    active_ratios = [r for r in (rev_l_r[: (rev_n - 1 if cap_top else rev_n)] + rev_s_r) if r > 1e-6]
+                    if float(new_cfg.rev_c_pct or 0.0) > 0:
+                        active_ratios.append(float(new_cfg.rev_c_pct) / 100.0)
+                    if active_ratios:
+                        thinnest_leg_usdt = round(float(new_cfg.order_usdt) * min(active_ratios), 2)
                 if new_cfg.strategy_type in ("TREND_GRID", "ADAPTIVE_GRID"):
                     dz_span = new_cfg.trend_dead_zone_mult * new_cfg.grid_step_pct
                     if dz_span > new_cfg.grid_range_pct:
@@ -2464,6 +2505,15 @@ class BidirectionalSniperEngine:
                     if ref_px > 0 and min_notional > new_cfg.order_usdt * 1.35:
                         issues.append(
                             f"单格金额({new_cfg.order_usdt:.1f}U)低于OKX最小开仓额({min_notional:.1f}U)"
+                        )
+                    elif (
+                        ref_px > 0
+                        and min_notional > 0
+                        and new_cfg.strategy_type == "REVERSE_GRID"
+                        and min_notional > thinnest_leg_usdt * 1.02
+                    ):
+                        issues.append(
+                            f"多空震荡最薄层({thinnest_leg_usdt:.1f}U)低于OKX最小开仓额({min_notional:.1f}U)"
                         )
                     elif (
                         ref_px > 0
@@ -2611,7 +2661,22 @@ class BidirectionalSniperEngine:
                                 if req.grid_stop_loss_pct is None and new_cfg.grid_stop_loss_pct <= new_cfg.grid_range_pct:
                                     new_cfg.grid_stop_loss_pct = round(min(0.90, new_cfg.grid_range_pct + 0.015), 4)
                     # Recompute post-apply thinnest leg for report accuracy
-                    if new_cfg.strategy_type in ("TREND_GRID", "ADAPTIVE_GRID") and new_cfg.trend_pyramid_decay and int(new_cfg.grid_levels) > 1:
+                    if new_cfg.strategy_type == "REVERSE_GRID":
+                        from backend.strategies.reverse_oscillating_grid import (
+                            DEFAULT_OSC_PCT_LIST,
+                            DEFAULT_TREND_PCT_LIST,
+                            ReverseOscillatingGridStrategy,
+                            parse_level_pct_ratios,
+                        )
+                        rev_n2 = max(1, int(new_cfg.grid_levels))
+                        rev_l_r2 = parse_level_pct_ratios(new_cfg.rev_l_pcts, rev_n2, DEFAULT_TREND_PCT_LIST, min_first_pct=1.0)
+                        rev_s_r2 = parse_level_pct_ratios(new_cfg.rev_s_pcts, rev_n2, DEFAULT_OSC_PCT_LIST, min_first_pct=0.0)
+                        cap_top2 = ReverseOscillatingGridStrategy._effective_cap_at_max(new_cfg)
+                        active_r2 = [r for r in (rev_l_r2[: (rev_n2 - 1 if cap_top2 else rev_n2)] + rev_s_r2) if r > 1e-6]
+                        if float(new_cfg.rev_c_pct or 0.0) > 0:
+                            active_r2.append(float(new_cfg.rev_c_pct) / 100.0)
+                        thinnest_leg_usdt = round(float(new_cfg.order_usdt) * min(active_r2), 2) if active_r2 else round(float(new_cfg.order_usdt), 2)
+                    elif new_cfg.strategy_type in ("TREND_GRID", "ADAPTIVE_GRID") and new_cfg.trend_pyramid_decay and int(new_cfg.grid_levels) > 1:
                         w_list2 = calc_pyramid_weights(int(new_cfg.grid_levels), True)
                         thinnest_leg_usdt = round(float(new_cfg.order_usdt) * int(new_cfg.grid_levels) * min(w_list2), 2)
                     else:
