@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <!-- Velvet Piano-Obsidian Base Gradient -->
+    <linearGradient id="obsidianBg" x1="8" y1="4" x2="56" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1d212a" />
+      <stop offset="42%" stop-color="#0b0c10" />
+      <stop offset="100%" stop-color="#050608" />
+    </linearGradient>
+
+    <!-- Subtle Top-Left Satin Specular Sheen -->
+    <radialGradient id="topSheen" cx="22%" cy="14%" r="64%">
+      <stop offset="0%" stop-color="#fff1d6" stop-opacity="0.14" />
+      <stop offset="48%" stop-color="#d8b06a" stop-opacity="0.03" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Warm Champagne Medallion Ambient Halo -->
+    <radialGradient id="goldAura" cx="50%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#e5be78" stop-opacity="0.24" />
+      <stop offset="55%" stop-color="#c99a52" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Brushed Champagne Gold Metallic Rim -->
+    <linearGradient id="goldBezel" x1="10" y1="6" x2="54" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fae6be" stop-opacity="0.88" />
+      <stop offset="38%" stop-color="#d9b16b" stop-opacity="0.52" />
+      <stop offset="72%" stop-color="#8c6832" stop-opacity="0.34" />
+      <stop offset="100%" stop-color="#f2d6a2" stop-opacity="0.62" />
+    </linearGradient>
+
+    <!-- Lustrous Champagne Gold Precision Pulse Stroke -->
+    <linearGradient id="goldMark" x1="12" y1="18" x2="52" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fff4db" />
+      <stop offset="35%" stop-color="#f0d199" />
+      <stop offset="72%" stop-color="#d5a95f" />
+      <stop offset="100%" stop-color="#f6dfb2" />
+    </linearGradient>
+
+    <!-- Soft Drop Shadow Under Pulse Mark -->
+    <filter id="markGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.2" flood-color="#e2b564" flood-opacity="0.36" />
+    </filter>
+  </defs>
+
+  <!-- Sculpted Obsidian Squircle -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#obsidianBg)" />
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#topSheen)" />
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#goldAura)" />
+
+  <!-- Subtle Inner Hairline Horizon Axis (Quant Equilibrium Line) -->
+  <line x1="12" y1="32" x2="52" y2="32" stroke="#f0d199" stroke-opacity="0.14" stroke-width="1" stroke-linecap="round" />
+
+  <!-- Minimalist Champagne Gold Quant Pulse Mark -->
+  <path
+    d="M12.5 32 H21.2 L27.6 17.2 L36.4 46.8 L42.8 32 H51.5"
+    stroke="url(#goldMark)"
+    stroke-width="4.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    filter="url(#markGlow)"
+  />
+
+  <!-- Crisp Machined Gold Outer Bezel -->
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="url(#goldBezel)" stroke-width="1.5" />
+</svg>

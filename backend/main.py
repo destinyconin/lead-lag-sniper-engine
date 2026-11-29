@@ -1796,6 +1796,22 @@ if os.path.isdir(FRONTEND_DIST):
     async def serve_spa(full_path: str):
         if full_path == "api" or full_path.startswith("api/"):
             return JSONResponse({"detail": "API endpoint not found"}, status_code=404)
+        # Serve root-level static public assets (favicon.svg, favicon.ico, apple-touch-icon.png, etc.) safely
+        clean_path = full_path.lstrip("/")
+        if clean_path and clean_path != "index.html" and not clean_path.endswith("/"):
+            dist_root = os.path.realpath(FRONTEND_DIST)
+            candidate = os.path.realpath(os.path.join(dist_root, clean_path))
+            if candidate.startswith(dist_root + os.sep) and os.path.isfile(candidate):
+                media_type = (
+                    "image/svg+xml"
+                    if candidate.endswith(".svg")
+                    else ("image/x-icon" if candidate.endswith(".ico") else None)
+                )
+                return FileResponse(
+                    candidate,
+                    media_type=media_type,
+                    headers={"Cache-Control": "public, max-age=86400"},
+                )
         index_file = os.path.join(FRONTEND_DIST, "index.html")
         if os.path.isfile(index_file):
             return FileResponse(
