@@ -403,7 +403,7 @@ class ExecutionAdapter:
         self._okx_account_meta: Dict[str, dict] = {}
         self._meta_locks: Dict[str, asyncio.Lock] = {}
         self._usdt_avail_by_key: Dict[str, float] = {}
-        self._leverage_configured: Dict[Tuple[str, str, int, str, str], float] = {}
+        self._leverage_configured: Dict[Tuple[str, ...], Any] = {}
         self._http_clients: Dict[Tuple[int, Optional[str]], httpx.AsyncClient] = {}
         self._retired_http_clients: List[Tuple[int, httpx.AsyncClient]] = []
 
@@ -1571,10 +1571,14 @@ class ExecutionAdapter:
         lever_int = max(1, min(max_lev, int(round(leverage))))
         eff_mgn = "isolated" if str(mgn_mode or "cross").lower() == "isolated" else "cross"
         ps_key = ("long" if side == "LONG" else "short") if (eff_mgn == "isolated" and pos_mode == "long_short_mode" and side) else ""
-        cache_key = (creds[0], inst_id, lever_int, pos_mode, f"{eff_mgn}:{ps_key}")
+        cache_key = (creds[0], inst_id, pos_mode, f"{eff_mgn}:{ps_key}")
         now_m = mono_ms()
-        last_ok = float(self._leverage_configured.get(cache_key) or 0.0)
-        if last_ok > 0.0 and (now_m - last_ok < 600_000.0):
+        cached_val = self._leverage_configured.get(cache_key)
+        if isinstance(cached_val, tuple) and len(cached_val) == 2:
+            last_lev, last_ok = int(cached_val[0]), float(cached_val[1] or 0.0)
+        else:
+            last_lev, last_ok = 0, 0.0
+        if last_lev == lever_int and last_ok > 0.0 and (now_m - last_ok < 600_000.0):
             return True, ""
         try:
             payload: Dict[str, Any] = {"instId": inst_id, "lever": str(lever_int), "mgnMode": eff_mgn}
@@ -1584,11 +1588,38 @@ class ExecutionAdapter:
             res = await self._okx_request(client, creds, "POST", "/api/v5/account/set-leverage", payload)
             code = str(res.get("code", ""))
             if code == "0":
-                self._leverage_configured[cache_key] = now_m
+                self._leverage_configured[cache_key] = (lever_int, now_m)
                 return True, ""
             return False, f"OKX 设置杠杆失败 ({code}): {OKX_ERROR_MAP.get(code, res.get('msg', ''))}"
         except Exception as e:
             return False, f"OKX 设置杠杆网络异常 ({type(e).__name__})"
+
+    async def sync_symbol_leverage(
+        self, cfg: SymbolStrategy, exchange_cfg: Optional[dict] = None
+    ) -> Tuple[bool, str]:
+        """Pushes updated `cfg.leverage` to OKX immediately when user edits leverage on a live symbol."""
+        risk = self._get_risk_cfg()
+        if risk.trading_mode != "LIVE":
+            return True, ""
+        creds = self._extract_okx_creds(exchange_cfg)
+        if not creds:
+            return False, "未配置有效 OKX API 凭证"
+        inst_id = to_okx_inst_id(cfg.symbol)
+        proxy = get_system_proxy()
+        try:
+            async with self._borrow_http_client(proxy, timeout=4.0) as client:
+                meta = await self.ensure_okx_account_meta(client, creds)
+                pos_mode = str(meta.get("pos_mode") or "net_mode")
+                return await self.ensure_leverage(
+                    client=client,
+                    creds=creds,
+                    inst_id=inst_id,
+                    leverage=float(cfg.leverage),
+                    pos_mode=pos_mode,
+                    mgn_mode="cross",
+                )
+        except Exception as e:
+            return False, f"同步杠杆异常 ({type(e).__name__})"
 
     @staticmethod
     def _calc_okx_entry_sz(

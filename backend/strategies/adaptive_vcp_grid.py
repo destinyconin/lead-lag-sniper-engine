@@ -23,6 +23,12 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
     default_grid_mode = "MEAN_REVERSION"
     default_regime_reason = "等待 15m/1H BBW 波动率样本（暂保持当前模式）"
 
+    def __init__(self, symbol: str):
+        super().__init__(symbol)
+        self._last_round_trip_fee: float = 0.0010
+        self._last_sl_trigger_px_type: str = "mark"
+        self._last_use_post_only_tp: bool = True
+
     def supports_maker_tp(self, cfg: SymbolStrategy) -> bool:
         return bool(cfg.use_post_only_tp) and self.active_grid_mode == "MEAN_REVERSION"
 
@@ -196,6 +202,8 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
             int(cfg.price_precision),
             str(cfg.bbw_timeframe),
             round(float(cfg.bbw_squeeze_percentile), 2),
+            str(getattr(cfg, "sl_trigger_px_type", "mark") or "mark"),
+            bool(getattr(cfg, "use_post_only_tp", True)),
         )
 
     def _compute_sig_params(
@@ -420,17 +428,132 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
 
     # ---------------- Lifecycle & Tick Evaluation ----------------
 
+    def _refresh_active_adaptive_on_user_edit(
+        self,
+        cfg: SymbolStrategy,
+        valid_bbw: Optional[dict],
+        sl_trig_changed: bool,
+        po_tp_changed: bool,
+    ):
+        saved_lp = self.long_peak_price
+        saved_st = self.short_trough_price
+        saved_lts = self.long_trail_stop_price
+        saved_sts = self.short_trail_stop_price
+        prev_levels = dict(self.levels)
+        self._build_levels(cfg, bbw_info=valid_bbw, preserve_cooldowns=True)
+        self.long_peak_price = saved_lp
+        self.short_trough_price = saved_st
+        self.long_trail_stop_price = saved_lts
+        self.short_trail_stop_price = saved_sts
+
+        prec = self._calc_prec(cfg)
+        step = max(0.0001, float(cfg.grid_step_pct))
+        sl_pct = max(0.002, float(cfg.grid_stop_loss_pct))
+        tp_pct = float(cfg.grid_take_profit_pct)
+        rt_fee = max(0.0, float(self._last_round_trip_fee or 0.0010))
+        cur_po_tp = bool(getattr(cfg, "use_post_only_tp", True))
+
+        for sid, old_lv in prev_levels.items():
+            if old_lv.get("status") != "IDLE":
+                self.levels[sid] = old_lv
+
+        if self.active_grid_mode == "TREND_BREAKOUT":
+            sl_buf = max(0.0035, step * 0.55)
+            tick_unit = 10.0 ** (-prec)
+            max_l1_sl_dist = min(
+                sl_pct,
+                max(float(cfg.trend_dead_zone_mult) * step * 1.30, step * 2.55, 0.012),
+            )
+            solo_half_lock_move = max(0.65 * step, rt_fee + 0.0030)
+            for lv in self.levels.values():
+                if lv.get("status") != "OPEN":
+                    continue
+                ep = float(lv.get("entry_price") or 0.0)
+                cur_sl = float(lv.get("sl_price") or 0.0)
+                if int(lv.get("level_idx") or 0) == 1 and ep > 0:
+                    if lv.get("side") == "LONG" and cur_sl < ep and self.long_peak_price < ep * (1.0 + solo_half_lock_move):
+                        safe_cap_l = min(round(ep * max(0.05, 1.0 - sl_buf), prec), round(ep - tick_unit, prec))
+                        raw_sl = round(max(self.center_price, ep * max(0.05, 1.0 - max_l1_sl_dist)), prec)
+                        new_sl = min(raw_sl, safe_cap_l)
+                        if abs(new_sl - cur_sl) > 1e-9:
+                            lv["sl_price"] = new_sl
+                            lv["sl_needs_amend"] = True
+                    elif (
+                        lv.get("side") == "SHORT"
+                        and (cur_sl <= 0 or cur_sl > ep)
+                        and (self.short_trough_price <= 0 or self.short_trough_price > ep * max(0.05, 1.0 - solo_half_lock_move))
+                    ):
+                        safe_floor_s = max(round(ep * (1.0 + sl_buf), prec), round(ep + tick_unit, prec))
+                        raw_sl = round(min(self.center_price, ep * (1.0 + max_l1_sl_dist)), prec)
+                        new_sl = max(raw_sl, safe_floor_s)
+                        if abs(new_sl - cur_sl) > 1e-9:
+                            lv["sl_price"] = new_sl
+                            lv["sl_needs_amend"] = True
+                if sl_trig_changed and lv.get("cond_sl_live"):
+                    lv["sl_needs_amend"] = True
+            self._sync_trend_pyramid_triggers(cfg, force_align=True)
+        else:
+            for sid, lv in self.levels.items():
+                if lv.get("status") != "OPEN":
+                    continue
+                ep = float(lv.get("entry_price") or 0.0)
+                if ep <= 0:
+                    continue
+                old_tp = float(lv.get("tp_price") or 0.0)
+                old_sl = float(lv.get("sl_price") or 0.0)
+                if lv.get("side") == "LONG":
+                    new_tp = round(ep * (1.0 + tp_pct + rt_fee), prec)
+                    base_sl = (
+                        self.center_price * max(0.05, 1.0 - sl_pct)
+                        if self.center_price > 0
+                        else ep * max(0.05, 1.0 - sl_pct)
+                    )
+                    new_sl = (
+                        round(min(base_sl, ep * max(0.05, 1.0 - max(step, 0.005))), prec)
+                        if (lv.get("recovered") or base_sl >= ep)
+                        else round(base_sl, prec)
+                    )
+                else:
+                    new_tp = round(ep * max(0.05, 1.0 - tp_pct - rt_fee), prec)
+                    base_sl = self.center_price * (1.0 + sl_pct) if self.center_price > 0 else ep * (1.0 + sl_pct)
+                    new_sl = (
+                        round(max(base_sl, ep * (1.0 + max(step, 0.005))), prec)
+                        if (lv.get("recovered") or base_sl <= ep)
+                        else round(base_sl, prec)
+                    )
+                if abs(new_tp - old_tp) > 1e-9:
+                    lv["tp_price"] = new_tp
+                    if lv.get("maker_tp_live") and cur_po_tp:
+                        lv["tp_needs_replace"] = True
+                if abs(new_sl - old_sl) > 1e-9 or sl_trig_changed:
+                    lv["sl_price"] = new_sl
+                    if not (lv.get("maker_tp_live") and not lv.get("cond_sl_live")):
+                        lv["sl_needs_amend"] = True
+                if po_tp_changed:
+                    if not cur_po_tp:
+                        if lv.get("maker_tp_live"):
+                            lv["tp_needs_cancel_to_sl"] = True
+                            lv.pop("tp_needs_place", None)
+                            lv.pop("tp_needs_replace", None)
+                    else:
+                        if not lv.get("maker_tp_live") and self.should_place_maker_tp_for_slot(sid, cfg):
+                            lv["tp_needs_place"] = True
+
     def sync_config(self, cfg: SymbolStrategy, current_mid: float = 0.0, bbw_info: Optional[dict] = None):
         valid_bbw = self._get_valid_bbw(cfg, bbw_info=bbw_info)
         target_mode, reason = self._resolve_target_mode(cfg, bbw_info=valid_bbw)
         user_sig = self._compute_user_sig_params(cfg, target_mode)
         sig_params = self._compute_sig_params(cfg, target_mode, bbw_info=valid_bbw)
+        cur_sl_trig = str(getattr(cfg, "sl_trigger_px_type", "mark") or "mark")
+        cur_po_tp = bool(getattr(cfg, "use_post_only_tp", True))
 
         if self.center_price <= 0 and current_mid > 0:
             self.active_grid_mode = target_mode
             self.last_regime_reason = reason
             self.center_price = current_mid
             self._build_levels(cfg, bbw_info=valid_bbw)
+            self._last_sl_trigger_px_type = cur_sl_trig
+            self._last_use_post_only_tp = cur_po_tp
             self._last_user_sig_params = user_sig
             self._last_sig_params = sig_params
             return
@@ -448,8 +571,19 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
                     self._needs_post_trend_recenter = False
                 elif not bb_only_update:
                     self._needs_post_trend_recenter = False
+                    eff_rng = float(cfg.grid_range_pct)
+                    if self.active_grid_mode == "TREND_BREAKOUT":
+                        eff_rng = max(eff_rng, float(cfg.trend_dead_zone_mult) * max(0.0001, float(cfg.grid_step_pct)) * 1.15)
+                    if (
+                        current_mid > 0
+                        and self.center_price > 0
+                        and abs(current_mid - self.center_price) / self.center_price > eff_rng
+                    ):
+                        self.center_price = current_mid
                 if self.center_price > 0:
                     self._build_levels(cfg, bbw_info=valid_bbw, preserve_cooldowns=bb_only_update)
+                self._last_sl_trigger_px_type = cur_sl_trig
+                self._last_use_post_only_tp = cur_po_tp
                 self._last_user_sig_params = user_sig
                 self._last_sig_params = sig_params
                 if not bb_only_update:
@@ -458,6 +592,21 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
                     self._pending_regime_log = (
                         f"[VCP双模式切换] {self.symbol} 空仓切换 {prev_mode} → {target_mode} | {reason}"
                     )
+        else:
+            locked_user_sig = self._compute_user_sig_params(cfg, self.active_grid_mode)
+            if self._last_user_sig_params is not None and locked_user_sig != self._last_user_sig_params:
+                sl_trig_changed = bool(self._last_sl_trigger_px_type and cur_sl_trig != self._last_sl_trigger_px_type)
+                po_tp_changed = (cur_po_tp != bool(self._last_use_post_only_tp))
+                self._refresh_active_adaptive_on_user_edit(
+                    cfg,
+                    valid_bbw=valid_bbw,
+                    sl_trig_changed=sl_trig_changed,
+                    po_tp_changed=po_tp_changed,
+                )
+                self._last_sl_trigger_px_type = cur_sl_trig
+                self._last_use_post_only_tp = cur_po_tp
+                self._last_user_sig_params = locked_user_sig
+                self._last_sig_params = self._compute_sig_params(cfg, self.active_grid_mode, bbw_info=valid_bbw)
 
     def recenter(self, new_center: float, cfg: SymbolStrategy, bbw_info: Optional[dict] = None) -> bool:
         if new_center <= 0 or self._has_active_slots():
@@ -787,6 +936,8 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
             return [], []
 
         now_m = mono_ms()
+        if round_trip_fee > 0:
+            self._last_round_trip_fee = float(round_trip_fee)
         if force_exit_all:
             return [], self._evaluate_kill_switch_exits(bid, ask, now_m)
 
@@ -975,7 +1126,7 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
 
         return entries, exits
 
-    def _sync_trend_pyramid_triggers(self, cfg: SymbolStrategy):
+    def _sync_trend_pyramid_triggers(self, cfg: SymbolStrategy, force_align: bool = False):
         if self.active_grid_mode != "TREND_BREAKOUT":
             return
         prec = self._calc_prec(cfg)
@@ -999,7 +1150,7 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
                     continue
                 delta = int(lv.get("level_idx") or top_idx + 1) - top_idx
                 exp_trig = round(anchor * (1.0 + delta * step), prec)
-                if float(lv.get("trigger_price") or 0.0) > exp_trig:
+                if force_align or float(lv.get("trigger_price") or 0.0) > exp_trig:
                     lv["trigger_price"] = exp_trig
                     lv["sl_price"] = round(prev_px, prec)
                 prev_px = float(lv["trigger_price"])
@@ -1022,7 +1173,7 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
                     continue
                 delta = int(lv.get("level_idx") or top_idx + 1) - top_idx
                 exp_trig = round(anchor * max(0.05, 1.0 - delta * step), prec)
-                if float(lv.get("trigger_price") or 0.0) < exp_trig:
+                if force_align or float(lv.get("trigger_price") or 0.0) < exp_trig:
                     lv["trigger_price"] = exp_trig
                     lv["sl_price"] = round(prev_px, prec)
                 prev_px = float(lv["trigger_price"])
@@ -1040,6 +1191,8 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
         lv = self.levels.get(slot_id)
         if not lv:
             return
+        if round_trip_fee > 0:
+            self._last_round_trip_fee = float(round_trip_fee)
         lv["status"] = "OPEN"
         lv["entry_price"] = entry_price
         lv["filled_qty"] = filled_qty
@@ -1223,6 +1376,10 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
                 lv["cond_sl_algo_id"] = ""
                 lv["cond_sl_live"] = False
                 lv["cond_sl_touched_mono"] = 0.0
+                lv.pop("tp_needs_place", None)
+                lv.pop("tp_needs_replace", None)
+                lv.pop("tp_needs_cancel_to_sl", None)
+                lv.pop("maker_tp_placed_price", None)
                 lv.pop("exiting_is_sl", None)
                 lv.pop("recovered", None)
         if not self._has_active_slots("LONG"):
@@ -1255,6 +1412,10 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
                 lv["cond_sl_live"] = False
                 lv["cond_sl_touched_mono"] = 0.0
                 lv.pop("sl_needs_amend", None)
+                lv.pop("tp_needs_place", None)
+                lv.pop("tp_needs_replace", None)
+                lv.pop("tp_needs_cancel_to_sl", None)
+                lv.pop("maker_tp_placed_price", None)
                 lv.pop("exiting_is_sl", None)
                 lv.pop("recovered", None)
         if is_sl and self.active_grid_mode == "MEAN_REVERSION":
@@ -1303,6 +1464,8 @@ class AdaptiveVcpGridStrategy(BaseGridStrategy):
         if c_px > 0:
             self.center_price = c_px
             self._build_levels(cfg, bbw_info=self.last_bbw_info)
+            self._last_sl_trigger_px_type = str(getattr(cfg, "sl_trigger_px_type", "mark") or "mark")
+            self._last_use_post_only_tp = bool(getattr(cfg, "use_post_only_tp", True))
             self._last_user_sig_params = self._compute_user_sig_params(cfg, self.active_grid_mode)
             self._last_sig_params = self._compute_sig_params(cfg, self.active_grid_mode, bbw_info=self.last_bbw_info)
         self.completed_cycles = int(data.get("completed_cycles") or self.completed_cycles)

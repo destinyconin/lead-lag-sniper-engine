@@ -20,6 +20,12 @@ class MeanReversionGridStrategy(BaseGridStrategy):
     default_grid_mode = "MEAN_REVERSION"
     default_regime_reason = "手动指定传统震荡网格（跌破接多 / 涨破开空 · 双向网格套利）"
 
+    def __init__(self, symbol: str):
+        super().__init__(symbol)
+        self._last_round_trip_fee: float = 0.0010
+        self._last_sl_trigger_px_type: str = "mark"
+        self._last_use_post_only_tp: bool = True
+
     def supports_maker_tp(self, cfg: SymbolStrategy) -> bool:
         return bool(cfg.use_post_only_tp)
 
@@ -47,6 +53,8 @@ class MeanReversionGridStrategy(BaseGridStrategy):
             round(float(cfg.grid_range_pct), 6),
             round(float(cfg.grid_stop_loss_pct), 6),
             int(cfg.price_precision),
+            str(getattr(cfg, "sl_trigger_px_type", "mark") or "mark"),
+            bool(getattr(cfg, "use_post_only_tp", True)),
         )
 
     def _build_levels(self, cfg: SymbolStrategy, preserve_cooldowns: bool = False):
@@ -133,24 +141,107 @@ class MeanReversionGridStrategy(BaseGridStrategy):
 
         self.levels = new_levels
 
+    def _sync_open_slots_after_param_edit(
+        self, cfg: SymbolStrategy, sl_trig_changed: bool, po_tp_changed: bool
+    ):
+        prec = self._calc_prec(cfg)
+        tp_pct = float(cfg.grid_take_profit_pct)
+        sl_pct = float(cfg.grid_stop_loss_pct)
+        step = max(0.0001, float(cfg.grid_step_pct))
+        rt_fee = max(0.0, float(self._last_round_trip_fee or 0.0010))
+        cur_po_tp = bool(getattr(cfg, "use_post_only_tp", True))
+
+        for sid, lv in self.levels.items():
+            if lv.get("status") != "OPEN":
+                continue
+            ep = float(lv.get("entry_price") or 0.0)
+            if ep <= 0:
+                continue
+            old_tp = float(lv.get("tp_price") or 0.0)
+            old_sl = float(lv.get("sl_price") or 0.0)
+            if lv.get("side") == "LONG":
+                new_tp = round(ep * (1.0 + tp_pct + rt_fee), prec)
+                base_sl = (
+                    self.center_price * max(0.05, 1.0 - sl_pct)
+                    if self.center_price > 0
+                    else ep * max(0.05, 1.0 - sl_pct)
+                )
+                if lv.get("recovered") or base_sl >= ep:
+                    new_sl = round(min(base_sl, ep * max(0.05, 1.0 - max(step, 0.005))), prec)
+                else:
+                    new_sl = round(base_sl, prec)
+            else:
+                new_tp = round(ep * max(0.05, 1.0 - tp_pct - rt_fee), prec)
+                base_sl = self.center_price * (1.0 + sl_pct) if self.center_price > 0 else ep * (1.0 + sl_pct)
+                if lv.get("recovered") or base_sl <= ep:
+                    new_sl = round(max(base_sl, ep * (1.0 + max(step, 0.005))), prec)
+                else:
+                    new_sl = round(base_sl, prec)
+
+            if abs(new_tp - old_tp) > 1e-9:
+                lv["tp_price"] = new_tp
+                if lv.get("maker_tp_live") and cur_po_tp:
+                    lv["tp_needs_replace"] = True
+
+            if abs(new_sl - old_sl) > 1e-9 or sl_trig_changed:
+                lv["sl_price"] = new_sl
+                if not (lv.get("maker_tp_live") and not lv.get("cond_sl_live")):
+                    lv["sl_needs_amend"] = True
+
+            if po_tp_changed:
+                if not cur_po_tp:
+                    if lv.get("maker_tp_live"):
+                        lv["tp_needs_cancel_to_sl"] = True
+                        lv.pop("tp_needs_place", None)
+                        lv.pop("tp_needs_replace", None)
+                else:
+                    if not lv.get("maker_tp_live") and self.should_place_maker_tp_for_slot(sid, cfg):
+                        lv["tp_needs_place"] = True
+
     def sync_config(self, cfg: SymbolStrategy, current_mid: float = 0.0, bbw_info: Optional[dict] = None):
         self.active_grid_mode = "MEAN_REVERSION"
         self.last_regime_reason = self.default_regime_reason
         sig_params = self._compute_sig_params(cfg)
+        cur_sl_trig = str(getattr(cfg, "sl_trigger_px_type", "mark") or "mark")
+        cur_po_tp = bool(getattr(cfg, "use_post_only_tp", True))
 
         if self.center_price <= 0 and current_mid > 0:
             self.center_price = current_mid
             self._build_levels(cfg)
+            self._last_sl_trigger_px_type = cur_sl_trig
+            self._last_use_post_only_tp = cur_po_tp
             self._last_user_sig_params = sig_params
             self._last_sig_params = sig_params
             return
 
         if not self._has_active_slots() and sig_params != self._last_sig_params:
+            eff_rng = max(float(cfg.grid_range_pct), float(cfg.grid_step_pct) * 1.15)
+            if (
+                current_mid > 0
+                and self.center_price > 0
+                and abs(current_mid - self.center_price) / self.center_price > eff_rng
+            ):
+                self.center_price = current_mid
             if self.center_price > 0:
                 self._build_levels(cfg)
+            self._last_sl_trigger_px_type = cur_sl_trig
+            self._last_use_post_only_tp = cur_po_tp
             self._last_user_sig_params = sig_params
             self._last_sig_params = sig_params
             self.clear_cooldowns()
+        elif self._has_active_slots() and sig_params != self._last_sig_params:
+            sl_trig_changed = bool(self._last_sl_trigger_px_type and cur_sl_trig != self._last_sl_trigger_px_type)
+            po_tp_changed = (cur_po_tp != bool(self._last_use_post_only_tp))
+            prev_levels = dict(self.levels)
+            self._build_levels(cfg, preserve_cooldowns=True)
+            for sid, old_lv in prev_levels.items():
+                if old_lv.get("status") != "IDLE":
+                    self.levels[sid] = old_lv
+            self._sync_open_slots_after_param_edit(cfg, sl_trig_changed=sl_trig_changed, po_tp_changed=po_tp_changed)
+            self._last_sl_trigger_px_type = cur_sl_trig
+            self._last_use_post_only_tp = cur_po_tp
+            self._last_user_sig_params = sig_params
+            self._last_sig_params = sig_params
 
     def recenter(self, new_center: float, cfg: SymbolStrategy, bbw_info: Optional[dict] = None) -> bool:
         if new_center <= 0 or self._has_active_slots():
@@ -192,6 +283,8 @@ class MeanReversionGridStrategy(BaseGridStrategy):
             return [], []
 
         now_m = mono_ms()
+        if round_trip_fee > 0:
+            self._last_round_trip_fee = float(round_trip_fee)
         if force_exit_all:
             return [], self._evaluate_kill_switch_exits(bid, ask, now_m)
 
@@ -357,6 +450,8 @@ class MeanReversionGridStrategy(BaseGridStrategy):
         lv = self.levels.get(slot_id)
         if not lv:
             return
+        if round_trip_fee > 0:
+            self._last_round_trip_fee = float(round_trip_fee)
         lv["status"] = "OPEN"
         lv["entry_price"] = entry_price
         lv["filled_qty"] = filled_qty
@@ -461,6 +556,10 @@ class MeanReversionGridStrategy(BaseGridStrategy):
         lv["cond_sl_algo_id"] = ""
         lv["cond_sl_live"] = False
         lv["cond_sl_touched_mono"] = 0.0
+        lv.pop("tp_needs_place", None)
+        lv.pop("tp_needs_replace", None)
+        lv.pop("tp_needs_cancel_to_sl", None)
+        lv.pop("maker_tp_placed_price", None)
         lv.pop("exiting_is_sl", None)
         lv.pop("recovered", None)
 
@@ -485,6 +584,10 @@ class MeanReversionGridStrategy(BaseGridStrategy):
                 lv["cond_sl_algo_id"] = ""
                 lv["cond_sl_live"] = False
                 lv["cond_sl_touched_mono"] = 0.0
+                lv.pop("tp_needs_place", None)
+                lv.pop("tp_needs_replace", None)
+                lv.pop("tp_needs_cancel_to_sl", None)
+                lv.pop("maker_tp_placed_price", None)
                 lv.pop("sl_needs_amend", None)
                 lv.pop("exiting_is_sl", None)
                 lv.pop("recovered", None)
@@ -519,6 +622,8 @@ class MeanReversionGridStrategy(BaseGridStrategy):
             self.center_price = c_px
             self._build_levels(cfg)
             sig_params = self._compute_sig_params(cfg)
+            self._last_sl_trigger_px_type = str(getattr(cfg, "sl_trigger_px_type", "mark") or "mark")
+            self._last_use_post_only_tp = bool(getattr(cfg, "use_post_only_tp", True))
             self._last_user_sig_params = sig_params
             self._last_sig_params = sig_params
         self.completed_cycles = int(data.get("completed_cycles") or self.completed_cycles)

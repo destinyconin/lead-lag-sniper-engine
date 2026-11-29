@@ -7666,6 +7666,393 @@ def test_reverse_grid_live_param_sync_and_new_symbol_defaults():
         assert 108.0 <= rem_min <= 112.0
 
 
+def test_mu_blind_zone_recenter_and_group_tp_cost_floor():
+    from backend.grid_engine import LongShortGridTracker
+    """
+    Regression test for MU/USDT:USDT loss (center=620.085, live=647.90, N=5, step=0.008, range=0.046):
+      1. Idle NONE auto-recenter closes the [+4.0%, +4.6%] blind zone before L5 (644.89).
+      2. sync_config on parameter edit while NONE & drifted >=1.5*step re-anchors center to live mid.
+      3. Even when grid_recenter_enabled=False, NONE mode blocks opening Q above L5.
+      4. Even if Q opened above raw L_N (or user shrank grid_levels/grid_step_pct mid-position),
+         full_tp_price is floored at open_vwap * (1 + breakeven_buffer), preventing underwater GRID_GROUP_TP.
+    """
+    mu_cfg = SymbolStrategy(
+        symbol="MU/USDT:USDT",
+        strategy_type="REVERSE_GRID",
+        order_usdt=8.0,
+        leverage=5,
+        grid_levels=5,
+        grid_step_pct=0.008,
+        grid_range_pct=0.046,
+        grid_stop_loss_pct=0.038,
+        price_precision=2,
+    )
+    # 1) evaluate_tick auto-recenters at 647.90 (+4.49%, inside old [4.0%, 4.6%] blind zone) instead of buying Q!
+    trk = LongShortGridTracker("MU/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk.sync_config(mu_cfg, current_mid=620.085)
+    assert trk.center_price == 620.085
+    en, ex = trk.evaluate_tick(647.88, 647.90, 647.89, mu_cfg, is_net_mode=False, round_trip_fee=0.0010)
+    assert en == [] and ex == []
+    assert trk.center_price == 647.89
+    assert trk.locked_mode == "NONE"
+
+    # 2) Parameter save (sync_config) while NONE & drifted >= 1.5*step immediately re-anchors stale center!
+    trk2 = LongShortGridTracker("MU/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk2.sync_config(mu_cfg, current_mid=620.085)
+    edited_cfg = mu_cfg.model_copy(update={"order_usdt": 10.0})
+    trk2.sync_config(edited_cfg, current_mid=647.90)
+    assert trk2.center_price == 647.90
+
+    # 3) With grid_recenter_enabled=False, NONE mode still refuses to open Q above L5 (644.89)!
+    no_rec_cfg = mu_cfg.model_copy(update={"grid_recenter_enabled": False})
+    trk3 = LongShortGridTracker("MU/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk3.sync_config(no_rec_cfg, current_mid=620.085)
+    en3, ex3 = trk3.evaluate_tick(647.88, 647.90, 647.89, no_rec_cfg, is_net_mode=False, round_trip_fee=0.0010)
+    assert en3 == [] and ex3 == []
+
+    # 4) Cost-floor protection on full_tp_price when Q is filled above raw L_N (or levels shrunk mid-cycle)
+    trk3.levels["Q"]["status"] = "ENTERING"
+    trk3.mark_entry_filled("Q", 647.90, 1.0, 1.0, 1.0, no_rec_cfg, round_trip_fee=0.0010)
+    assert trk3.locked_mode == "LONG"
+    assert trk3.strategy.full_tp_price >= round(647.90 * 1.0018, 2)
+    # Bid 647.89 MUST NOT fire GRID_GROUP_TP at a loss!
+    _, ex_hold = trk3.evaluate_tick(647.89, 647.91, 647.90, no_rec_cfg, is_net_mode=False, round_trip_fee=0.0010)
+    assert ex_hold == []
+    assert trk3.levels["Q"]["status"] == "OPEN"
+
+
+def test_bnb_c_to_q_maker_tp_race_prevention_and_proactive_cancel_to_sl():
+    """
+    Regression test for BNB/USDT:USDT hazard (Q IDLE while C is OPEN with maker_tp_live=True):
+      1. Reactive guard: if bid reaches C.tp_price while C.maker_tp_live is still True, _convert_c_to_base
+         does NOT wipe maker_tp_order_id into a phantom Q.
+      2. Proactive sync: while bid < C.tp_price, evaluate_tick flags C['tp_needs_cancel_to_sl'] = True,
+         and _cancel_live_slot_tp_and_arm_sl cancels C's Maker TP on OKX and arms Conditional SL,
+         allowing clean zero-fee C -> Q conversion when price later reaches L1.
+    """
+    async def _run():
+        from unittest.mock import patch
+        from backend.database import AsyncDatabaseManager
+        from backend.math_engine import mono_ms
+        from backend.models import GlobalRiskConfig
+        from backend.sniper_engine import BidirectionalSniperEngine
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = AsyncDatabaseManager(db_path=os.path.join(tmpdir, "bnb_c2q.db"))
+            adb.init_sync()
+            adb.ensure_user_workspace_sync(88)
+            eng = BidirectionalSniperEngine(adb, user_id=88, is_guest_preview=False)
+            eng.risk_config = GlobalRiskConfig(trading_mode="LIVE")
+            eng.trading_active_by_mode["LIVE"] = True
+            cfg = SymbolStrategy(
+                symbol="BNB/USDT:USDT",
+                strategy_type="REVERSE_GRID",
+                order_usdt=10.0,
+                grid_levels=5,
+                grid_step_pct=0.006,
+                use_post_only_tp=True,
+                price_precision=2,
+            )
+            eng.add_or_update_symbol(cfg)
+            trk = eng.grid_trackers["BNB/USDT:USDT"]
+            trk.recenter(580.40, cfg)
+            trk.levels["Q"]["status"] = "ENTERING"
+            trk.mark_entry_filled("Q", 583.88, 0.1, 1.0, 0.1, cfg, round_trip_fee=0.0010)
+            # C opens while Q is held -> gets Maker TP on OKX at 583.88, then Q is cleared externally
+            trk.levels["C"]["status"] = "ENTERING"
+            trk.mark_entry_filled("C", 580.40, 0.1, 1.0, 0.1, cfg, round_trip_fee=0.0010)
+            trk.levels["C"]["maker_tp_live"] = True
+            trk.levels["C"]["maker_tp_order_id"] = "okx-bnb-c-tp"
+            trk.levels["C"]["cond_sl_live"] = False
+            trk.clear_external_exit("Q")
+            assert trk.levels["Q"]["status"] == "IDLE"
+            eng.active_grid_positions["BNB/USDT:USDT:C"] = {
+                "symbol": "BNB/USDT:USDT",
+                "strategy_type": "REVERSE_GRID",
+                "grid_mode": "REVERSE_OSCILLATING",
+                "grid_slot_id": "C",
+                "mode": "LIVE",
+                "side": "LONG",
+                "qty": 0.1,
+                "contracts": 1.0,
+                "ct_val": 0.1,
+                "notional_usdt": 58.04,
+                "entry_price": 580.40,
+                "mark_price": 583.20,
+                "tp_price": 583.88,
+                "sl_price": trk.levels["C"]["sl_price"],
+                "maker_tp_live": True,
+                "cond_sl_live": False,
+                "opened_mono_ms": mono_ms() - 20_000.0,
+            }
+
+            # 1) Reactive guard: if price spikes straight to 583.90 while maker_tp_live=True, DO NOT convert!
+            _, ex_spike = trk.evaluate_tick(583.90, 583.92, 583.91, cfg, is_net_mode=False, round_trip_fee=0.0010)
+            assert ex_spike == []
+            assert trk.levels["Q"]["status"] == "IDLE"
+            assert trk.levels["C"]["status"] == "OPEN" and trk.levels["C"]["maker_tp_order_id"] == "okx-bnb-c-tp"
+            trk.levels["C"]["maker_tp_touched_mono"] = 0.0
+
+            # 2) Proactive cancel-to-SL below L1 (583.20 < 583.88)
+            trk.evaluate_tick(583.20, 583.22, 583.21, cfg, is_net_mode=False, round_trip_fee=0.0010)
+            assert trk.levels["C"].get("tp_needs_cancel_to_sl") is True
+
+            async def fake_cancel_prot(symbol, slot_key, exchange_cfg=None, cancel_tp=True, cancel_sl=False, expected_contracts=0.0):
+                return {
+                    "tp_fully_filled": False,
+                    "tp_filled_ct": 0.0,
+                    "tp_avg_px": 0.0,
+                    "tp_fee_usdt": 0.0,
+                    "tp_order_id": "okx-bnb-c-tp",
+                    "sl_already_filled": False,
+                    "reconcile_uncertain": False,
+                }
+
+            async def fake_place_prot(cfg, side, qty, tp_price, sl_price, exchange_cfg=None, contracts=None, ct_val=None, order_key=None, mgn_mode="cross"):
+                assert tp_price == 0.0 and sl_price > 0
+                eng.executor._active_cond_sl_orders[order_key] = {
+                    "order_id": "algo-bnb-c-sl",
+                    "is_live": True,
+                    "sl_price": sl_price,
+                }
+                return "", "algo-bnb-c-sl", False
+
+            with patch.object(eng.executor, "cancel_slot_protective_orders", side_effect=fake_cancel_prot), \
+                 patch.object(eng.executor, "place_protective_orders", side_effect=fake_place_prot):
+                eng._sync_open_grid_slot_orders(cfg, trk, "LIVE")
+                await asyncio.gather(*list(eng._bg_tasks))
+
+            assert trk.levels["C"]["maker_tp_live"] is False
+            assert trk.levels["C"]["cond_sl_live"] is True
+            assert trk.levels["C"]["cond_sl_algo_id"] == "algo-bnb-c-sl"
+
+            # Now rebound to 583.90 converts C -> Q cleanly in-place with zero race!
+            trk.evaluate_tick(583.90, 583.92, 583.91, cfg, is_net_mode=False, round_trip_fee=0.0010)
+            assert trk.levels["Q"]["status"] == "OPEN"
+            assert trk.levels["Q"]["cond_sl_algo_id"] == "algo-bnb-c-sl"
+            assert trk.levels["C"]["status"] == "IDLE"
+
+    asyncio.run(_run())
+
+
+def test_reverse_grid_mid_position_step_retracement_and_post_only_sync():
+    from backend.grid_engine import LongShortGridTracker
+    """
+    Verifies REVERSE_GRID mid-position parameter sync:
+      1. Editing grid_step_pct updates OPEN OSC tp_price (with entry cost floor) and flags tp_needs_replace.
+      2. Editing grid_step_pct under deep_dip_breakeven_active updates Q breakeven Maker TP via tp_needs_replace.
+      3. Widening rev_trail_retracement_pct while group_trail_active relaxes trail stop (bounded by group_floor_price)
+         and flags sl_needs_amend immediately.
+      4. Toggling use_post_only_tp True -> False -> True mid-position flags tp_needs_cancel_to_sl -> tp_needs_place.
+    """
+    cfg = SymbolStrategy(
+        symbol="SOL/USDT:USDT",
+        strategy_type="REVERSE_GRID",
+        order_usdt=20.0,
+        grid_levels=5,
+        grid_step_pct=0.008,
+        rev_trail_retracement_pct=0.008,
+        use_post_only_tp=True,
+        price_precision=3,
+    )
+    trk = LongShortGridTracker("SOL/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk.sync_config(cfg, current_mid=100.0)
+    trk.levels["Q"]["status"] = "ENTERING"
+    trk.mark_entry_filled("Q", 100.80, 0.2, 2.0, 0.1, cfg, round_trip_fee=0.0010)
+    trk.levels["Q"]["cond_sl_live"] = True
+    trk.levels["C"]["status"] = "ENTERING"
+    trk.mark_entry_filled("C", 100.00, 0.2, 2.0, 0.1, cfg, round_trip_fee=0.0010)
+    trk.levels["C"]["maker_tp_live"] = True
+    trk.levels["S2"]["status"] = "ENTERING"
+    trk.mark_entry_filled("S2", 98.40, 0.08, 1.0, 0.08, cfg, round_trip_fee=0.0010)
+    trk.levels["S2"]["maker_tp_live"] = True
+    # S2 fill activated deep-dip breakeven on Q! Simulate Q's Maker TP already live at old full_tp_price
+    old_be_tp = trk.strategy.full_tp_price
+    trk.levels["Q"]["maker_tp_live"] = True
+    trk.levels["Q"]["maker_tp_placed_price"] = old_be_tp
+
+    # 1) & 2) Widen grid_step_pct 0.008 -> 0.025 (extreme widen: new S1=97.50 < S2.entry=98.40!)
+    cfg_wide = cfg.model_copy(update={"grid_step_pct": 0.025})
+    trk.sync_config(cfg_wide, current_mid=99.0)
+    assert trk.levels["C"]["tp_price"] == 102.50
+    assert trk.levels["C"].pop("tp_needs_replace", False) is True
+    # S2 tp_price MUST be floored safely above S2.entry_price (98.40), NEVER set to new S1 (97.50)!
+    assert trk.levels["S2"]["tp_price"] > 98.40
+    assert trk.levels["S2"].pop("tp_needs_replace", False) is True
+    trk.evaluate_tick(98.95, 99.05, 99.00, cfg_wide, is_net_mode=False, allow_entries=False, round_trip_fee=0.0010)
+    assert trk.strategy.full_tp_price > old_be_tp
+    assert trk.levels["Q"].pop("tp_needs_replace", False) is True
+
+    # 4) Toggle use_post_only_tp True -> False -> True
+    cfg_no_po = cfg_wide.model_copy(update={"use_post_only_tp": False})
+    trk.sync_config(cfg_no_po, current_mid=99.0)
+    assert trk.levels["C"].pop("tp_needs_cancel_to_sl", False) is True
+    trk.levels["C"]["maker_tp_live"] = False
+    cfg_re_po = cfg_no_po.model_copy(update={"use_post_only_tp": True})
+    trk.sync_config(cfg_re_po, current_mid=99.0)
+    assert trk.levels["C"].pop("tp_needs_place", False) is True
+
+    # 3) Widening rev_trail_retracement_pct while group_trail_active relaxes trail stop (bounded by floor)
+    trk_t = LongShortGridTracker("AVAX/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk_t.sync_config(cfg, current_mid=100.0)
+    trk_t.levels["Q"]["status"] = "ENTERING"
+    trk_t.mark_entry_filled("Q", 100.80, 0.2, 2.0, 0.1, cfg, round_trip_fee=0.0010)
+    trk_t.levels["Q"]["cond_sl_live"] = True
+    trk_t.levels["L2"]["status"] = "ENTERING"
+    trk_t.mark_entry_filled("L2", 101.60, 0.14, 1.0, 0.14, cfg, round_trip_fee=0.0010)
+    trk_t.levels["L2"]["cond_sl_live"] = True
+    # Rally to 103.50 (< L5=104.00) -> trail at 0.8% retracement = 102.672
+    trk_t.evaluate_tick(103.50, 103.52, 103.51, cfg, is_net_mode=False, allow_entries=False, round_trip_fee=0.0010)
+    old_trail = trk_t.long_trail_stop_price
+    assert old_trail == round(103.50 * (1.0 - 0.008), 3)
+    trk_t.levels["Q"].pop("sl_needs_amend", None)
+    trk_t.levels["L2"].pop("sl_needs_amend", None)
+
+    cfg_relax = cfg.model_copy(update={"rev_trail_retracement_pct": 0.018})
+    trk_t.sync_config(cfg_relax, current_mid=103.40)
+    trk_t.evaluate_tick(103.39, 103.41, 103.40, cfg_relax, is_net_mode=False, allow_entries=False, round_trip_fee=0.0010)
+    assert trk_t.long_trail_stop_price == max(trk_t.strategy.group_floor_price, round(103.50 * (1.0 - 0.018), 3))
+    assert trk_t.long_trail_stop_price < old_trail
+    assert trk_t.levels["Q"].pop("sl_needs_amend", False) is True
+    assert trk_t.levels["L2"].pop("sl_needs_amend", False) is True
+
+
+def test_all_sibling_strategies_mid_position_sync_and_engine_guards():
+    from unittest.mock import patch
+    from backend.grid_engine import LongShortGridTracker
+    """
+    Verifies mid-position parameter edits & guards across LONG_SHORT_GRID, TREND_GRID, ADAPTIVE_GRID,
+    LEAD_LAG, cross-subtype switch blocking, pause->resume recentering, and leverage cache updates.
+    """
+    # 1) LONG_SHORT_GRID mid-position edit updates IDLE & OPEN slots
+    mr_cfg = SymbolStrategy(
+        symbol="ETH/USDT:USDT",
+        strategy_type="LONG_SHORT_GRID",
+        order_usdt=20.0,
+        grid_levels=3,
+        grid_step_pct=0.01,
+        grid_take_profit_pct=0.01,
+        grid_range_pct=0.06,
+        grid_stop_loss_pct=0.05,
+        use_post_only_tp=True,
+        price_precision=2,
+    )
+    mr_trk = LongShortGridTracker("ETH/USDT:USDT", strategy_type="LONG_SHORT_GRID")
+    mr_trk.sync_config(mr_cfg, current_mid=2000.0)
+    mr_trk.levels["L1"]["status"] = "ENTERING"
+    mr_trk.mark_entry_filled("L1", 1980.0, 0.01, 1.0, 0.01, mr_cfg, round_trip_fee=0.0007)
+    mr_trk.levels["L1"]["maker_tp_live"] = True
+    mr_trk.levels["L1"]["cond_sl_live"] = True
+
+    mr_cfg2 = mr_cfg.model_copy(
+        update={"order_usdt": 35.0, "grid_levels": 4, "grid_take_profit_pct": 0.015, "grid_stop_loss_pct": 0.07}
+    )
+    mr_trk.sync_config(mr_cfg2, current_mid=1985.0)
+    assert mr_trk.levels["L4"]["order_usdt"] == 35.0
+    assert mr_trk.levels["L1"]["tp_price"] == round(1980.0 * (1.0 + 0.015 + 0.0007), 2)
+    assert mr_trk.levels["L1"]["sl_price"] == round(2000.0 * (1.0 - 0.07), 2)
+    assert mr_trk.levels["L1"].pop("tp_needs_replace", False) is True
+    assert mr_trk.levels["L1"].pop("sl_needs_amend", False) is True
+
+    # 2) TREND_GRID mid-position edit preserves peak, aligns higher IDLE pyramids & updates pre-BE L1 SL
+    tr_cfg = SymbolStrategy(
+        symbol="LINK/USDT:USDT",
+        strategy_type="TREND_GRID",
+        order_usdt=20.0,
+        grid_levels=3,
+        grid_step_pct=0.01,
+        grid_range_pct=0.06,
+        grid_stop_loss_pct=0.03,
+        trend_dead_zone_mult=2.0,
+        trend_use_bb_breakout=False,
+        price_precision=3,
+    )
+    tr_trk = LongShortGridTracker("LINK/USDT:USDT", strategy_type="TREND_GRID")
+    tr_trk.sync_config(tr_cfg, current_mid=20.0)
+    tr_trk.levels["L1"]["status"] = "ENTERING"
+    tr_trk.mark_entry_filled("L1", 20.40, 1.0, 1.0, 1.0, tr_cfg, round_trip_fee=0.0010)
+    tr_trk.levels["L1"]["cond_sl_live"] = True
+    tr_trk.long_peak_price = 20.50  # Below solo_lock_move (0.85 * 1% = 0.85% -> 20.573)
+
+    tr_cfg2 = tr_cfg.model_copy(update={"order_usdt": 30.0, "grid_levels": 4, "grid_step_pct": 0.015, "grid_stop_loss_pct": 0.04})
+    tr_trk.sync_config(tr_cfg2, current_mid=20.45)
+    assert tr_trk.long_peak_price == 20.50
+    assert "L4" in tr_trk.levels
+    assert tr_trk.levels["L2"]["trigger_price"] == round(20.40 * 1.015, 3)
+    assert tr_trk.levels["L1"]["sl_price"] == round(20.40 * (1.0 - 0.04), 3)
+    assert tr_trk.levels["L1"].pop("sl_needs_amend", False) is True
+
+    # 3) ADAPTIVE_GRID mid-position edit keeps active_grid_mode locked while updating IDLE + OPEN slots
+    ad_cfg = SymbolStrategy(
+        symbol="ADA/USDT:USDT",
+        strategy_type="ADAPTIVE_GRID",
+        order_usdt=15.0,
+        grid_levels=3,
+        grid_step_pct=0.01,
+        grid_take_profit_pct=0.01,
+        grid_range_pct=0.05,
+        grid_stop_loss_pct=0.04,
+        price_precision=4,
+    )
+    ad_trk = LongShortGridTracker("ADA/USDT:USDT", strategy_type="ADAPTIVE_GRID")
+    ad_trk.sync_config(ad_cfg, current_mid=1.0, bbw_info={"timeframe": "15m", "bbw_pct": 4.0, "bbw_percentile": 65.0})
+    assert ad_trk.active_grid_mode == "MEAN_REVERSION"
+    ad_trk.levels["L1"]["status"] = "ENTERING"
+    ad_trk.mark_entry_filled("L1", 0.99, 15.0, 1.0, 15.0, ad_cfg, round_trip_fee=0.0007)
+    ad_trk.levels["L1"]["maker_tp_live"] = True
+    ad_cfg2 = ad_cfg.model_copy(update={"order_usdt": 25.0, "grid_take_profit_pct": 0.018})
+    # Pass squeeze BBW while holding -> mode MUST stay MEAN_REVERSION while L2 & L1 TP update!
+    ad_trk.sync_config(ad_cfg2, current_mid=0.992, bbw_info={"timeframe": "15m", "bbw_pct": 0.8, "bbw_percentile": 5.0})
+    assert ad_trk.active_grid_mode == "MEAN_REVERSION"
+    assert ad_trk.levels["L2"]["order_usdt"] == 25.0
+    assert ad_trk.levels["L1"].pop("tp_needs_replace", False) is True
+
+    # 4) Cross-grid-subtype switch blocked while holding + pause->resume re-anchors drifted flat grid + 5x->10x->5x leverage cache
+    async def _run_guards():
+        from backend.database import AsyncDatabaseManager
+        from backend.sniper_engine import BidirectionalSniperEngine
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = AsyncDatabaseManager(db_path=os.path.join(tmpdir, "guards.db"))
+            adb.init_sync()
+            adb.ensure_user_workspace_sync(77)
+            eng = BidirectionalSniperEngine(adb, user_id=77, is_guest_preview=False)
+            g_cfg = SymbolStrategy(symbol="XRP/USDT:USDT", strategy_type="REVERSE_GRID", is_running=True, grid_step_pct=0.008)
+            eng.add_or_update_symbol(g_cfg)
+            xrp_trk = eng.grid_trackers["XRP/USDT:USDT"]
+            xrp_trk.sync_config(g_cfg, current_mid=2.00)
+            xrp_trk.levels["Q"]["status"] = "OPEN"
+            try:
+                eng.add_or_update_symbol(g_cfg.model_copy(update={"strategy_type": "TREND_GRID"}))
+                assert False, "Expected ValueError when switching REVERSE_GRID -> TREND_GRID with open position"
+            except ValueError as exc:
+                assert "请先平仓后再切换策略类型" in str(exc)
+
+            # Flatten, pause, drift price 2.00 -> 2.25, then resume -> center_price re-anchors to 2.25!
+            xrp_trk.levels["Q"]["status"] = "IDLE"
+            eng.add_or_update_symbol(g_cfg.model_copy(update={"is_running": False}))
+            eng.math_states["XRP/USDT:USDT"].on_follower_tick(2.249, 2.251, 100.0, 100.0)
+            eng.add_or_update_symbol(g_cfg.model_copy(update={"is_running": True}))
+            assert abs(xrp_trk.center_price - 2.25) < 1e-6
+
+            # Executor ensure_leverage 5x -> 10x -> 5x sends all 3 set-leverage calls!
+            lev_calls = []
+
+            async def fake_okx_req(client, creds, method, path, payload=None):
+                if path == "/api/v5/account/set-leverage":
+                    lev_calls.append(int(payload["lever"]))
+                return {"code": "0", "data": [{}]}
+
+            with patch.object(eng.executor, "_okx_request", side_effect=fake_okx_req):
+                ok1, _ = await eng.executor.ensure_leverage(None, ("k1", "s1", "p1"), "XRP-USDT-SWAP", 5, "long_short_mode")
+                ok2, _ = await eng.executor.ensure_leverage(None, ("k1", "s1", "p1"), "XRP-USDT-SWAP", 10, "long_short_mode")
+                ok3, _ = await eng.executor.ensure_leverage(None, ("k1", "s1", "p1"), "XRP-USDT-SWAP", 5, "long_short_mode")
+                ok4, _ = await eng.executor.ensure_leverage(None, ("k1", "s1", "p1"), "XRP-USDT-SWAP", 5, "long_short_mode")
+            assert ok1 and ok2 and ok3 and ok4
+            assert lev_calls == [5, 10, 5]
+
+    asyncio.run(_run_guards())
+
+
+
 
 
 

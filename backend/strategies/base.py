@@ -69,7 +69,10 @@ class BaseGridStrategy:
         return bool(cfg.use_post_only_tp) and self.active_grid_mode != "TREND_BREAKOUT"
 
     def should_place_maker_tp_for_slot(self, slot_id: str, cfg: SymbolStrategy) -> bool:
-        return self.supports_maker_tp(cfg)
+        if not self.supports_maker_tp(cfg):
+            return False
+        lv = self.levels.get(slot_id)
+        return bool(lv and float(lv.get("tp_price") or 0.0) > 0)
 
     def uses_livermore_sl_amend(self) -> bool:
         return self.active_grid_mode == "TREND_BREAKOUT"

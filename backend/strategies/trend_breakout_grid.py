@@ -24,6 +24,10 @@ class TrendBreakoutGridStrategy(BaseGridStrategy):
     default_grid_mode = "TREND_BREAKOUT"
     default_regime_reason = "手动指定顺势突破网格（涨破追多 / 跌破追空 · BB波动率自适应死区）"
 
+    def __init__(self, symbol: str):
+        super().__init__(symbol)
+        self._last_sl_trigger_px_type: str = "mark"
+
     def supports_maker_tp(self, cfg: SymbolStrategy) -> bool:
         return False
 
@@ -103,6 +107,7 @@ class TrendBreakoutGridStrategy(BaseGridStrategy):
             bool(cfg.trend_use_bb_breakout),
             int(cfg.price_precision),
             str(cfg.bbw_timeframe),
+            str(getattr(cfg, "sl_trigger_px_type", "mark") or "mark"),
         )
 
     def _compute_sig_params(self, cfg: SymbolStrategy, bbw_info: Optional[dict] = None) -> tuple:
@@ -259,16 +264,63 @@ class TrendBreakoutGridStrategy(BaseGridStrategy):
 
         self.levels = new_levels
 
+    def _refresh_active_trend_on_user_edit(
+        self, cfg: SymbolStrategy, valid_bbw: Optional[dict], sl_trig_changed: bool
+    ):
+        saved_lp = self.long_peak_price
+        saved_st = self.short_trough_price
+        saved_lts = self.long_trail_stop_price
+        saved_sts = self.short_trail_stop_price
+        prev_levels = dict(self.levels)
+        self._build_levels(cfg, bbw_info=valid_bbw, preserve_cooldowns=True)
+        self.long_peak_price = saved_lp
+        self.short_trough_price = saved_st
+        self.long_trail_stop_price = saved_lts
+        self.short_trail_stop_price = saved_sts
+
+        prec = self._calc_prec(cfg)
+        step = max(0.0001, float(cfg.grid_step_pct))
+        sl_buf = max(0.0035, step * 0.55)
+        tick_unit = 10.0 ** (-prec)
+        sl_pct = max(0.002, float(cfg.grid_stop_loss_pct))
+
+        for sid, old_lv in prev_levels.items():
+            if old_lv.get("status") != "IDLE":
+                self.levels[sid] = old_lv
+                if old_lv.get("status") == "OPEN":
+                    ep = float(old_lv.get("entry_price") or 0.0)
+                    cur_sl = float(old_lv.get("sl_price") or 0.0)
+                    # Update pre-breakeven L1/S1 initial SL when user edits grid_stop_loss_pct
+                    if int(old_lv.get("level_idx") or 0) == 1 and ep > 0:
+                        if old_lv.get("side") == "LONG" and cur_sl < ep:
+                            safe_cap_l = min(round(ep * max(0.05, 1.0 - sl_buf), prec), round(ep - tick_unit, prec))
+                            new_sl = min(round(ep * max(0.05, 1.0 - sl_pct), prec), safe_cap_l)
+                            if abs(new_sl - cur_sl) > 1e-9:
+                                old_lv["sl_price"] = new_sl
+                                old_lv["sl_needs_amend"] = True
+                        elif old_lv.get("side") == "SHORT" and (cur_sl <= 0 or cur_sl > ep):
+                            safe_floor_s = max(round(ep * (1.0 + sl_buf), prec), round(ep + tick_unit, prec))
+                            new_sl = max(round(ep * (1.0 + sl_pct), prec), safe_floor_s)
+                            if abs(new_sl - cur_sl) > 1e-9:
+                                old_lv["sl_price"] = new_sl
+                                old_lv["sl_needs_amend"] = True
+                    if sl_trig_changed and old_lv.get("cond_sl_live"):
+                        old_lv["sl_needs_amend"] = True
+
+        self._sync_trend_pyramid_triggers(cfg, force_align=True)
+
     def sync_config(self, cfg: SymbolStrategy, current_mid: float = 0.0, bbw_info: Optional[dict] = None):
         valid_bbw = self._get_valid_bbw(cfg, bbw_info=bbw_info)
         self.active_grid_mode = "TREND_BREAKOUT"
         self.last_regime_reason = self.default_regime_reason
         user_sig = self._compute_user_sig_params(cfg)
         sig_params = self._compute_sig_params(cfg, bbw_info=valid_bbw)
+        cur_sl_trig = str(getattr(cfg, "sl_trigger_px_type", "mark") or "mark")
 
         if self.center_price <= 0 and current_mid > 0:
             self.center_price = current_mid
             self._build_levels(cfg, bbw_info=valid_bbw)
+            self._last_sl_trigger_px_type = cur_sl_trig
             self._last_user_sig_params = user_sig
             self._last_sig_params = sig_params
             return
@@ -279,12 +331,29 @@ class TrendBreakoutGridStrategy(BaseGridStrategy):
                 bb_only_update = not user_changed
                 if not bb_only_update:
                     self._needs_post_trend_recenter = False
+                    eff_rng = max(
+                        float(cfg.grid_range_pct),
+                        float(cfg.trend_dead_zone_mult) * max(0.0001, float(cfg.grid_step_pct)) * 1.15,
+                    )
+                    if (
+                        current_mid > 0
+                        and self.center_price > 0
+                        and abs(current_mid - self.center_price) / self.center_price > eff_rng
+                    ):
+                        self.center_price = current_mid
                 if self.center_price > 0:
                     self._build_levels(cfg, bbw_info=valid_bbw, preserve_cooldowns=bb_only_update)
+                self._last_sl_trigger_px_type = cur_sl_trig
                 self._last_user_sig_params = user_sig
                 self._last_sig_params = sig_params
                 if not bb_only_update:
                     self.clear_cooldowns()
+        elif self._last_user_sig_params is not None and user_sig != self._last_user_sig_params:
+            sl_trig_changed = bool(self._last_sl_trigger_px_type and cur_sl_trig != self._last_sl_trigger_px_type)
+            self._refresh_active_trend_on_user_edit(cfg, valid_bbw=valid_bbw, sl_trig_changed=sl_trig_changed)
+            self._last_sl_trigger_px_type = cur_sl_trig
+            self._last_user_sig_params = user_sig
+            self._last_sig_params = sig_params
 
     def recenter(self, new_center: float, cfg: SymbolStrategy, bbw_info: Optional[dict] = None) -> bool:
         if new_center <= 0 or self._has_active_slots():
@@ -664,7 +733,7 @@ class TrendBreakoutGridStrategy(BaseGridStrategy):
 
         return entries, exits
 
-    def _sync_trend_pyramid_triggers(self, cfg: SymbolStrategy):
+    def _sync_trend_pyramid_triggers(self, cfg: SymbolStrategy, force_align: bool = False):
         """Re-anchors IDLE higher pyramid triggers relative to the highest OPEN leg's actual entry_price."""
         prec = self._calc_prec(cfg)
         step = max(0.0001, float(cfg.grid_step_pct))
@@ -687,7 +756,7 @@ class TrendBreakoutGridStrategy(BaseGridStrategy):
                     continue
                 delta = int(lv.get("level_idx") or top_idx + 1) - top_idx
                 exp_trig = round(anchor * (1.0 + delta * step), prec)
-                if float(lv.get("trigger_price") or 0.0) > exp_trig:
+                if force_align or float(lv.get("trigger_price") or 0.0) > exp_trig:
                     lv["trigger_price"] = exp_trig
                     lv["sl_price"] = round(prev_px, prec)
                 prev_px = float(lv["trigger_price"])
@@ -710,7 +779,7 @@ class TrendBreakoutGridStrategy(BaseGridStrategy):
                     continue
                 delta = int(lv.get("level_idx") or top_idx + 1) - top_idx
                 exp_trig = round(anchor * max(0.05, 1.0 - delta * step), prec)
-                if float(lv.get("trigger_price") or 0.0) < exp_trig:
+                if force_align or float(lv.get("trigger_price") or 0.0) < exp_trig:
                     lv["trigger_price"] = exp_trig
                     lv["sl_price"] = round(prev_px, prec)
                 prev_px = float(lv["trigger_price"])
@@ -959,6 +1028,7 @@ class TrendBreakoutGridStrategy(BaseGridStrategy):
         if c_px > 0:
             self.center_price = c_px
             self._build_levels(cfg, bbw_info=self.last_bbw_info)
+            self._last_sl_trigger_px_type = str(getattr(cfg, "sl_trigger_px_type", "mark") or "mark")
             self._last_user_sig_params = self._compute_user_sig_params(cfg)
             self._last_sig_params = self._compute_sig_params(cfg, bbw_info=self.last_bbw_info)
         self.completed_cycles = int(data.get("completed_cycles") or self.completed_cycles)
