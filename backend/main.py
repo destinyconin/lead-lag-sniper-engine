@@ -434,7 +434,27 @@ async def verify_exchange_api(exchange_id: str = Query(...), authorization: str 
     ver_res = await eng.verify_and_update_exchange(exchange_id, auto_upgrade_okx_mode=True)
     ex_resp = _build_exchanges_payload(int(user["id"]), eng)
     ex_resp["verify_result"] = ver_res
+    ex_resp["snapshot"] = eng.build_dashboard_snapshot()
     return ex_resp
+
+
+@app.post("/api/exchanges/refresh-balance")
+async def refresh_exchange_balance(authorization: str = Header(default="")):
+    user, eng = await _require_user_engine(authorization)
+    _, follower_ex = eng.get_leader_And_follower_cfg()
+    ex_id = str(follower_ex.get("exchange_id") or "okx")
+    ver_res = await eng.verify_and_update_exchange(ex_id, auto_upgrade_okx_mode=False, silent_if_ok=True)
+    snap = eng.build_dashboard_snapshot()
+    avail = float((snap.get("live_status") or {}).get("usdt_avail_usdt") or ver_res.get("usdt_avail_usdt") or 0.0)
+    return {
+        "ok": bool(ver_res.get("ok")),
+        "exchange_id": ex_id,
+        "usdt_avail_usdt": round(avail, 2),
+        "account_equity_usdt": float(ver_res.get("account_equity_usdt") or 0.0),
+        "auth_message": str(ver_res.get("auth_message") or ""),
+        "exchanges": _build_exchanges_payload(int(user["id"]), eng)["exchanges"],
+        "snapshot": snap,
+    }
 
 
 @app.post("/api/exchanges/switch-account-mode")

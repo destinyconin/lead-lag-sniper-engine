@@ -953,6 +953,7 @@ export default function App() {
   const [syncingPositions, setSyncingPositions] = useState(false);
   const [closingPosKey, setClosingPosKey] = useState('');
   const [resettingStats, setResettingStats] = useState(false);
+  const [refreshingBalance, setRefreshingBalance] = useState(false);
   const [confirmResetStats, setConfirmResetStats] = useState(false);
   const [batchLoading, setBatchLoading] = useState(false);
   const [batchConfirmApply, setBatchConfirmApply] = useState(false);
@@ -1686,6 +1687,7 @@ export default function App() {
     if (res.ok) {
       const data = await res.json();
       setExchanges(data.exchanges);
+      if (data.snapshot) setSnapshot(data.snapshot);
       const ver = data.verify_result;
       if (ver) {
         if (ver.ok) {
@@ -1718,6 +1720,7 @@ export default function App() {
     if (res.ok) {
       const data = await res.json();
       setExchanges(data.exchanges);
+      if (data.snapshot) setSnapshot(data.snapshot);
       const ver = data.verify_result;
       if (ver) {
         showToast(`${displayName}: ${ver.auth_message}`, ver.ok ? 'success' : 'error');
@@ -1788,6 +1791,36 @@ export default function App() {
       }
     } finally {
       setSyncingPositions(false);
+    }
+  };
+
+  const handleRefreshBalance = async () => {
+    if (!authToken) {
+      openAuthModal('login');
+      return;
+    }
+    if (refreshingBalance) return;
+    setRefreshingBalance(true);
+    try {
+      const res = await fetch('/api/exchanges/refresh-balance', {
+        method: 'POST',
+        headers: { ...authHeaders },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok !== false) {
+        if (data.snapshot) setSnapshot(data.snapshot);
+        if (data.exchanges) setExchanges(data.exchanges);
+        const avail = Number(
+          data.usdt_avail_usdt ?? data.snapshot?.live_status?.usdt_avail_usdt ?? 0
+        );
+        showToast(`可用余额已刷新：${avail.toFixed(2)} U`, 'success');
+      } else {
+        showToast(data.auth_message || data.detail || '刷新可用余额失败，请检查交易所连接', 'error');
+      }
+    } catch {
+      showToast('刷新可用余额失败，请检查网络连接', 'error');
+    } finally {
+      setRefreshingBalance(false);
     }
   };
 
@@ -2941,20 +2974,37 @@ export default function App() {
                     >
                       私有WS {liveStatus.okx_private_ws_connected ? '在线' : '轮询'}
                     </span>
-                    {Number(liveStatus.usdt_avail_usdt || 0) > 0 && (
-                      <span className="px-3 py-1.5 rounded-full neu-well font-mono font-semibold text-main whitespace-nowrap shrink-0">
-                        可用 {Number(liveStatus.usdt_avail_usdt).toFixed(2)}U
-                      </span>
-                    )}
+                    <button
+                      type="button"
+                      onClick={handleRefreshBalance}
+                      disabled={refreshingBalance}
+                      title="点击立即刷新 OKX 实时可用 USDT 余额"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full neu-btn font-mono font-semibold text-main whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 text-sub shrink-0 ${refreshingBalance ? 'animate-spin' : ''}`}
+                        strokeWidth={2}
+                      />
+                      <span>可用 {Number(liveStatus.usdt_avail_usdt || 0).toFixed(2)}U</span>
+                    </button>
                   </>
                 )}
                 <button
                   type="button"
                   onClick={() => setActiveTab('exchanges')}
                   title={liveStatus.follower_auth_message || '点击配置执行端 API'}
-                  className="px-3 py-1.5 rounded-full neu-btn text-main truncate max-w-[200px] sm:max-w-[260px] shrink-0"
+                  className="px-3 py-1.5 rounded-full neu-btn text-main whitespace-nowrap shrink-0 cursor-pointer max-w-[240px] sm:max-w-[280px] truncate"
                 >
-                  {liveStatus.follower_auth_message || '点击配置执行端 API'}
+                  {liveStatus.follower_auth_status === 'VERIFIED' ? (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">验证通过</span>
+                      <span className="font-mono font-semibold tabular-nums">
+                        持仓金额 {Number(positionPnlSummary.total_notional_usdt || 0).toFixed(2)}U
+                      </span>
+                    </span>
+                  ) : (
+                    liveStatus.follower_auth_message || '点击配置执行端 API'
+                  )}
                 </button>
               </div>
             ) : (
@@ -3164,11 +3214,19 @@ export default function App() {
                       >
                         私有WS {liveStatus.okx_private_ws_connected ? '在线' : '轮询'}
                       </span>
-                      {Number(liveStatus.usdt_avail_usdt || 0) > 0 && (
-                        <span className="px-2.5 py-1 rounded-full neu-well font-mono font-semibold text-main">
-                          可用 {Number(liveStatus.usdt_avail_usdt).toFixed(2)}U
-                        </span>
-                      )}
+                      <button
+                        type="button"
+                        onClick={handleRefreshBalance}
+                        disabled={refreshingBalance}
+                        title="点击立即刷新实时可用 USDT 余额"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full neu-btn font-mono font-semibold text-main cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 text-sub shrink-0 ${refreshingBalance ? 'animate-spin' : ''}`}
+                          strokeWidth={2}
+                        />
+                        <span>可用 {Number(liveStatus.usdt_avail_usdt || 0).toFixed(2)}U</span>
+                      </button>
                     </>
                   )}
                 </div>
@@ -3178,9 +3236,19 @@ export default function App() {
                     setActiveTab('exchanges');
                     setMobileMenuOpen(false);
                   }}
-                  className="w-full px-3 py-2 rounded-full neu-btn text-main text-left truncate"
+                  title={liveStatus.follower_auth_message || '点击配置执行端 API'}
+                  className="w-full px-3 py-2 rounded-full neu-btn text-main text-left truncate cursor-pointer"
                 >
-                  {liveStatus.follower_auth_message || '点击配置执行端 API'}
+                  {liveStatus.follower_auth_status === 'VERIFIED' ? (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="text-emerald-600 dark:text-emerald-400 font-semibold">验证通过</span>
+                      <span className="font-mono font-semibold tabular-nums">
+                        持仓金额 {Number(positionPnlSummary.total_notional_usdt || 0).toFixed(2)}U
+                      </span>
+                    </span>
+                  ) : (
+                    liveStatus.follower_auth_message || '点击配置执行端 API'
+                  )}
                 </button>
               </div>
             ) : (

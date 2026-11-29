@@ -2732,7 +2732,12 @@ class BidirectionalSniperEngine:
             "account_equity_usdt": 0.0,
         }
 
-    async def verify_and_update_exchange(self, exchange_id: str, auto_upgrade_okx_mode: bool = False) -> Dict[str, Any]:
+    async def verify_and_update_exchange(
+        self,
+        exchange_id: str,
+        auto_upgrade_okx_mode: bool = False,
+        silent_if_ok: bool = False,
+    ) -> Dict[str, Any]:
         if self.is_guest_preview:
             return {"ok": False, "auth_status": "GUEST_PREVIEW", "auth_message": "游客模式不支持修改交易所密钥", "account_equity_usdt": 0.0}
         for ex in self.db.load_exchanges_sync(user_id=self.user_id):
@@ -2756,8 +2761,9 @@ class BidirectionalSniperEngine:
 
         disp = ex_row.get("display_name", exchange_id)
         if res["ok"]:
-            self.append_log("FILL", "AUTH", f"[API验证通过] {disp}: {res['auth_message']}", mode="LIVE")
-            self.append_log("INFO", "AUTH", f"[API验证通过] {disp}: {res['auth_message']}", mode="SHADOW")
+            if not silent_if_ok:
+                self.append_log("FILL", "AUTH", f"[API验证通过] {disp}: {res['auth_message']}", mode="LIVE")
+                self.append_log("INFO", "AUTH", f"[API验证通过] {disp}: {res['auth_message']}", mode="SHADOW")
         elif res["auth_status"] != "UNCONFIGURED":
             self.append_log("WARN", "AUTH", f"[API配置异常] {disp}: {res['auth_message']}", mode="LIVE")
             self.append_log("WARN", "AUTH", f"[API配置异常] {disp}: {res['auth_message']}", mode="SHADOW")
