@@ -100,9 +100,9 @@ export default function MarketSentimentChart({
   const plotH = Math.max(80, height - padTop - padBottom);
 
   const isLight = theme === 'light';
-  const gridStroke = isLight ? '#e2e8f0' : 'rgba(232, 200, 145, 0.10)';
-  const axisTextFill = isLight ? '#64748b' : '#8f8577';
-  const cryptoColor = isLight ? '#d97706' : '#e5be7a';
+  const gridStroke = isLight ? '#e2e8f0' : 'rgba(240, 208, 152, 0.115)';
+  const axisTextFill = isLight ? '#64748b' : '#9d9385';
+  const cryptoColor = isLight ? '#d97706' : '#ecc784';
   const tradColor = isLight ? '#0284c7' : '#7dd3fc';
 
   const { cryptoPath, tradLivePaths, tradClosedPaths, diffAreaPath, coordList, xTicks } = useMemo(() => {

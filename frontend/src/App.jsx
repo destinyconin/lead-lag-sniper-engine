@@ -4155,7 +4155,7 @@ export default function App() {
                             key={`${sm.strategyType}-${st.key}`}
                             className={`relative rounded-2xl px-2.5 sm:px-3 py-2.5 border transition-all flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2.5 min-w-0 ${
                               isCurrent
-                                ? 'bg-[#0f1419] dark:bg-gradient-to-br dark:from-[#262017] dark:to-[#131210] text-white dark:text-[#f6ebd7] border-[#0f1419] dark:border-[#d8b170]/60 shadow-md dark:shadow-[0_10px_28px_-8px_rgba(216,177,112,0.26)] -translate-y-0.5'
+                                ? 'bg-[#0f1419] dark:bg-gradient-to-br dark:from-[#2f2518] dark:to-[#16130e] text-white dark:text-[#fbf0dc] border-[#0f1419] dark:border-[#e6c07d]/70 shadow-md dark:shadow-[0_12px_28px_-8px_rgba(230,192,125,0.34)] -translate-y-0.5'
                                 : isPassed
                                 ? 'surface-subtle interactive-subtle border-emerald-500/30 bg-emerald-500/[0.04]'
                                 : 'surface-subtle interactive-subtle'
@@ -5140,7 +5140,7 @@ export default function App() {
                             onClick={() => setSelectedSymbol(item.symbol)}
                             className={`cursor-pointer p-3 sm:p-3.5 rounded-2xl transition flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0 ${
                               active
-                                ? 'bg-[#0f1419] text-white dark:bg-gradient-to-br dark:from-[#262017] dark:to-[#131210] dark:text-[#f6ebd7] dark:border dark:border-[#d8b170]/50 shadow-sm dark:shadow-[0_8px_22px_-8px_rgba(216,177,112,0.26)]'
+                                ? 'bg-[#0f1419] text-white dark:bg-gradient-to-br dark:from-[#2f2518] dark:to-[#16130e] dark:text-[#fbf0dc] dark:border dark:border-[#e6c07d]/60 shadow-sm dark:shadow-[0_10px_24px_-8px_rgba(230,192,125,0.32)]'
                                 : 'surface-subtle text-main hover:opacity-90'
                             }`}
                           >
@@ -7601,7 +7601,7 @@ export default function App() {
                                 {item.win_rate_pct}% ({item.wins}盈 / {item.losses}亏)
                               </span>
                             </div>
-                            <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-[#1a1c22] overflow-hidden">
+                            <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-[#1e2330] overflow-hidden">
                               <div
                                 className={`h-full transition-all duration-300 ${
                                   item.win_rate_pct >= 60 ? 'bg-emerald-500' : item.trades > 0 ? 'bg-amber-500' : 'bg-slate-400'

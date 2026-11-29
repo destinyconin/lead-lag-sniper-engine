@@ -19,8 +19,8 @@ export default function EquityChart({ equityCurve = [], stats = {}, activePositi
   const plotH = Math.max(80, height - padT - padB);
 
   const isLight = theme === 'light';
-  const gridStroke = isLight ? '#e2e8f0' : 'rgba(232, 200, 145, 0.10)';
-  const axisTextFill = isLight ? '#64748b' : '#8f8577';
+  const gridStroke = isLight ? '#e2e8f0' : 'rgba(240, 208, 152, 0.115)';
+  const axisTextFill = isLight ? '#64748b' : '#9d9385';
 
   const { netLine, grossLine, netArea, zeroY, minV, maxV, coordPts } = useMemo(() => {
     const pts = [{ index: 0, net_pnl: 0, gross_pnl: 0, trade_pnl: 0, symbol: '初始基准' }, ...equityCurve];

@@ -184,7 +184,7 @@ export function AuthModal({
           <button
             type="button"
             onClick={() => setMode('login')}
-            className={`py-2 rounded-xl transition ${mode === 'login' ? 'bg-white dark:bg-[#1d2027] text-main shadow-sm dark:border dark:border-[#d8b170]/30' : 'text-dim hover:text-main'
+            className={`py-2 rounded-xl transition ${mode === 'login' ? 'bg-white dark:bg-[#2a2f3d] text-main shadow-sm dark:border dark:border-[#e4be7b]/40' : 'text-dim hover:text-main'
               }`}
           >
             账号登录
@@ -192,7 +192,7 @@ export function AuthModal({
           <button
             type="button"
             onClick={() => setMode('register')}
-            className={`py-2 rounded-xl transition ${mode === 'register' ? 'bg-white dark:bg-[#1d2027] text-main shadow-sm dark:border dark:border-[#d8b170]/30' : 'text-dim hover:text-main'
+            className={`py-2 rounded-xl transition ${mode === 'register' ? 'bg-white dark:bg-[#2a2f3d] text-main shadow-sm dark:border dark:border-[#e4be7b]/40' : 'text-dim hover:text-main'
               }`}
           >
             免费注册账号
@@ -1177,7 +1177,7 @@ export function MembershipCenterView({
               <button
                 type="button"
                 onClick={() => setSelectedChain('MULTI_EVM')}
-                className={`px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-semibold transition ${selectedChain === 'MULTI_EVM' ? 'btn-primary-pill' : 'bg-white dark:bg-[#17191f] border border-line text-sub hover:text-main'
+                className={`px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-semibold transition ${selectedChain === 'MULTI_EVM' ? 'btn-primary-pill' : 'bg-white dark:bg-[#1a1e28] border border-line text-sub hover:text-main'
                   }`}
               >
                 全网络自动识别 (10链通用)
@@ -1187,7 +1187,7 @@ export function MembershipCenterView({
                   key={net}
                   type="button"
                   onClick={() => setSelectedChain(net)}
-                  className={`px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-medium transition ${selectedChain === net ? 'btn-primary-pill' : 'bg-white dark:bg-[#17191f] border border-line text-sub hover:text-main'
+                  className={`px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-medium transition ${selectedChain === net ? 'btn-primary-pill' : 'bg-white dark:bg-[#1a1e28] border border-line text-sub hover:text-main'
                     }`}
                 >
                   {net}
@@ -1287,7 +1287,7 @@ export function MembershipCenterView({
                   </div>
 
                   {/* Countdown Progress Bar */}
-                  <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-[#1a1c22] overflow-hidden">
+                  <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-[#1e2330] overflow-hidden">
                     <div
                       className="h-full bg-emerald-500 transition-all duration-1000"
                       style={{ width: `${progressPct}%` }}

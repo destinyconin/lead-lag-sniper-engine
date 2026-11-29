@@ -64,54 +64,66 @@
 }
 
 [data-theme="dark"] {
-  /* Obsidian Matte & Champagne Gold Luxury Palette (曜石黑金奢华质感) */
-  --bg-page: #0a0b0e;
-  --bg-page-gradient: radial-gradient(ellipse 84% 48% at 50% -6%, rgba(218, 178, 110, 0.09) 0%, #111318 44%, #090a0d 100%);
-  --bg-header: rgba(11, 12, 16, 0.86);
-  --bg-card: #13151a;
-  --bg-card-grad: linear-gradient(162deg, #191c22 0%, #121419 52%, #0e1014 100%);
-  --bg-subtle: #0d0f13;
-  --bg-well-grad: linear-gradient(165deg, #0b0c10 0%, #12141a 100%);
-  --bg-btn-soft-grad: linear-gradient(160deg, #1c1f26 0%, #111318 100%);
-  --bg-btn-soft-pressed: linear-gradient(160deg, #0b0d11 0%, #14171d 100%);
-  --bg-icon-box: radial-gradient(circle at 30% 24%, rgba(232, 194, 130, 0.17) 0%, #15171d 64%, #0d0f13 100%);
-  --bg-input: #0b0d11;
-  --bg-hover: #1b1e25;
+  /* Architectural Matte Graphite Canvas + Deep Obsidian Black Cards & Champagne Gold (灰底黑卡·曜石鎏金) */
+  /* Tier 0: Studio-lit Matte Graphite Gray Canvas (visibly lighter than black cards for strong figure-ground depth) */
+  --bg-page: #232730;
+  --bg-page-gradient:
+    radial-gradient(ellipse 92% 46% at 50% -6%, rgba(238, 204, 148, 0.095) 0%, transparent 56%),
+    radial-gradient(ellipse 84% 62% at 14% 10%, #2f3440 0%, #232730 48%, #1a1e26 100%);
+  /* Tier 1: Smoked Graphite Frosted Header & Bottom Bar */
+  --bg-header: rgba(28, 32, 40, 0.86);
+  /* Tier 2: Pure Velvet Piano-Obsidian Floating Cards */
+  --bg-card: #08090c;
+  --bg-card-grad:
+    linear-gradient(90deg, transparent 0%, rgba(246, 218, 166, 0.30) 50%, transparent 100%),
+    radial-gradient(circle at 88% 12%, rgba(236, 196, 128, 0.065) 0%, transparent 44%),
+    linear-gradient(154deg, rgba(255, 244, 224, 0.042) 0%, rgba(16, 18, 24, 0) 34%, rgba(0, 0, 0, 0.34) 100%),
+    linear-gradient(170deg, #101218 0%, #08090c 54%, #050608 100%);
+  /* Tier 3: Gunmetal Inlay Sub-Cards / Carved Wells */
+  --bg-subtle: #141720;
+  --bg-well-grad: linear-gradient(165deg, #0b0d12 0%, #13161e 100%);
+  /* Tier 4: Sculpted Brushed Dark Titanium Buttons & Badges */
+  --bg-btn-soft-grad: linear-gradient(160deg, #2a2f3b 0%, #181c24 100%);
+  --bg-btn-soft-pressed: linear-gradient(160deg, #12151c 0%, #1e222c 100%);
+  /* Signature Luminous Obsidian-Gold Medallion Icon Box */
+  --bg-icon-box: radial-gradient(circle at 30% 22%, rgba(244, 206, 142, 0.24) 0%, #12141a 56%, #07080b 100%);
+  --bg-input: #141821;
+  --bg-hover: #1e222d;
 
-  --border-primary: rgba(236, 206, 158, 0.095);
-  --border-strong: rgba(236, 206, 158, 0.135);
-  --border-hover: rgba(232, 194, 130, 0.34);
-  --border-header: rgba(236, 206, 158, 0.11);
-  --ring-focus: rgba(226, 184, 114, 0.30);
+  --border-primary: rgba(244, 218, 172, 0.11);
+  --border-strong: rgba(244, 218, 172, 0.155);
+  --border-hover: rgba(238, 200, 136, 0.42);
+  --border-header: rgba(244, 218, 172, 0.13);
+  --ring-focus: rgba(232, 190, 118, 0.34);
 
-  /* Warm Alabaster Ivory & Champagne Taupe Ink Hierarchy */
-  --text-primary: #f4ede2;
-  --text-secondary: #b6ab9b;
-  --text-muted: #7f7669;
+  /* Crisp Warm Alabaster Ivory & Champagne Parchment Ink Hierarchy */
+  --text-primary: #f7f1e7;
+  --text-secondary: #c7bdb0;
+  --text-muted: #938a7d;
 
   /* Brushed Champagne Gold Satin Primary Action */
-  --btn-primary-bg: linear-gradient(135deg, #edd2a6 0%, #d4ab6a 55%, #b88a46 100%);
-  --btn-primary-hover: linear-gradient(135deg, #f6e0ba 0%, #e0ba7c 55%, #c79852 100%);
-  --btn-primary-pressed: linear-gradient(135deg, #c69a58 0%, #a5793a 100%);
-  --btn-primary-text: #12100d;
+  --btn-primary-bg: linear-gradient(135deg, #f3dab1 0%, #dab16c 54%, #bc8d47 100%);
+  --btn-primary-hover: linear-gradient(135deg, #fae7c5 0%, #e6c180 54%, #cb9c55 100%);
+  --btn-primary-pressed: linear-gradient(135deg, #c99d59 0%, #a87c3c 100%);
+  --btn-primary-text: #12100c;
 
-  --chart-grid: rgba(232, 200, 145, 0.10);
-  --chart-axis: #8c8274;
-  --chart-leader: #e5be7a;
+  --chart-grid: rgba(236, 204, 148, 0.11);
+  --chart-axis: #988e80;
+  --chart-leader: #eac582;
   --chart-follower: #7dd3fc;
 
-  /* Velvety Obsidian Depth + Subtle Champagne Specular Hairline */
-  --neu-raise-sm: inset 0 1px 0 rgba(246, 224, 186, 0.10), 0 4px 12px -2px rgba(0, 0, 0, 0.74), 0 1px 2px rgba(0, 0, 0, 0.62);
-  --neu-raise-md: inset 0 1px 0 rgba(246, 224, 186, 0.11), inset 0 -1px 0 rgba(0, 0, 0, 0.50), 0 16px 38px -12px rgba(0, 0, 0, 0.86), 0 4px 12px -4px rgba(0, 0, 0, 0.70);
-  --neu-raise-lg: inset 0 1px 0 rgba(248, 220, 170, 0.22), 0 22px 46px -12px rgba(0, 0, 0, 0.92), 0 0 28px -8px rgba(218, 174, 102, 0.24);
-  --neu-inset-sm: inset 0 2px 7px rgba(0, 0, 0, 0.74), inset 0 -1px 0 rgba(242, 214, 166, 0.06);
-  --neu-inset-md: inset 0 3px 10px rgba(0, 0, 0, 0.80), inset 0 -1px 0 rgba(242, 214, 166, 0.08);
+  /* Deep Cast Shadows onto Graphite Canvas + Razor-Thin Warm Specular Bezel */
+  --neu-raise-sm: inset 0 1px 0 rgba(255, 240, 212, 0.13), 0 4px 12px -2px rgba(0, 0, 0, 0.56), 0 1px 2px rgba(0, 0, 0, 0.48);
+  --neu-raise-md: inset 0 1px 0 rgba(255, 238, 204, 0.13), inset 0 -1px 0 rgba(0, 0, 0, 0.92), 0 18px 40px -10px rgba(0, 0, 0, 0.78), 0 6px 14px -4px rgba(0, 0, 0, 0.62);
+  --neu-raise-lg: inset 0 1px 0 rgba(255, 230, 182, 0.28), inset 0 -1px 0 rgba(0, 0, 0, 0.94), 0 24px 48px -10px rgba(0, 0, 0, 0.86), 0 0 32px -8px rgba(228, 184, 110, 0.30);
+  --neu-inset-sm: inset 0 2px 7px rgba(0, 0, 0, 0.72), inset 0 -1px 0 rgba(244, 218, 172, 0.08);
+  --neu-inset-md: inset 0 3px 10px rgba(0, 0, 0, 0.80), inset 0 -1px 0 rgba(244, 218, 172, 0.10);
 
   --shadow-card: var(--neu-raise-md);
   --shadow-card-hover: var(--neu-raise-lg);
   --shadow-card-active: var(--neu-inset-sm);
-  --shadow-btn-hover: 0 10px 28px -6px rgba(226, 184, 114, 0.46), 0 4px 14px -2px rgba(0, 0, 0, 0.82), 0 0 0 1px rgba(250, 224, 174, 0.38);
-  --shadow-header: 0 12px 34px -10px rgba(0, 0, 0, 0.86), inset 0 -1px 0 rgba(232, 200, 145, 0.08);
+  --shadow-btn-hover: 0 10px 28px -6px rgba(230, 188, 116, 0.50), 0 4px 14px -2px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(252, 228, 180, 0.42);
+  --shadow-header: 0 12px 32px -10px rgba(0, 0, 0, 0.68), inset 0 -1px 0 rgba(244, 218, 172, 0.12);
 }
 
 @layer base {
@@ -216,7 +228,7 @@
 }
 
 [data-theme="dark"] .neu-bottom-bar {
-  box-shadow: 0 -12px 34px -10px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(232, 200, 145, 0.11);
+  box-shadow: 0 -12px 34px -10px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(244, 218, 172, 0.14);
 }
 
 /* Mobile Hamburger Slide-Over Ceramic Drawer */
@@ -241,7 +253,9 @@
 }
 
 [data-theme="dark"] .neu-drawer {
-  box-shadow: -18px 0 48px -8px rgba(0, 0, 0, 0.90), inset 1px 0 0 rgba(232, 200, 145, 0.10);
+  background-color: #1c2028;
+  background-image: linear-gradient(170deg, #252934 0%, #1c2028 55%, #15181f 100%);
+  box-shadow: -18px 0 48px -8px rgba(0, 0, 0, 0.82), inset 1px 0 0 rgba(244, 218, 172, 0.14);
 }
 
 /* Carved Recessed Track / Pill Well (Matches Reference Image Inset Channel) */
@@ -306,6 +320,26 @@
   box-shadow: var(--shadow-card-hover);
 }
 
+/* Dark Mode Obsidian Black Floating Card: Top Champagne Specular Beam + Satin Corner Sheen */
+[data-theme="dark"] .surface-card {
+  background-color: var(--bg-card);
+  background-image: var(--bg-card-grad);
+  background-size: 62% 1px, 100% 100%, 100% 100%, 100% 100%;
+  background-position: 50% 0, 0 0, 0 0, 0 0;
+  background-repeat: no-repeat;
+}
+
+[data-theme="dark"] .surface-card:hover {
+  background-image:
+    linear-gradient(90deg, transparent 0%, rgba(250, 224, 174, 0.52) 50%, transparent 100%),
+    radial-gradient(circle at 88% 12%, rgba(242, 202, 134, 0.095) 0%, transparent 48%),
+    linear-gradient(154deg, rgba(255, 246, 228, 0.058) 0%, rgba(18, 20, 26, 0) 36%, rgba(0, 0, 0, 0.32) 100%),
+    linear-gradient(170deg, #13151c 0%, #090a0e 54%, #060709 100%);
+  background-size: 78% 1px, 100% 100%, 100% 100%, 100% 100%;
+  background-position: 50% 0, 0 0, 0 0, 0 0;
+  background-repeat: no-repeat;
+}
+
 /* Clickable / Selectable Interactive Card with Neumorphic Lift & Inset Press */
 .interactive-card {
   cursor: pointer;
@@ -362,6 +396,27 @@ button.surface-subtle:not(:disabled):active,
   transform: translateY(0.5px) scale(0.98);
 }
 
+/* Dark Mode Tier 3: Brushed Gunmetal Inlay Sub-Card (Crisp Layered Separation Inside #08090c Black Cards) */
+[data-theme="dark"] .surface-subtle {
+  background: linear-gradient(162deg, #171b24 0%, #11141c 100%);
+  border-color: rgba(244, 218, 172, 0.10);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 242, 216, 0.075),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.68),
+    0 3px 10px -3px rgba(0, 0, 0, 0.56);
+}
+
+[data-theme="dark"] .surface-subtle.cursor-pointer:hover,
+[data-theme="dark"] button.surface-subtle:not(:disabled):hover,
+[data-theme="dark"] .interactive-subtle:hover {
+  background: linear-gradient(162deg, #212633 0%, #171b24 100%);
+  border-color: rgba(238, 200, 136, 0.36);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 242, 216, 0.12),
+    0 6px 16px -4px rgba(0, 0, 0, 0.68),
+    0 0 16px -6px rgba(228, 184, 110, 0.20);
+}
+
 @media (min-width: 640px) {
   .surface-subtle {
     border-radius: 1.05rem;
@@ -386,26 +441,28 @@ button.surface-subtle:not(:disabled):active,
   transform: scale(1.045);
 }
 
-/* Signature Champagne-Gold Luminous Icon Ring in Dark Mode */
+/* Signature Champagne-Gold Luminous Medallion Icon Box in Dark Mode */
 [data-theme="dark"] .icon-box {
-  color: #e6c68e;
-  border-color: rgba(232, 194, 130, 0.28);
+  color: #edd09a;
+  border-color: rgba(240, 202, 138, 0.38);
   box-shadow:
-    inset 0 1px 0 rgba(250, 228, 186, 0.22),
-    0 0 18px -6px rgba(224, 180, 108, 0.34),
-    0 6px 14px -4px rgba(0, 0, 0, 0.80);
+    inset 0 1px 0 rgba(255, 238, 202, 0.34),
+    inset 0 -1px 6px rgba(228, 182, 104, 0.14),
+    0 0 22px -4px rgba(230, 184, 106, 0.44),
+    0 8px 16px -4px rgba(0, 0, 0, 0.88);
 }
 
 [data-theme="dark"] .icon-box svg.text-main {
-  color: #e8c992;
+  color: #f0d49e;
 }
 
 [data-theme="dark"] .surface-card:hover .icon-box {
-  border-color: rgba(242, 206, 146, 0.46);
+  border-color: rgba(248, 216, 158, 0.58);
   box-shadow:
-    inset 0 1px 0 rgba(252, 232, 194, 0.32),
-    0 0 24px -4px rgba(228, 184, 110, 0.46),
-    0 8px 16px -4px rgba(0, 0, 0, 0.86);
+    inset 0 1px 0 rgba(255, 244, 214, 0.44),
+    inset 0 -1px 8px rgba(234, 188, 110, 0.22),
+    0 0 28px -3px rgba(236, 192, 114, 0.58),
+    0 10px 18px -4px rgba(0, 0, 0, 0.90);
 }
 
 @media (min-width: 640px) {
@@ -451,26 +508,11 @@ button.surface-subtle:not(:disabled):active,
   }
 
   [data-theme="dark"] .btn-primary-pill {
-    border-color: rgba(252, 232, 194, 0.44);
+    border-color: rgba(255, 236, 198, 0.48);
     box-shadow:
-      inset 0 1px 0 rgba(255, 246, 224, 0.65),
-      0 8px 22px -6px rgba(212, 171, 106, 0.34),
-      0 4px 10px -2px rgba(0, 0, 0, 0.74);
-  }
-
-  [data-theme="dark"] select option,
-  [data-theme="dark"] select optgroup {
-    background-color: #13151a;
-    color: #f4ede2;
-  }
-
-  [data-theme="dark"] input[type="checkbox"] {
-    accent-color: #d8b170;
-  }
-
-  [data-theme="dark"] ::selection {
-    background: rgba(216, 177, 112, 0.28);
-    color: #fbf4e6;
+      inset 0 1px 0 rgba(255, 248, 228, 0.72),
+      0 8px 22px -6px rgba(218, 177, 108, 0.38),
+      0 4px 10px -2px rgba(0, 0, 0, 0.72);
   }
 
   .btn-primary-pill:not(:disabled):hover {
@@ -590,6 +632,60 @@ button.surface-subtle:not(:disabled):active,
     border-color: var(--border-hover);
     box-shadow: var(--neu-inset-md), 0 0 0 3px var(--ring-focus);
   }
+}
+
+/* ==================== Dark Mode Global Component Overrides (Unlayered) ==================== */
+[data-theme="dark"] .neu-btn:not(:disabled):hover,
+[data-theme="dark"] .btn-soft-pill:not(:disabled):hover {
+  background: linear-gradient(160deg, #323846 0%, #1e222d 100%);
+  border-color: rgba(240, 202, 138, 0.44);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 242, 216, 0.16),
+    0 8px 20px -6px rgba(0, 0, 0, 0.72),
+    0 0 18px -6px rgba(228, 184, 110, 0.24);
+}
+
+/* Sculpted Slate Input Trough (Remains Crisp Inside #08090c Obsidian Cards) */
+[data-theme="dark"] .surface-input,
+[data-theme="dark"] .input-field {
+  background: linear-gradient(165deg, #13161f 0%, #191d28 100%);
+  border-color: rgba(244, 218, 172, 0.145);
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.64),
+    inset 0 -1px 0 rgba(244, 218, 172, 0.08);
+}
+
+[data-theme="dark"] .surface-input:focus,
+[data-theme="dark"] .input-field:focus {
+  background: linear-gradient(165deg, #161a24 0%, #1d2230 100%);
+  border-color: rgba(240, 202, 138, 0.48);
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.68),
+    0 0 0 3px var(--ring-focus);
+}
+
+[data-theme="dark"] select option,
+[data-theme="dark"] select optgroup {
+  background-color: #12151d;
+  color: #f7f1e7;
+}
+
+[data-theme="dark"] input[type="checkbox"] {
+  accent-color: #deb672;
+}
+
+[data-theme="dark"] ::selection {
+  background: rgba(222, 182, 114, 0.30);
+  color: #fdf6e9;
+}
+
+/* Soften Tailwind default divide-y hairlines inside dark obsidian tables & lists */
+[data-theme="dark"] .divide-y > :not([hidden]) ~ :not([hidden]) {
+  border-color: rgba(244, 218, 172, 0.085);
+}
+
+[data-theme="dark"] tbody tr:hover {
+  background-color: rgba(244, 218, 172, 0.035);
 }
 
 @media (prefers-reduced-motion: reduce) {
