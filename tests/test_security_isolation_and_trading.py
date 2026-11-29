@@ -7108,13 +7108,20 @@ def test_reverse_grid_deep_dip_s2_l2_global_breakeven_full_lifecycle():
     assert trk.deep_dip_breakeven_active is False
     assert abs(trk.strategy.full_tp_price - 103.0) < 1e-6
 
-    # Dip to S2 (98.80) -> buys S2 normally AND activates global breakeven at 100.60 * 1.001 = 100.7006!
+    # Dip to S2 (98.80) -> buys S2 normally AND activates global breakeven with dynamic buffer max(0.001+0.0008, 0.0018)=0.18% -> 100.60 * 1.0018 = 100.7811!
+    exp_be_long = round(100.60 * 1.0018, 4)
     e_s2, _ = trk.evaluate_tick(98.80, 98.80, 98.80, cfg, is_net_mode=False)
     assert [e["slot_id"] for e in e_s2] == ["S2"]
     trk.mark_entry_filled("S2", 98.80, 1.0, 1.0, 1.0, cfg, 0.001)
     assert trk.deep_dip_breakeven_active is True
-    assert abs(trk.strategy.full_tp_price - 100.7006) < 1e-6
+    assert abs(trk.strategy.full_tp_price - exp_be_long) < 1e-6
+    assert abs(trk.levels["Q"]["tp_price"] - exp_be_long) < 1e-6
     assert "全局保本" in (trk.consume_regime_log() or "")
+
+    # Dynamic buffer scaling: high round_trip_fee (0.0014 -> 0.14% + 0.08% = 0.22%) widens buffer dynamically
+    assert abs(trk.strategy._calc_breakeven_buffer_pct(0.0006) - 0.0018) < 1e-9
+    assert abs(trk.strategy._calc_breakeven_buffer_pct(0.0014) - 0.0022) < 1e-9
+    assert abs(trk.strategy._calc_breakeven_buffer_pct(0.0010) - 0.0018) < 1e-9
 
     # Dip deeper to S3 (98.20) -> S3 STILL buys normally!
     e_s3, _ = trk.evaluate_tick(98.20, 98.20, 98.20, cfg, is_net_mode=False)
@@ -7127,7 +7134,7 @@ def test_reverse_grid_deep_dip_s2_l2_global_breakeven_full_lifecycle():
     trk_restored = LongShortGridTracker("TEST/USDT:USDT", "REVERSE_GRID")
     trk_restored.restore_state(exported, cfg)
     assert trk_restored.deep_dip_breakeven_active is True
-    assert abs(trk_restored.strategy.full_tp_price - 100.7006) < 1e-6
+    assert abs(trk_restored.strategy.full_tp_price - exp_be_long) < 1e-6
 
     # Legacy state without the new flag, but with S2 OPEN -> auto-infers deep_dip_breakeven_active!
     legacy_state = dict(exported)
@@ -7135,7 +7142,7 @@ def test_reverse_grid_deep_dip_s2_l2_global_breakeven_full_lifecycle():
     trk_legacy = LongShortGridTracker("TEST/USDT:USDT", "REVERSE_GRID")
     trk_legacy.restore_state(legacy_state, cfg)
     assert trk_legacy.deep_dip_breakeven_active is True
-    assert abs(trk_legacy.strategy.full_tp_price - 100.7006) < 1e-6
+    assert abs(trk_legacy.strategy.full_tp_price - exp_be_long) < 1e-6
 
     # Rebound step-by-step: S2(98.80) sells S3 -> S1(99.40) sells S2 -> C(100.00) sells S1 -> L1(100.60) sells C
     for px, exp_sid in [(98.80, "S3"), (99.40, "S2"), (100.00, "S1"), (100.60, "C")]:
@@ -7143,11 +7150,11 @@ def test_reverse_grid_deep_dip_s2_l2_global_breakeven_full_lifecycle():
         assert [x["slot_id"] for x in exs] == [exp_sid]
         assert exs[0]["exit_reason"] == "GRID_TP"
         trk.mark_exited(exp_sid, net_pnl=0.5, is_sl=False)
-        # Q must remain open until 100.7006
+        # Q must remain open until exp_be_long
         assert trk.levels["Q"]["status"] == "OPEN"
 
-    # Rebound hits L1(Q)+0.1% (100.7006) -> closes Q with GRID_BREAKEVEN_TP (NOT waiting for L5=103.00!)
-    ens_be, exs_be = trk.evaluate_tick(100.7006, 100.7006, 100.7006, cfg, is_net_mode=False)
+    # Rebound hits L1(Q)+0.18% (100.7811) -> closes Q with GRID_BREAKEVEN_TP (NOT waiting for L5=103.00!)
+    ens_be, exs_be = trk.evaluate_tick(exp_be_long, exp_be_long, exp_be_long, cfg, is_net_mode=False)
     assert ens_be == []
     assert [x["slot_id"] for x in exs_be] == ["Q"]
     assert exs_be[0]["exit_reason"] == "GRID_BREAKEVEN_TP"
@@ -7177,17 +7184,18 @@ def test_reverse_grid_deep_dip_s2_l2_global_breakeven_full_lifecycle():
     trk2.mark_entry_filled("Q", 100.65, 1.0, 1.0, 1.0, cfg, 0.001)
     trk2.evaluate_tick(98.80, 98.80, 98.80, cfg_trail_only, is_net_mode=False)
     assert trk2.deep_dip_breakeven_active is True
-    # Must use max(100.60, 100.65) * 1.001 = 100.75065 (rounded 4 dec -> 100.7506), NOT 0.0 under TRAIL_ONLY!
-    exp_be2 = round(100.65 * 1.001, 4)
+    # Must use max(100.60, 100.65) * 1.0018 = 100.8312, NOT 0.0 under TRAIL_ONLY!
+    exp_be2 = round(100.65 * 1.0018, 4)
     assert abs(trk2.strategy.full_tp_price - exp_be2) < 1e-6
-    # Even at 100.70 (above L1), must NOT activate group trailing and must wait for exp_be2
-    _, ex_mid = trk2.evaluate_tick(100.70, 100.70, 100.70, cfg_trail_only, is_net_mode=False)
+    # Even at 100.75 (above old 0.1% line), must NOT activate group trailing and must wait for exp_be2
+    _, ex_mid = trk2.evaluate_tick(100.75, 100.75, 100.75, cfg_trail_only, is_net_mode=False)
     assert trk2.strategy.group_trail_active is False
     assert ex_mid == []
     _, ex_hit = trk2.evaluate_tick(exp_be2, exp_be2, exp_be2, cfg_trail_only, is_net_mode=False)
     assert [x["slot_id"] for x in ex_hit] == ["Q"] and ex_hit[0]["exit_reason"] == "GRID_BREAKEVEN_TP"
 
-    # 3. Exact SHORT mirror: S1(99.40) -> CS(100.00) -> L1(100.60) -> L2(101.20) activates S1(QS)-0.1% (99.3006)
+    # 3. Exact SHORT mirror: S1(99.40) -> CS(100.00) -> L1(100.60) -> L2(101.20) activates S1(QS)-0.18% (99.2211)
+    exp_be_short = round(99.40 * (1.0 - 0.0018), 4)
     trk_s = LongShortGridTracker("TEST/USDT:USDT", "REVERSE_GRID")
     trk_s.recenter(100.0, cfg)
     e_qs, _ = trk_s.evaluate_tick(99.40, 99.40, 99.40, cfg, is_net_mode=False)
@@ -7205,15 +7213,15 @@ def test_reverse_grid_deep_dip_s2_l2_global_breakeven_full_lifecycle():
     assert [e["slot_id"] for e in e_l2] == ["L2"]
     trk_s.mark_entry_filled("L2", 101.20, 1.0, 1.0, 1.0, cfg, 0.001)
     assert trk_s.deep_dip_breakeven_active is True
-    assert abs(trk_s.strategy.full_tp_price - 99.3006) < 1e-6
+    assert abs(trk_s.strategy.full_tp_price - exp_be_short) < 1e-6
 
-    # Fall back covers L2 -> L1 -> CS, then closes QS at 99.3006 via GRID_BREAKEVEN_TP
+    # Fall back covers L2 -> L1 -> CS, then closes QS at 99.2211 via GRID_BREAKEVEN_TP
     for px, exp_sid in [(100.60, "L2"), (100.00, "L1"), (99.40, "CS")]:
         _, exs = trk_s.evaluate_tick(px, px, px, cfg, is_net_mode=False)
         assert [x["slot_id"] for x in exs] == [exp_sid]
         trk_s.mark_exited(exp_sid, net_pnl=0.5, is_sl=False)
 
-    _, exs_s_be = trk_s.evaluate_tick(99.3006, 99.3006, 99.3006, cfg, is_net_mode=False)
+    _, exs_s_be = trk_s.evaluate_tick(exp_be_short, exp_be_short, exp_be_short, cfg, is_net_mode=False)
     assert [x["slot_id"] for x in exs_s_be] == ["QS"]
     assert exs_s_be[0]["exit_reason"] == "GRID_BREAKEVEN_TP"
     trk_s.mark_exited("QS", net_pnl=0.05, is_sl=False)
@@ -7236,6 +7244,239 @@ def test_reverse_grid_deep_dip_s2_l2_global_breakeven_full_lifecycle():
     trk_sl.mark_exited("Q", net_pnl=-8.0, is_sl=True)
     assert trk_sl.strategy.restart_reason == "GLOBAL_SL_COOLDOWN"
     assert trk_sl.deep_dip_breakeven_active is False
+
+
+def test_reverse_grid_breakeven_immediate_maker_tp_and_private_ws_settlement():
+    """
+    Verifies both requested REVERSE_GRID optimizations end-to-end:
+    1. When L2 (SHORT) activates deep-dip global breakeven with `use_post_only_tp=True`,
+       `should_place_maker_tp_for_slot("QS", cfg)` turns True, `tp_needs_place` is set, and
+       `_place_breakeven_maker_tp` fail-closed cancels QS's existing OKX conditional SL then places
+       a real OKX Post-Only Maker TP limit order at `S1(QS) - max(rt_fee + 0.08%, 0.18%)`.
+    2. While `maker_tp_live` is True on QS, touching `full_tp_price` respects the 4500ms Maker grace
+       window (no premature Taker cancellation).
+    3. When OKX Private WS delivers `state='filled'` for that Maker TP order, it settles with
+       `is_maker=True`, `exit_reason='GRID_BREAKEVEN_TP_QS'`, and enters post-cycle flat reconcile/cooldown.
+    4. Fail-closed guard: if QS's existing conditional SL had already filled during cancel, no orphan
+       Maker TP is placed and the slot settles truthfully as `GRID_GLOBAL_SL`.
+    """
+    from backend.grid_engine import LongShortGridTracker
+    from backend.math_engine import TickSample
+    from backend.sniper_engine import BidirectionalSniperEngine
+
+    cfg = SymbolStrategy(
+        symbol="OP/USDT:USDT",
+        strategy_type="REVERSE_GRID",
+        direction="BOTH",
+        order_usdt=10.0,
+        leverage=5,
+        min_qty=1.0,
+        qty_precision=0,
+        price_precision=5,
+        grid_levels=5,
+        grid_step_pct=0.008,
+        grid_take_profit_pct=0.0085,
+        grid_stop_loss_pct=0.061,
+        use_post_only_tp=True,
+        rev_l_pcts="100,70,40,100,5",
+        rev_s_pcts="40,40,40,40,40",
+        rev_c_pct=100.0,
+        rev_tp_cooldown_min=15.0,
+        rev_sl_cooldown_min=60.0,
+        rev_trail_start_level=2,
+        rev_trail_retracement_pct=0.008,
+        rev_max_level_mode="CAP_TP",
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = os.path.join(tmpdir, "test_be_maker.db")
+        adb = AsyncDatabaseManager(db_path)
+        adb.init_sync()
+        adb.ensure_user_workspace_sync(4)
+        adb.upsert_symbol_sync(cfg, user_id=4)
+
+        async def run_check():
+            await adb.start_worker()
+            try:
+                eng = BidirectionalSniperEngine(adb, user_id=4)
+                eng.risk_config = GlobalRiskConfig(trading_mode="LIVE")
+                for ex in adb.load_exchanges_sync(user_id=4):
+                    eng.exchanges[ex["exchange_id"]] = ex
+                eng._register_symbol_internal(cfg)
+                trk = LongShortGridTracker("OP/USDT:USDT", "REVERSE_GRID")
+                eng.grid_trackers["OP/USDT:USDT"] = trk
+                trk.recenter(0.068285, cfg)
+
+                # Open QS at 0.0677 (matching real OP trace!) with a live OKX conditional SL
+                e_qs, _ = trk.evaluate_tick(0.06770, 0.06770, 0.06770, cfg, is_net_mode=False, round_trip_fee=0.0010)
+                assert [e["slot_id"] for e in e_qs] == ["QS"]
+                trk.mark_entry_filled("QS", 0.06770, 147.0, 147.0, 1.0, cfg, 0.0010)
+                qs_lv = trk.levels["QS"]
+                qs_lv["cond_sl_live"] = True
+                qs_lv["cond_sl_algo_id"] = "sl-algo-qs-1"
+                eng.active_grid_positions["OP/USDT:USDT:QS"] = {
+                    "symbol": "OP/USDT:USDT",
+                    "grid_slot_id": "QS",
+                    "side": "SHORT",
+                    "qty": 147.0,
+                    "contracts": 147.0,
+                    "tp_price": 0.0,
+                    "sl_price": qs_lv["sl_price"],
+                    "maker_tp_live": False,
+                    "cond_sl_live": True,
+                }
+                assert trk.should_place_maker_tp_for_slot("QS", cfg) is False
+
+                # Price rises to L2 (~0.06938) -> activates deep-dip global breakeven with dynamic 0.18% buffer!
+                exp_be_px = round(0.06770 * (1.0 - 0.0018), trk.strategy._calc_prec(cfg))  # 0.067578
+                e_l2, _ = trk.evaluate_tick(0.06940, 0.06940, 0.06940, cfg, is_net_mode=False, round_trip_fee=0.0010)
+                assert trk.deep_dip_breakeven_active is True
+                assert abs(trk.strategy.full_tp_price - exp_be_px) < 1e-9
+                assert abs(qs_lv["tp_price"] - exp_be_px) < 1e-9
+                assert qs_lv.get("tp_needs_place") is True
+                assert trk.should_place_maker_tp_for_slot("QS", cfg) is True
+                assert trk.get_maker_tp_exit_reason(qs_lv) == "GRID_BREAKEVEN_TP"
+                # Simulate L2 entry filling and later closing via oscillation TP before price reaches QS breakeven
+                if e_l2:
+                    trk.mark_entry_filled(e_l2[0]["slot_id"], 0.06940, 57.0, 57.0, 1.0, cfg, 0.0010)
+                    trk.mark_exited(e_l2[0]["slot_id"], net_pnl=0.03, is_sl=False)
+
+                # Set live follower book above breakeven TP (at L2 = 0.06940) so Post-Only buy at 0.06758 is Maker-safe
+                eng.math_states["OP/USDT:USDT"].latest_follower = TickSample(
+                    mono_ts=1000.0, wall_ts=1000, bid=0.06939, ask=0.06940, bid_qty=1000.0, ask_qty=1000.0, mid=0.069395, microprice=0.069395
+                )
+
+                call_log = []
+
+                async def fake_cancel(symbol, slot_key, exchange_cfg=None, cancel_tp=True, cancel_sl=True, expected_contracts=0.0):
+                    call_log.append(("cancel", slot_key, cancel_tp, cancel_sl))
+                    return {
+                        "tp_fully_filled": False,
+                        "tp_filled_ct": 0.0,
+                        "tp_avg_px": 0.0,
+                        "tp_order_id": "",
+                        "tp_fee_usdt": 0.0,
+                        "sl_already_filled": False,
+                        "sl_filled_ct": 0.0,
+                        "sl_avg_px": 0.0,
+                        "sl_order_id": "",
+                        "sl_fee_usdt": 0.0,
+                        "reconcile_uncertain": False,
+                    }
+
+                async def fake_place(cfg, side, qty, tp_price, sl_price, exchange_cfg=None, contracts=None, ct_val=None, order_key=None, mgn_mode="cross"):
+                    call_log.append(("place", order_key, side, tp_price, sl_price, contracts))
+                    eng.executor._active_maker_tp_orders[order_key] = {
+                        "order_id": "okx-be-maker-888",
+                        "is_live": True,
+                        "tp_price": tp_price,
+                    }
+                    eng.executor._active_cond_sl_orders.pop(order_key, None)
+                    return ("okx-be-maker-888", "", False)
+
+                eng.executor.cancel_slot_protective_orders = fake_cancel
+                eng.executor.place_protective_orders = fake_place
+
+                # Run immediate breakeven Maker TP placement
+                qs_lv.pop("tp_needs_place", None)
+                await eng._place_breakeven_maker_tp(cfg, trk, "QS", "LIVE")
+
+                assert call_log[0] == ("cancel", "OP/USDT:USDT:QS", False, True)
+                assert call_log[1][0] == "place"
+                assert call_log[1][1] == "OP/USDT:USDT:QS"
+                assert abs(call_log[1][3] - exp_be_px) < 1e-9
+                assert qs_lv["maker_tp_live"] is True
+                assert qs_lv["maker_tp_order_id"] == "okx-be-maker-888"
+                assert qs_lv["cond_sl_live"] is False
+                assert eng.active_grid_positions["OP/USDT:USDT:QS"]["maker_tp_live"] is True
+                assert abs(eng.active_grid_positions["OP/USDT:USDT:QS"]["tp_price"] - exp_be_px) < 1e-9
+
+                # Touching exp_be_px gently MUST wait in Maker grace window (no premature Taker exit!)
+                ens_touch, exs_touch = trk.evaluate_tick(exp_be_px, exp_be_px, exp_be_px, cfg, is_net_mode=False, round_trip_fee=0.0010)
+                assert ens_touch == [] and exs_touch == []
+                assert qs_lv["status"] == "OPEN"
+                assert qs_lv["maker_tp_touched_mono"] > 0
+
+                # OKX Private WS reports Maker TP filled at 0.06758 (0ms, Maker fee 0.0015 U -> profitable!)
+                recorded = []
+                orig_finalize = eng._finalize_grid_slot_trade
+
+                def spy_finalize(**kwargs):
+                    recorded.append(kwargs)
+                    return orig_finalize(**kwargs)
+
+                eng._finalize_grid_slot_trade = spy_finalize
+                with patch.object(eng.executor, "reconcile_and_cleanup_symbol_flat", new=AsyncMock(return_value={"is_flat": True, "cleaned": False, "message": "ok"})):
+                    await eng._handle_okx_private_order_event(
+                        {
+                            "instId": "OP-USDT-SWAP",
+                            "ordId": "okx-be-maker-888",
+                            "state": "filled",
+                            "accFillSz": "147",
+                            "avgPx": str(exp_be_px),
+                            "fee": "-0.00149",
+                            "feeCcy": "USDT",
+                        }
+                    )
+                    if eng._bg_tasks:
+                        await asyncio.gather(*list(eng._bg_tasks), return_exceptions=True)
+
+                assert len(recorded) == 1
+                assert recorded[0]["is_maker"] is True
+                assert recorded[0]["exit_reason"] == "GRID_BREAKEVEN_TP"
+                assert abs(recorded[0]["exit_avg"] - exp_be_px) < 1e-9
+                assert qs_lv["status"] == "IDLE"
+                assert trk.strategy.restart_reason == "TP_COOLDOWN"
+
+                # Fail-closed test: if existing conditional SL already filled while placing Maker TP -> settle SL, NEVER place orphan TP!
+                trk2 = LongShortGridTracker("OP/USDT:USDT", "REVERSE_GRID")
+                eng.grid_trackers["OP/USDT:USDT"] = trk2
+                trk2.recenter(0.068285, cfg)
+                trk2.evaluate_tick(0.06770, 0.06770, 0.06770, cfg, is_net_mode=False, round_trip_fee=0.0010)
+                trk2.mark_entry_filled("QS", 0.06770, 147.0, 147.0, 1.0, cfg, 0.0010)
+                qs2 = trk2.levels["QS"]
+                qs2["cond_sl_live"] = True
+                qs2["cond_sl_algo_id"] = "sl-algo-qs-2"
+                trk2.evaluate_tick(0.06940, 0.06940, 0.06940, cfg, is_net_mode=False, round_trip_fee=0.0010)
+
+                place_called_on_sl = []
+
+                async def fake_cancel_sl_filled(*args, **kwargs):
+                    return {
+                        "tp_fully_filled": False,
+                        "tp_filled_ct": 0.0,
+                        "tp_avg_px": 0.0,
+                        "tp_order_id": "",
+                        "tp_fee_usdt": 0.0,
+                        "sl_already_filled": True,
+                        "sl_filled_ct": 147.0,
+                        "sl_avg_px": qs2["sl_price"],
+                        "sl_order_id": "sl-child-999",
+                        "sl_fee_usdt": 0.005,
+                        "reconcile_uncertain": False,
+                    }
+
+                async def spy_place_never(*args, **kwargs):
+                    place_called_on_sl.append(True)
+                    return ("", "", False)
+
+                eng.executor.cancel_slot_protective_orders = fake_cancel_sl_filled
+                eng.executor.place_protective_orders = spy_place_never
+                recorded.clear()
+
+                with patch.object(eng.executor, "reconcile_and_cleanup_symbol_flat", new=AsyncMock(return_value={"is_flat": True, "cleaned": False, "message": "ok"})):
+                    await eng._place_breakeven_maker_tp(cfg, trk2, "QS", "LIVE")
+                    if eng._bg_tasks:
+                        await asyncio.gather(*list(eng._bg_tasks), return_exceptions=True)
+                assert place_called_on_sl == []
+                assert len(recorded) == 1
+                assert recorded[0]["is_maker"] is False
+                assert recorded[0]["exit_reason"] == "GRID_GLOBAL_SL"
+                assert qs2["status"] == "IDLE"
+            finally:
+                await adb.stop_worker()
+
+        asyncio.run(run_check())
 
 
 

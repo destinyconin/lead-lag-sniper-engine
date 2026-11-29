@@ -91,6 +91,9 @@ class BaseGridStrategy:
     def get_cond_sl_exit_reason(self, lv: dict) -> str:
         return "GRID_SL"
 
+    def get_maker_tp_exit_reason(self, lv: dict) -> str:
+        return "GRID_TP"
+
     def get_entry_log_tags(self, side: str) -> Tuple[str, str]:
         return ("多空网格开仓", "做多网格" if side == "LONG" else "做空网格")
 

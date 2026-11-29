@@ -545,18 +545,26 @@ class BidirectionalSniperEngine:
                     sym, gk, exchange_cfg=follower_ex, cancel_tp=False, cancel_sl=True
                 )
                 self.executor._active_maker_tp_orders.pop(gk, None)
+                tp_exit_reason = tracker.get_maker_tp_exit_reason(lv)
+                lv_side = str(lv.get("side") or "LONG")
                 self._finalize_grid_slot_trade(
                     cfg=cfg,
                     tracker=tracker,
                     lv=dict(lv),
                     exit_avg=avg_px,
                     is_maker=True,
-                    exit_reason="GRID_TP",
+                    exit_reason=tp_exit_reason,
                     order_id=ord_id,
                     latency_ms=0.0,
                     exec_mode="LIVE",
                     actual_exit_fee_usdt=fee_u,
                 )
+                if tracker.active_grid_mode == "REVERSE_OSCILLATING" and tp_exit_reason == "GRID_BREAKEVEN_TP":
+                    self._spawn_task(
+                        self._cascade_reverse_grid_group_exit(
+                            cfg, tracker, lv_side, tp_exit_reason, avg_px, "LIVE", delay_sec=0.35
+                        )
+                    )
                 self._save_open_strategy_state()
             elif state_s in ("canceled", "mmp_canceled"):
                 lv["maker_tp_live"] = False
@@ -891,18 +899,21 @@ class BidirectionalSniperEngine:
                                 self.append_log("CRITICAL", sym, f"[双边保护冲突告警] {sym} [{sid}] Maker TP 成交同时条件止损亦已触发，立即触发持仓对账", mode="LIVE")
                                 self._spawn_task(self.sync_live_exchange_positions(trigger="dual_fill_conflict"))
                             self.executor._active_maker_tp_orders.pop(gk, None)
+                            tp_exit_reason = tracker.get_maker_tp_exit_reason(lv)
                             self._finalize_grid_slot_trade(
                                 cfg=cfg,
                                 tracker=tracker,
                                 lv=dict(lv),
                                 exit_avg=avg_px,
                                 is_maker=True,
-                                exit_reason="GRID_TP",
+                                exit_reason=tp_exit_reason,
                                 order_id=tp_oid,
                                 latency_ms=0.0,
                                 exec_mode="LIVE",
                                 actual_exit_fee_usdt=fee_u,
                             )
+                            if tracker.active_grid_mode == "REVERSE_OSCILLATING" and tp_exit_reason == "GRID_BREAKEVEN_TP":
+                                cascade_triggers[(sym, side)] = (cfg, tracker, side, tp_exit_reason, avg_px)
                             settled_count += 1
                             state_changed = True
                             handled = True
@@ -1020,7 +1031,7 @@ class BidirectionalSniperEngine:
         """
         if tracker.active_grid_mode != "REVERSE_OSCILLATING":
             return
-        if trigger_reason not in ("GRID_TRAIL_TP", "GRID_GLOBAL_SL"):
+        if trigger_reason not in ("GRID_TRAIL_TP", "GRID_GLOBAL_SL", "GRID_BREAKEVEN_TP"):
             return
         if delay_sec > 0:
             await asyncio.sleep(delay_sec)
@@ -1045,7 +1056,11 @@ class BidirectionalSniperEngine:
         if not cascade_items:
             return
         sids_str = ",".join(sorted(str(it["slot_id"]) for it in cascade_items))
-        tag = "组移动止盈联动" if trigger_reason == "GRID_TRAIL_TP" else "全局止损联动"
+        tag = (
+            "组移动止盈联动"
+            if trigger_reason == "GRID_TRAIL_TP"
+            else ("全局保本联动" if trigger_reason == "GRID_BREAKEVEN_TP" else "全局止损联动")
+        )
         self.append_log(
             "WARN",
             sym,
@@ -1505,7 +1520,7 @@ class BidirectionalSniperEngine:
                                     lv=dict(lv),
                                     exit_avg=avg_px,
                                     is_maker=True,
-                                    exit_reason="GRID_TP",
+                                    exit_reason=tracker.get_maker_tp_exit_reason(lv),
                                     order_id=c_info.get("tp_order_id") or "maker-tp",
                                     latency_ms=0.0,
                                     exec_mode="LIVE",
@@ -1690,7 +1705,7 @@ class BidirectionalSniperEngine:
                             lv=dict(lv),
                             exit_avg=avg_px,
                             is_maker=True,
-                            exit_reason="GRID_TP",
+                            exit_reason=tracker.get_maker_tp_exit_reason(lv),
                             order_id=c_info.get("tp_order_id") or "maker-tp",
                             latency_ms=0.0,
                             exec_mode="LIVE",
@@ -1734,7 +1749,7 @@ class BidirectionalSniperEngine:
                                 lv=dict(lv),
                                 exit_avg=avg_px,
                                 is_maker=True,
-                                exit_reason="GRID_TP",
+                                exit_reason=tracker.get_maker_tp_exit_reason(lv),
                                 order_id=c_info.get("tp_order_id") or "maker-tp",
                                 latency_ms=0.0,
                                 exec_mode="LIVE",
@@ -3241,23 +3256,33 @@ class BidirectionalSniperEngine:
                     self._flat_reconcile_inflight.add(sym)
                     self._spawn_task(self._run_symbol_flat_reconcile(cfg, tracker, cur_mode))
 
-        # Keep live trailing stop & solo/grid SL step-ups synchronized on active_grid_positions immediately after evaluate_tick
+        # Keep live trailing stop, breakeven Maker TP & solo/grid SL step-ups synchronized on active_grid_positions immediately after evaluate_tick
         if tracker.active_grid_mode in ("TREND_BREAKOUT", "REVERSE_OSCILLATING", "MEAN_REVERSION"):
             amend_slots: List[str] = []
+            tp_place_slots: List[str] = []
             for lv_chk in tracker.levels.values():
                 if lv_chk.get("status") == "OPEN" and lv_chk.pop("sl_needs_amend", False):
                     amend_slots.append(str(lv_chk["slot_id"]))
+                if lv_chk.get("status") == "OPEN" and lv_chk.pop("tp_needs_place", False):
+                    tp_place_slots.append(str(lv_chk["slot_id"]))
             for gk, gpos in list(self.active_grid_positions.items()):
                 if gpos.get("symbol") == sym:
                     lv_ref = tracker.levels.get(gpos.get("grid_slot_id", ""))
-                    if lv_ref and float(lv_ref.get("sl_price") or 0.0) > 0:
-                        gpos["sl_price"] = float(lv_ref["sl_price"])
+                    if lv_ref:
+                        if float(lv_ref.get("sl_price") or 0.0) > 0:
+                            gpos["sl_price"] = float(lv_ref["sl_price"])
+                        if float(lv_ref.get("tp_price") or 0.0) > 0:
+                            gpos["tp_price"] = float(lv_ref["tp_price"])
+                        gpos["maker_tp_live"] = bool(lv_ref.get("maker_tp_live", False))
                     gpos["trail_stop_price"] = (
                         tracker.long_trail_stop_price if gpos["side"] == "LONG" else tracker.short_trail_stop_price
                     )
             if amend_slots and cur_mode == "LIVE" and not self.risk_config.kill_switch_active:
                 for sid_amend in amend_slots:
                     self._spawn_task(self._amend_live_slot_sl(cfg, tracker, sid_amend, cur_mode))
+            if tp_place_slots and cur_mode == "LIVE" and not self.risk_config.kill_switch_active:
+                for sid_tp in tp_place_slots:
+                    self._spawn_task(self._place_breakeven_maker_tp(cfg, tracker, sid_tp, cur_mode))
 
         # Group simultaneous same-side exits into a single aggregated exit order so sibling slots never race!
         if exits:
@@ -3838,14 +3863,28 @@ class BidirectionalSniperEngine:
                     "recovered": False,
                     "managed_by_strategy": True,
                 }
-                # Sync Livermore stepped-up breakeven stop-losses to all earlier open slots of this symbol
+                # Sync Livermore stepped-up stop-losses & deep-dip breakeven TP to earlier open slots of this symbol
+                be_tp_slots: List[str] = []
+                for slv in tracker.levels.values():
+                    if slv.get("status") == "OPEN" and slv.pop("tp_needs_place", False):
+                        be_tp_slots.append(str(slv["slot_id"]))
                 for other_gk, other_pos in self.active_grid_positions.items():
                     if other_pos.get("symbol") == sym:
                         other_lv = tracker.levels.get(other_pos.get("grid_slot_id", ""))
-                        if other_lv and float(other_lv.get("sl_price") or 0.0) > 0:
-                            other_pos["sl_price"] = float(other_lv["sl_price"])
-                            other_pos["cond_sl_live"] = bool(other_lv.get("cond_sl_live", False))
+                        if other_lv:
+                            if float(other_lv.get("sl_price") or 0.0) > 0:
+                                other_pos["sl_price"] = float(other_lv["sl_price"])
+                                other_pos["cond_sl_live"] = bool(other_lv.get("cond_sl_live", False))
+                            if float(other_lv.get("tp_price") or 0.0) > 0:
+                                other_pos["tp_price"] = float(other_lv["tp_price"])
+                                other_pos["maker_tp_live"] = bool(other_lv.get("maker_tp_live", False))
+                entry_regime_msg = tracker.consume_regime_log()
+                if entry_regime_msg:
+                    self.append_log("INFO", sym, entry_regime_msg, mode=exec_mode)
                 self._save_open_strategy_state()
+                if be_tp_slots and exec_mode == "LIVE" and not self.risk_config.kill_switch_active:
+                    for sid_tp in be_tp_slots:
+                        self._spawn_task(self._place_breakeven_maker_tp(cfg, tracker, sid_tp, exec_mode))
                 prot_notes = []
                 if lv.get("maker_tp_live"):
                     prot_notes.append("Maker挂单止盈已挂")
@@ -3964,6 +4003,171 @@ class BidirectionalSniperEngine:
                 self._save_open_strategy_state()
         except Exception:
             pass
+
+    async def _place_breakeven_maker_tp(
+        self,
+        cfg: SymbolStrategy,
+        tracker: LongShortGridTracker,
+        slot_id: str,
+        exec_mode: str,
+    ):
+        """
+        Places a resting OKX Post-Only Maker TP limit order on base slot Q/QS immediately when
+        REVERSE_GRID activates deep-dip global breakeven (after S2 in LONG / L2 in SHORT).
+        - Fail-closed: if Q/QS holds a live OKX conditional SL, cancels & reconciles it first so
+          OKX `long_short_mode` availPos is cleanly freed (and never places an orphan TP if SL already filled).
+        - If Post-Only placement is rejected/crossed, `place_protective_orders` automatically re-arms
+          the conditional SL fallback so the position is never left unprotected.
+        """
+        if exec_mode != "LIVE" or self.risk_config.kill_switch_active or not cfg.use_post_only_tp:
+            return
+        sym = cfg.symbol
+        gk = f"{sym}:{slot_id}"
+        if not hasattr(self, "_be_tp_inflight"):
+            self._be_tp_inflight: set[str] = set()
+        if gk in self._be_tp_inflight:
+            return
+        self._be_tp_inflight.add(gk)
+        follower_ex = self.get_execution_exchange_cfg(cfg)
+        try:
+            async with self._get_symbol_exec_lock(sym):
+                if tracker.active_grid_mode != "REVERSE_OSCILLATING" or not tracker.deep_dip_breakeven_active:
+                    return
+                if getattr(tracker.strategy, "group_trail_active", False):
+                    return
+                lv = tracker.levels.get(slot_id)
+                if not lv or lv.get("status") != "OPEN" or lv.get("maker_tp_live"):
+                    return
+                be_tp_px = float(lv.get("tp_price") or getattr(tracker.strategy, "full_tp_price", 0.0) or 0.0)
+                qty = float(lv.get("filled_qty") or 0.0)
+                slot_ct = float(lv.get("contracts") or 0.0)
+                slot_ct_val = float(lv.get("ct_val") or 1.0)
+                slot_sl_px = float(lv.get("sl_price") or 0.0)
+                side = str(lv.get("side") or "LONG")
+                if be_tp_px <= 0 or qty <= 0:
+                    return
+                # Skip if live book has already crossed the breakeven TP (let evaluate_tick exit immediately)
+                m_state = self.math_states.get(sym)
+                f_book = m_state.latest_follower if m_state else None
+                if f_book:
+                    if (side == "LONG" and f_book.bid >= be_tp_px) or (side == "SHORT" and f_book.ask <= be_tp_px):
+                        return
+
+                # Fail-closed cancel existing conditional SL before placing Maker TP (frees availPos in long_short_mode)
+                if lv.get("cond_sl_live"):
+                    c_info = await self.executor.cancel_slot_protective_orders(
+                        symbol=sym,
+                        slot_key=gk,
+                        exchange_cfg=follower_ex,
+                        cancel_tp=False,
+                        cancel_sl=True,
+                        expected_contracts=slot_ct,
+                    )
+                    if c_info.get("sl_already_filled"):
+                        avg_px = float(c_info.get("sl_avg_px") or slot_sl_px or lv.get("entry_price") or 0.0)
+                        sl_reason = tracker.get_cond_sl_exit_reason(lv)
+                        lv["cond_sl_algo_id"] = ""
+                        lv["cond_sl_live"] = False
+                        self._finalize_grid_slot_trade(
+                            cfg=cfg,
+                            tracker=tracker,
+                            lv=dict(lv),
+                            exit_avg=avg_px,
+                            is_maker=False,
+                            exit_reason=sl_reason,
+                            order_id=str(c_info.get("sl_order_id") or "cond-sl"),
+                            latency_ms=0.0,
+                            exec_mode=exec_mode,
+                            actual_exit_fee_usdt=float(c_info.get("sl_fee_usdt") or 0.0),
+                        )
+                        if sl_reason in ("GRID_TRAIL_TP", "GRID_GLOBAL_SL"):
+                            self._spawn_task(
+                                self._cascade_reverse_grid_group_exit(
+                                    cfg, tracker, side, sl_reason, avg_px, exec_mode, delay_sec=0.15
+                                )
+                            )
+                        self._save_open_strategy_state()
+                        return
+                    if c_info.get("reconcile_uncertain"):
+                        lv["maker_tp_retry_until_mono"] = mono_ms() + 5000.0
+                        return
+                    lv["cond_sl_algo_id"] = ""
+                    lv["cond_sl_live"] = False
+
+                await self.executor.place_protective_orders(
+                    cfg=cfg,
+                    side=side,
+                    qty=qty,
+                    tp_price=be_tp_px,
+                    sl_price=slot_sl_px,
+                    exchange_cfg=follower_ex,
+                    contracts=slot_ct or None,
+                    ct_val=slot_ct_val or None,
+                    order_key=gk,
+                    mgn_mode=str(lv.get("mgn_mode") or "cross"),
+                )
+                pstat = self.executor.get_slot_protective_status(gk)
+                lv["maker_tp_order_id"] = pstat["tp_order_id"]
+                lv["maker_tp_live"] = pstat["tp_is_live"]
+                lv["maker_tp_touched_mono"] = 0.0
+                lv["cond_sl_algo_id"] = pstat["sl_order_id"]
+                lv["cond_sl_live"] = pstat["sl_is_live"]
+                if gk in self.active_grid_positions and lv.get("status") == "OPEN":
+                    self.active_grid_positions[gk]["tp_price"] = be_tp_px
+                    self.active_grid_positions[gk]["maker_tp_live"] = bool(pstat["tp_is_live"])
+                    self.active_grid_positions[gk]["cond_sl_live"] = bool(pstat["sl_is_live"])
+
+                close_dir = "SHORT" if side == "LONG" else "LONG"
+                if pstat["tp_is_live"] and pstat["tp_order_id"]:
+                    lv.pop("maker_tp_retry_until_mono", None)
+                    if not self.is_guest_preview:
+                        self.db.record_order_async(
+                            order_id=pstat["tp_order_id"],
+                            symbol=sym,
+                            exchange_id=follower_ex["exchange_id"],
+                            purpose=f"GRID_BE_TP_PO_{slot_id}",
+                            side=close_dir,
+                            order_type="POST_ONLY",
+                            price=be_tp_px,
+                            requested_qty=qty,
+                            filled_qty=0.0,
+                            avg_price=0.0,
+                            status="LIVE",
+                            latency_ms=0.0,
+                            user_id=self.user_id,
+                        )
+                    self.append_log(
+                        "INFO",
+                        sym,
+                        f"[全局保本挂单] {sym} [{slot_id}] 已挂出 OKX Post-Only Maker 保本止盈单 @ {be_tp_px:.{cfg.price_precision}f}（省 60% 平仓费 · 插针 0ms 成交）",
+                        mode=exec_mode,
+                    )
+                else:
+                    lv["maker_tp_retry_until_mono"] = mono_ms() + 5000.0
+                    if not self.is_guest_preview and pstat["sl_is_live"] and pstat["sl_order_id"]:
+                        self.db.record_order_async(
+                            order_id=pstat["sl_order_id"],
+                            symbol=sym,
+                            exchange_id=follower_ex["exchange_id"],
+                            purpose=f"GRID_SL_COND_{slot_id}",
+                            side=close_dir,
+                            order_type="CONDITIONAL_SL",
+                            price=slot_sl_px,
+                            requested_qty=qty,
+                            filled_qty=0.0,
+                            avg_price=0.0,
+                            status="LIVE",
+                            latency_ms=0.0,
+                            user_id=self.user_id,
+                        )
+                self._save_open_strategy_state()
+        except Exception as e:
+            lv_err = tracker.levels.get(slot_id)
+            if lv_err:
+                lv_err["maker_tp_retry_until_mono"] = mono_ms() + 5000.0
+            self.append_log("WARN", sym, f"[全局保本挂单异常] {sym} [{slot_id}] {type(e).__name__}: {str(e)[:100]}", mode=exec_mode)
+        finally:
+            self._be_tp_inflight.discard(gk)
 
     async def _run_symbol_flat_reconcile(
         self,
@@ -4192,7 +4396,7 @@ class BidirectionalSniperEngine:
                                 lv=it,
                                 exit_avg=avg_px,
                                 is_maker=True,
-                                exit_reason="GRID_TP",
+                                exit_reason=tracker.get_maker_tp_exit_reason(it),
                                 order_id=c_info["tp_order_id"] or "maker-tp",
                                 latency_ms=0.0,
                                 exec_mode=exec_mode,
@@ -4236,7 +4440,7 @@ class BidirectionalSniperEngine:
                                     lv=it,
                                     exit_avg=avg_px,
                                     is_maker=True,
-                                    exit_reason="GRID_TP",
+                                    exit_reason=tracker.get_maker_tp_exit_reason(it),
                                     order_id=c_info["tp_order_id"] or "maker-tp",
                                     latency_ms=0.0,
                                     exec_mode=exec_mode,

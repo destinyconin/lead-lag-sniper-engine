@@ -231,7 +231,7 @@ function resolveStrategyStateMachine(cfg, tel) {
         value: groupTrailActive
           ? `${fmtPx(liveTrailPx)} (均 ${fmtPx(groupVwap || groupFloor)})`
           : deepDipBeActive && fullTpPx > 0
-          ? `${fmtPx(fullTpPx)} (${lockedMode === 'LONG' ? 'Q+0.1%' : "Q'-0.1%"}) / ${fmtPx(globalSlPx)}`
+          ? `${fmtPx(fullTpPx)} (${lockedMode === 'LONG' ? 'Q+' : "Q'-"}${(Number(grid?.breakeven_buffer_pct || 0.0018) * 100).toFixed(2)}%) / ${fmtPx(globalSlPx)}`
           : cdRemSec > 0
           ? `${Math.ceil(cdRemSec)}s (${grid?.restart_reason === 'GLOBAL_SL_COOLDOWN' ? '止损冷却' : '止盈冷却'})`
           : lockedMode !== 'NONE'

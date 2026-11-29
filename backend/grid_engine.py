@@ -233,6 +233,9 @@ class LongShortGridTracker:
     def get_cond_sl_exit_reason(self, lv: dict) -> str:
         return self._strategy.get_cond_sl_exit_reason(lv)
 
+    def get_maker_tp_exit_reason(self, lv: dict) -> str:
+        return self._strategy.get_maker_tp_exit_reason(lv)
+
     def get_entry_log_tags(self, side: str) -> Tuple[str, str]:
         return self._strategy.get_entry_log_tags(side)
 
