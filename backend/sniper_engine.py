@@ -73,6 +73,15 @@ def _create_empty_stats_bucket() -> Dict[str, Any]:
         "consecutive_losses": 0,
         "gross_profit_sum": 0.0,
         "gross_loss_sum": 0.0,
+        "equity_seq": 0,
+        "strategy_trade_counts": {
+            "ALL": 0,
+            "LEAD_LAG": 0,
+            "LONG_SHORT_GRID": 0,
+            "REVERSE_GRID": 0,
+            "TREND_GRID": 0,
+            "ADAPTIVE_GRID": 0,
+        },
         "equity_curve": [],
         "recent_trades": [],
         "symbol_stats": {},
@@ -398,8 +407,11 @@ class BidirectionalSniperEngine:
         for cfg in self.db.load_symbols_sync(user_id=self.user_id):
             self._register_symbol_internal(cfg)
 
-        # Load historical trades into their respective SHADOW or LIVE stats buckets (respecting stats reset watermark)
-        historical = list(reversed(self.db.load_recent_trades_sync(limit=5000, user_id=self.user_id)))
+        # Load ALL post-reset historical trades (no 5,000-row cap) into SHADOW or LIVE stats buckets
+        historical = self.db.load_all_trades_for_stats_sync(
+            user_id=self.user_id,
+            reset_by_mode=self.stats_reset_at_by_mode,
+        )
         for tr in historical:
             tr_mode = tr.get("trading_mode", "SHADOW")
             reset_ms = int(self.stats_reset_at_by_mode.get(tr_mode, 0) or 0)
@@ -428,6 +440,10 @@ class BidirectionalSniperEngine:
                     await self.sync_live_exchange_positions(trigger="startup")
                 except Exception:
                     pass
+            try:
+                self._reconcile_startup_order_and_signal_stats()
+            except Exception:
+                pass
 
         # Seed initial LIVE BBO ticks BEFORE prime_symbol_immediately so backdated warmup ticks aren't clamped
         if self.risk_config.trading_mode == "LIVE":
@@ -517,6 +533,192 @@ class BidirectionalSniperEngine:
         meta = self.executor._get_okx_meta(creds[0])
         return creds[0], creds[1], creds[2], bool(meta.get("is_demo", False))
 
+    def _collect_active_protective_order_ids(self) -> set[str]:
+        active_ids: set[str] = set()
+        for tracker in self.grid_trackers.values():
+            for lv in tracker.levels.values():
+                if lv.get("status") not in ("OPEN", "EXITING"):
+                    continue
+                if lv.get("maker_tp_live") and lv.get("maker_tp_order_id"):
+                    active_ids.add(str(lv["maker_tp_order_id"]))
+                if lv.get("cond_sl_live") and lv.get("cond_sl_algo_id"):
+                    active_ids.add(str(lv["cond_sl_algo_id"]))
+        for tp_rec in self.executor._active_maker_tp_orders.values():
+            if tp_rec.get("is_live") and tp_rec.get("order_id"):
+                active_ids.add(str(tp_rec["order_id"]))
+        for sl_rec in self.executor._active_cond_sl_orders.values():
+            if sl_rec.get("is_live") and sl_rec.get("order_id"):
+                active_ids.add(str(sl_rec["order_id"]))
+        for pos_rec in self.active_positions.values():
+            if pos_rec.get("tp_order_id"):
+                active_ids.add(str(pos_rec["tp_order_id"]))
+            if pos_rec.get("sl_order_id"):
+                active_ids.add(str(pos_rec["sl_order_id"]))
+        return active_ids
+
+    def _reconcile_startup_order_and_signal_stats(self):
+        """
+        Reconciles post-reset LIVE `ioc_filled_count`, `ioc_missed_count`, and `total_signals`
+        against persisted `orders` + currently open LIVE slots/positions (preventing `trades > filled`),
+        and cleans up historical `orders` rows left at `status = 'LIVE'`.
+        """
+        if self.is_guest_preview:
+            return
+        live_rst = int(self.stats_reset_at_by_mode.get("LIVE", 0) or 0)
+        ioc_by_sym = self.db.load_ioc_order_stats_since_sync(user_id=self.user_id, min_ts_ms=live_rst)
+        live_bucket = self.stats_by_mode["LIVE"]
+        open_by_sym: Dict[str, int] = {}
+        for p in self.active_positions.values():
+            if p.get("mode", "LIVE") == "LIVE" and p.get("symbol"):
+                open_by_sym[p["symbol"]] = open_by_sym.get(p["symbol"], 0) + 1
+        for p in self.active_grid_positions.values():
+            if p.get("mode", "LIVE") == "LIVE" and p.get("symbol"):
+                open_by_sym[p["symbol"]] = open_by_sym.get(p["symbol"], 0) + 1
+
+        all_syms = set(live_bucket.get("symbol_stats", {}).keys()) | set(ioc_by_sym.keys()) | set(open_by_sym.keys())
+        tot_filled = 0
+        tot_missed = 0
+        for sym in all_syms:
+            st = _get_or_init_symbol_stat(live_bucket, sym)
+            db_f = int(ioc_by_sym.get(sym, {}).get("filled", 0))
+            db_m = int(ioc_by_sym.get(sym, {}).get("missed", 0))
+            closed_tr = int(st.get("trades", 0))
+            open_cnt = int(open_by_sym.get(sym, 0))
+            eff_filled = max(db_f, closed_tr + open_cnt)
+            eff_missed = max(0, db_m)
+            st["filled"] = eff_filled
+            st["missed"] = eff_missed
+            st["signals"] = eff_filled + eff_missed
+            tot_filled += eff_filled
+            tot_missed += eff_missed
+
+        live_bucket["ioc_filled_count"] = tot_filled
+        live_bucket["ioc_missed_count"] = tot_missed
+        live_bucket["total_signals"] = tot_filled + tot_missed
+
+        active_ids = self._collect_active_protective_order_ids()
+        self.db.reconcile_stale_live_orders_sync(active_ids, user_id=self.user_id)
+
+    def _settle_partial_slot_fill(
+        self,
+        cfg: SymbolStrategy,
+        tracker: LongShortGridTracker,
+        lv: dict,
+        filled_ct: float,
+        exit_avg: float,
+        is_maker: bool,
+        exit_reason: str,
+        order_id: str,
+        exec_mode: str,
+        actual_exit_fee_usdt: float = 0.0,
+    ) -> tuple[float, float]:
+        """
+        Truthfully books a partial Maker TP or Conditional SL fill onto `trade_logs` & `stats`
+        while shrinking the still-OPEN slot's remaining `contracts`, `filled_qty`, and pro-rata `entry_fee_usdt`.
+        Returns `(rem_contracts, rem_qty)`.
+        """
+        sym = cfg.symbol
+        slot_id = str(lv.get("slot_id") or "")
+        side = str(lv.get("side") or "LONG")
+        gk = f"{sym}:{slot_id}"
+        slot_ct = float(lv.get("contracts") or 0.0)
+        ct_v = float(lv.get("ct_val") or 1.0)
+        if filled_ct <= 0 or slot_ct <= filled_ct:
+            return slot_ct, float(lv.get("filled_qty") or 0.0)
+
+        rem_ct = max(0.0, float(Decimal(str(slot_ct)) - Decimal(str(filled_ct))))
+        rem_qty = rem_ct * ct_v
+        part_qty = filled_ct * ct_v
+        entry_avg = float(lv.get("entry_price") or 0.0)
+        eff_exit_px = float(exit_avg or lv.get("tp_price") or entry_avg)
+        part_ratio = min(1.0, max(0.0, filled_ct / max(1e-12, slot_ct)))
+
+        orig_entry_fee = float(lv.get("entry_fee_usdt") or 0.0)
+        if orig_entry_fee > 0:
+            part_entry_fee = orig_entry_fee * part_ratio
+            lv["entry_fee_usdt"] = max(0.0, orig_entry_fee - part_entry_fee)
+        else:
+            part_entry_fee = 0.0
+
+        lv["contracts"] = rem_ct
+        lv["filled_qty"] = rem_qty
+        if entry_avg > 0 and rem_qty > 0:
+            lv["order_usdt"] = round(entry_avg * rem_qty, 2)
+        if gk in self.active_grid_positions:
+            self.active_grid_positions[gk]["contracts"] = rem_ct
+            self.active_grid_positions[gk]["qty"] = rem_qty
+            if entry_avg > 0:
+                self.active_grid_positions[gk]["notional_usdt"] = round(entry_avg * rem_qty, 2)
+
+        part_ord_key = f"grid-{slot_id}-{order_id}:part-{int(round(filled_ct * 1_000_000))}"
+        if order_id and part_ord_key not in self._finalized_grid_order_ids and part_qty > 0 and entry_avg > 0:
+            self._finalized_grid_order_ids.append(part_ord_key)
+            leader_ex, _ = self.get_leader_And_follower_cfg()
+            follower_ex = self.get_execution_exchange_cfg(cfg)
+            taker_fee = float(follower_ex.get("taker_fee", 0.0005))
+            maker_fee = float(follower_ex.get("maker_fee", 0.0002))
+            gross_pnl = (eff_exit_px - entry_avg) * part_qty if side == "LONG" else (entry_avg - eff_exit_px) * part_qty
+            e_fee = part_entry_fee if part_entry_fee > 0 else (entry_avg * part_qty * taker_fee)
+            x_fee = float(actual_exit_fee_usdt) if float(actual_exit_fee_usdt or 0.0) > 0 else (
+                eff_exit_px * part_qty * (maker_fee if is_maker else taker_fee)
+            )
+            tot_fee = e_fee + x_fee
+            net_pnl = gross_pnl - tot_fee
+            now_wall = wall_ms()
+            opened_w = int(lv.get("opened_wall_ms") or 0)
+            hold_ms = (
+                max(1, int(now_wall - opened_w))
+                if opened_w > 0
+                else int(max(1.0, mono_ms() - float(lv.get("opened_mono_ms") or mono_ms())))
+            )
+            tr_rec = {
+                "time": now_utc_time_ms_str(),
+                "symbol": sym,
+                "strategy_type": cfg.strategy_type,
+                "leader_ex": leader_ex["exchange_id"],
+                "follower_ex": follower_ex["exchange_id"],
+                "side": side,
+                "trading_mode": exec_mode,
+                "order_id": part_ord_key,
+                "exit_order_type": "MAKER_POST_ONLY" if is_maker else "TAKER_IOC",
+                "leader_jump_pct": 0.0,
+                "follower_lag_pct": float(cfg.grid_step_pct),
+                "expected_net_pct": float(cfg.grid_take_profit_pct),
+                "actual_slippage_pct": 0.0,
+                "beta_est": 1.0,
+                "leader_snapshot_price": lv.get("trigger_price", entry_avg),
+                "follower_snapshot_price": entry_avg,
+                "reservation_price": float(lv.get("tp_price") or eff_exit_px),
+                "entry_price": entry_avg,
+                "exit_price": eff_exit_px,
+                "filled_qty": part_qty,
+                "gross_pnl_usdt": round(gross_pnl, 4),
+                "fee_usdt": round(tot_fee, 4),
+                "net_pnl_usdt": round(net_pnl, 4),
+                "signal_ts_ms": now_wall,
+                "submit_ts_ms": now_wall,
+                "ack_ts_ms": now_wall,
+                "signal_to_fill_ms": 0.0,
+                "hold_duration_ms": hold_ms,
+                "exit_reason": f"{exit_reason}_PART_{slot_id}",
+            }
+            if not self.is_guest_preview:
+                self.db.record_trade_async(tr_rec, user_id=self.user_id)
+            self._accumulate_trade_into_stats(tr_rec, is_historical=False, mode_override=exec_mode)
+            tracker.total_net_pnl = round(tracker.total_net_pnl + net_pnl, 4)
+            self.append_log(
+                "EXIT_WIN" if net_pnl >= 0 else "EXIT_LOSS",
+                sym,
+                f"[部分成交结算] {sym} [{slot_id}] {side} 已部分平仓 {part_qty:g} (剩余 {rem_qty:g} 在途) | 开={entry_avg:.{cfg.price_precision}f} 平={eff_exit_px:.{cfg.price_precision}f} | 净收益: {net_pnl:+.4f} USDT",
+                mode=exec_mode,
+            )
+
+        if tracker.deep_dip_breakeven_active and hasattr(tracker.strategy, "_calc_effective_full_tp_price"):
+            tracker.strategy.full_tp_price = tracker.strategy._calc_effective_full_tp_price(cfg)
+            if hasattr(tracker.strategy, "_sync_breakeven_slot_tps"):
+                tracker.strategy._sync_breakeven_slot_tps(cfg)
+        return rem_ct, rem_qty
+
     async def _handle_okx_private_order_event(self, row: dict):
         """Real-time OKX Private WS `orders` handler: settles Maker Post-Only TP fills in milliseconds."""
         if self.is_guest_preview or self.risk_config.trading_mode != "LIVE":
@@ -545,14 +747,22 @@ class BidirectionalSniperEngine:
                 return
             gk = f"{sym}:{matched_sid}"
             slot_ct = float(lv.get("contracts") or 0.0)
+            ct_v = float(lv.get("ct_val") or 1.0)
             acc_ct = float(row.get("accFillSz") or 0.0)
             avg_px = float(row.get("avgPx") or lv.get("tp_price") or lv.get("entry_price") or 0.0)
             fee_u, _ = self.executor._parse_okx_fee_usdt(row)
+            old_sl_id = str(lv.get("cond_sl_algo_id") or "") if lv.get("cond_sl_live") else ""
             if state_s == "filled" or (slot_ct > 0 and acc_ct >= slot_ct - 1e-9):
                 await self.executor.cancel_slot_protective_orders(
                     sym, gk, exchange_cfg=follower_ex, cancel_tp=False, cancel_sl=True
                 )
                 self.executor._active_maker_tp_orders.pop(gk, None)
+                if not self.is_guest_preview:
+                    self.db.update_order_status_async(
+                        ord_id, "FILLED", filled_qty=acc_ct * ct_v if acc_ct > 0 else float(lv.get("filled_qty") or 0.0), avg_price=avg_px, user_id=self.user_id
+                    )
+                    if old_sl_id:
+                        self.db.update_order_status_async(old_sl_id, "CANCELED", user_id=self.user_id)
                 tp_exit_reason = tracker.get_maker_tp_exit_reason(lv)
                 lv_side = str(lv.get("side") or "LONG")
                 self._finalize_grid_slot_trade(
@@ -577,17 +787,29 @@ class BidirectionalSniperEngine:
             elif state_s in ("canceled", "mmp_canceled"):
                 lv["maker_tp_live"] = False
                 lv["maker_tp_order_id"] = ""
+                lv.pop("maker_tp_placed_price", None)
                 self.executor._active_maker_tp_orders.pop(gk, None)
+                if not self.is_guest_preview:
+                    self.db.update_order_status_async(
+                        ord_id,
+                        "PARTIAL_CANCELED" if acc_ct > 0 else "CANCELED",
+                        filled_qty=(acc_ct * ct_v) if acc_ct > 0 else 0.0,
+                        avg_price=avg_px if acc_ct > 0 else None,
+                        user_id=self.user_id,
+                    )
                 if acc_ct > 0 and slot_ct > acc_ct:
-                    rem_ct = max(0.0, float(Decimal(str(slot_ct)) - Decimal(str(acc_ct))))
-                    ct_v = float(lv.get("ct_val") or 1.0)
-                    lv["contracts"] = rem_ct
-                    lv["filled_qty"] = rem_ct * ct_v
-                    lv["partial_maker_ct"] = float(lv.get("partial_maker_ct") or 0.0) + acc_ct
-                    lv["partial_maker_px"] = avg_px
-                    if gk in self.active_grid_positions:
-                        self.active_grid_positions[gk]["contracts"] = rem_ct
-                        self.active_grid_positions[gk]["qty"] = rem_ct * ct_v
+                    self._settle_partial_slot_fill(
+                        cfg=cfg,
+                        tracker=tracker,
+                        lv=lv,
+                        filled_ct=acc_ct,
+                        exit_avg=avg_px,
+                        is_maker=True,
+                        exit_reason=tracker.get_maker_tp_exit_reason(lv),
+                        order_id=ord_id,
+                        exec_mode="LIVE",
+                        actual_exit_fee_usdt=fee_u,
+                    )
                 if gk in self.active_grid_positions:
                     self.active_grid_positions[gk]["maker_tp_live"] = False
                 self._save_open_strategy_state()
@@ -621,6 +843,9 @@ class BidirectionalSniperEngine:
             if not lv or lv.get("status") != "OPEN" or str(lv.get("cond_sl_algo_id") or "") != algo_id:
                 return
             gk = f"{sym}:{matched_sid}"
+            slot_side = str(lv.get("side") or "LONG")
+            ct_v = float(lv.get("ct_val") or 1.0)
+            old_tp_id = str(lv.get("maker_tp_order_id") or "") if lv.get("maker_tp_live") else ""
             if st_a in ("effective", "partially_effective"):
                 ast = await self.executor.query_algo_final_status(sym, algo_id, follower_ex)
                 slot_ct = float(lv.get("contracts") or 0.0)
@@ -639,24 +864,34 @@ class BidirectionalSniperEngine:
                         self.append_log("CRITICAL", sym, f"[双边保护冲突告警] {sym} [{matched_sid}] 条件止损成交同时 Maker TP 亦已成交，立即触发持仓对账", mode="LIVE")
                         self._spawn_task(self.sync_live_exchange_positions(trigger="dual_fill_conflict"))
                     self.executor._active_cond_sl_orders.pop(gk, None)
+                    sl_reason = tracker.get_cond_sl_exit_reason(lv)
+                    fill_px = avg_px or float(lv.get("sl_price") or lv.get("entry_price") or 0.0)
+                    if not self.is_guest_preview:
+                        self.db.update_order_status_async(
+                            algo_id, "FILLED", filled_qty=acc_ct * ct_v, avg_price=fill_px, user_id=self.user_id
+                        )
+                        if old_tp_id and not c_pair.get("tp_fully_filled"):
+                            self.db.update_order_status_async(old_tp_id, "CANCELED", user_id=self.user_id)
                     if slot_ct > 0 and acc_ct < slot_ct * 0.99:
-                        # Partial SL fill: shrink remaining open contracts instead of wiping the whole slot!
-                        rem_ct = max(0.0, float(Decimal(str(slot_ct)) - Decimal(str(acc_ct))))
-                        ct_v = float(lv.get("ct_val") or 1.0)
-                        lv["contracts"] = rem_ct
-                        lv["filled_qty"] = rem_ct * ct_v
+                        # Partial SL fill: book realized PnL on filled portion and shrink remaining open contracts!
                         lv["cond_sl_live"] = False
                         lv["cond_sl_algo_id"] = ""
                         if gk in self.active_grid_positions:
-                            self.active_grid_positions[gk]["contracts"] = rem_ct
-                            self.active_grid_positions[gk]["qty"] = rem_ct * ct_v
                             self.active_grid_positions[gk]["cond_sl_live"] = False
+                        self._settle_partial_slot_fill(
+                            cfg=cfg,
+                            tracker=tracker,
+                            lv=lv,
+                            filled_ct=acc_ct,
+                            exit_avg=fill_px,
+                            is_maker=False,
+                            exit_reason=sl_reason,
+                            order_id=str((ast.get("ord_id") if ast.get("ok") else "") or algo_id),
+                            exec_mode="LIVE",
+                            actual_exit_fee_usdt=fee_u,
+                        )
                         self._save_open_strategy_state()
                         return
-                    e_px = float(lv.get("entry_price") or 0.0)
-                    slot_side = str(lv.get("side") or "")
-                    sl_reason = tracker.get_cond_sl_exit_reason(lv)
-                    fill_px = avg_px or float(lv.get("sl_price") or e_px)
                     self._finalize_grid_slot_trade(
                         cfg=cfg,
                         tracker=tracker,
@@ -674,24 +909,50 @@ class BidirectionalSniperEngine:
                     self._save_open_strategy_state()
                 elif st_a == "effective" and child_st in ("canceled", "mmp_canceled"):
                     # Triggered SL child order was canceled with 0 fill -> immediately escalate to emergency market exit!
+                    intended_reason = tracker.get_cond_sl_exit_reason(lv)
+                    failover_reason = (
+                        "GRID_TRAIL_TP"
+                        if intended_reason == "GRID_TRAIL_TP"
+                        else (intended_reason if intended_reason in ("GRID_GLOBAL_SL", "TREND_BE_SL") else "GRID_SL_FAILOVER")
+                    )
+                    ref_px = float(lv.get("sl_price") or lv.get("entry_price") or 0.0)
                     lv["cond_sl_live"] = False
                     lv["cond_sl_algo_id"] = ""
                     self.executor._active_cond_sl_orders.pop(gk, None)
+                    if not self.is_guest_preview:
+                        self.db.update_order_status_async(algo_id, "FAILED", user_id=self.user_id)
                     lv["status"] = "EXITING"
-                    escalate_item = {**lv, "exit_reason": "GRID_SL_FAILOVER", "target_price": float(lv.get("sl_price") or lv.get("entry_price") or 0.0)}
-                    self.append_log("CRITICAL", sym, f"[条件止损失败兜底] {sym} [{matched_sid}] OKX 条件止损子单被撤({child_st})，立即切入紧急市价平仓！", mode="LIVE")
+                    lv["exiting_is_sl"] = ("SL" in failover_reason and failover_reason != "TREND_BE_SL")
+                    escalate_item = {**lv, "exit_reason": failover_reason, "target_price": ref_px}
+                    if tracker.active_grid_mode == "REVERSE_OSCILLATING" and failover_reason in ("GRID_TRAIL_TP", "GRID_GLOBAL_SL"):
+                        cascade_trigger = (cfg, tracker, slot_side, failover_reason, ref_px)
+                    self.append_log("CRITICAL", sym, f"[条件单失败兜底] {sym} [{matched_sid}] OKX 条件单子单被撤({child_st})，立即切入紧急市价平仓({failover_reason})！", mode="LIVE")
             elif st_a in ("order_failed", "partially_failed"):
                 # Exchange conditional SL failed (e.g., availPos frozen): IMMEDIATELY escalate to emergency software close!
+                intended_reason = tracker.get_cond_sl_exit_reason(lv)
+                failover_reason = (
+                    "GRID_TRAIL_TP"
+                    if intended_reason == "GRID_TRAIL_TP"
+                    else (intended_reason if intended_reason in ("GRID_GLOBAL_SL", "TREND_BE_SL") else "GRID_SL_FAILOVER")
+                )
+                ref_px = float(lv.get("sl_price") or lv.get("entry_price") or 0.0)
                 lv["cond_sl_live"] = False
                 lv["cond_sl_algo_id"] = ""
                 self.executor._active_cond_sl_orders.pop(gk, None)
+                if not self.is_guest_preview:
+                    self.db.update_order_status_async(algo_id, "FAILED", user_id=self.user_id)
                 lv["status"] = "EXITING"
-                escalate_item = {**lv, "exit_reason": "GRID_SL_FAILOVER", "target_price": float(lv.get("sl_price") or lv.get("entry_price") or 0.0)}
-                self.append_log("CRITICAL", sym, f"[条件止损失败兜底] {sym} [{matched_sid}] OKX 条件止损触发失败({st_a})，立即切入紧急市价平仓！", mode="LIVE")
+                lv["exiting_is_sl"] = ("SL" in failover_reason and failover_reason != "TREND_BE_SL")
+                escalate_item = {**lv, "exit_reason": failover_reason, "target_price": ref_px}
+                if tracker.active_grid_mode == "REVERSE_OSCILLATING" and failover_reason in ("GRID_TRAIL_TP", "GRID_GLOBAL_SL"):
+                    cascade_trigger = (cfg, tracker, slot_side, failover_reason, ref_px)
+                self.append_log("CRITICAL", sym, f"[条件单失败兜底] {sym} [{matched_sid}] OKX 条件单触发失败({st_a})，立即切入紧急市价平仓({failover_reason})！", mode="LIVE")
             elif st_a == "canceled":
                 lv["cond_sl_live"] = False
                 lv["cond_sl_algo_id"] = ""
                 self.executor._active_cond_sl_orders.pop(gk, None)
+                if not self.is_guest_preview:
+                    self.db.update_order_status_async(algo_id, "CANCELED", user_id=self.user_id)
                 if gk in self.active_grid_positions:
                     self.active_grid_positions[gk]["cond_sl_live"] = False
                 self._save_open_strategy_state()
@@ -897,8 +1158,10 @@ class BidirectionalSniperEngine:
                     if st.get("ok"):
                         state_s = str(st.get("state") or "")
                         acc_ct = float(st.get("acc_fill_ct") or 0.0)
+                        ct_v = float(lv.get("ct_val") or 1.0)
                         avg_px = float(st.get("avg_px") or lv.get("tp_price") or lv.get("entry_price") or 0.0)
                         fee_u = float(st.get("fee_usdt") or 0.0)
+                        old_sl_id = str(lv.get("cond_sl_algo_id") or "") if lv.get("cond_sl_live") else ""
                         if state_s == "filled" or (slot_ct > 0 and acc_ct >= slot_ct - 1e-9):
                             c_pair = await self.executor.cancel_slot_protective_orders(
                                 sym, gk, exchange_cfg=follower_ex, cancel_tp=False, cancel_sl=True
@@ -907,6 +1170,12 @@ class BidirectionalSniperEngine:
                                 self.append_log("CRITICAL", sym, f"[双边保护冲突告警] {sym} [{sid}] Maker TP 成交同时条件止损亦已触发，立即触发持仓对账", mode="LIVE")
                                 self._spawn_task(self.sync_live_exchange_positions(trigger="dual_fill_conflict"))
                             self.executor._active_maker_tp_orders.pop(gk, None)
+                            if not self.is_guest_preview:
+                                self.db.update_order_status_async(
+                                    tp_oid, "FILLED", filled_qty=acc_ct * ct_v if acc_ct > 0 else float(lv.get("filled_qty") or 0.0), avg_price=avg_px, user_id=self.user_id
+                                )
+                                if old_sl_id and not c_pair.get("sl_already_filled"):
+                                    self.db.update_order_status_async(old_sl_id, "CANCELED", user_id=self.user_id)
                             tp_exit_reason = tracker.get_maker_tp_exit_reason(lv)
                             self._finalize_grid_slot_trade(
                                 cfg=cfg,
@@ -928,18 +1197,29 @@ class BidirectionalSniperEngine:
                         elif state_s in ("canceled", "mmp_canceled"):
                             lv["maker_tp_live"] = False
                             lv["maker_tp_order_id"] = ""
+                            lv.pop("maker_tp_placed_price", None)
                             self.executor._active_maker_tp_orders.pop(gk, None)
+                            if not self.is_guest_preview:
+                                self.db.update_order_status_async(
+                                    tp_oid,
+                                    "PARTIAL_CANCELED" if acc_ct > 0 else "CANCELED",
+                                    filled_qty=(acc_ct * ct_v) if acc_ct > 0 else 0.0,
+                                    avg_price=avg_px if acc_ct > 0 else None,
+                                    user_id=self.user_id,
+                                )
                             if acc_ct > 0 and slot_ct > acc_ct:
-                                # Preserve partial Maker TP fill instead of dropping it!
-                                rem_ct = max(0.0, float(Decimal(str(slot_ct)) - Decimal(str(acc_ct))))
-                                ct_v = float(lv.get("ct_val") or 1.0)
-                                lv["contracts"] = rem_ct
-                                lv["filled_qty"] = rem_ct * ct_v
-                                lv["partial_maker_ct"] = float(lv.get("partial_maker_ct") or 0.0) + acc_ct
-                                lv["partial_maker_px"] = avg_px
-                                if gk in self.active_grid_positions:
-                                    self.active_grid_positions[gk]["contracts"] = rem_ct
-                                    self.active_grid_positions[gk]["qty"] = rem_ct * ct_v
+                                self._settle_partial_slot_fill(
+                                    cfg=cfg,
+                                    tracker=tracker,
+                                    lv=lv,
+                                    filled_ct=acc_ct,
+                                    exit_avg=avg_px,
+                                    is_maker=True,
+                                    exit_reason=tracker.get_maker_tp_exit_reason(lv),
+                                    order_id=tp_oid,
+                                    exec_mode="LIVE",
+                                    actual_exit_fee_usdt=fee_u,
+                                )
                             if gk in self.active_grid_positions:
                                 self.active_grid_positions[gk]["maker_tp_live"] = False
                             state_changed = True
@@ -950,8 +1230,10 @@ class BidirectionalSniperEngine:
                         st_a = str(ast.get("state") or "")
                         child_st = str(ast.get("child_state") or "")
                         acc_ct = float(ast.get("acc_fill_ct") or 0.0)
+                        ct_v = float(lv.get("ct_val") or 1.0)
                         avg_px = float(ast.get("avg_px") or lv.get("sl_price") or lv.get("entry_price") or 0.0)
                         fee_u = float(ast.get("fee_usdt") or 0.0)
+                        old_tp_id = str(lv.get("maker_tp_order_id") or "") if lv.get("maker_tp_live") else ""
                         if st_a in ("effective", "partially_effective") and acc_ct > 0:
                             if slot_ct > 0 and acc_ct < slot_ct * 0.99 and child_st in ("live", "partially_filled"):
                                 # Child order still filling on OKX; wait for next poll cycle
@@ -963,21 +1245,33 @@ class BidirectionalSniperEngine:
                                 self.append_log("CRITICAL", sym, f"[双边保护冲突告警] {sym} [{sid}] 条件止损成交同时 Maker TP 亦已成交，立即触发持仓对账", mode="LIVE")
                                 self._spawn_task(self.sync_live_exchange_positions(trigger="dual_fill_conflict"))
                             self.executor._active_cond_sl_orders.pop(gk, None)
+                            sl_reason = tracker.get_cond_sl_exit_reason(lv)
+                            if not self.is_guest_preview:
+                                self.db.update_order_status_async(
+                                    sl_aid, "FILLED", filled_qty=acc_ct * ct_v, avg_price=avg_px, user_id=self.user_id
+                                )
+                                if old_tp_id and not c_pair.get("tp_fully_filled"):
+                                    self.db.update_order_status_async(old_tp_id, "CANCELED", user_id=self.user_id)
                             if slot_ct > 0 and acc_ct < slot_ct * 0.99:
-                                # Partial SL fill: shrink remaining contracts rather than orphaning them!
-                                rem_ct = max(0.0, float(Decimal(str(slot_ct)) - Decimal(str(acc_ct))))
-                                ct_v = float(lv.get("ct_val") or 1.0)
-                                lv["contracts"] = rem_ct
-                                lv["filled_qty"] = rem_ct * ct_v
+                                # Partial SL fill: book realized PnL on filled portion and shrink remaining open contracts!
                                 lv["cond_sl_live"] = False
                                 lv["cond_sl_algo_id"] = ""
                                 if gk in self.active_grid_positions:
-                                    self.active_grid_positions[gk]["contracts"] = rem_ct
-                                    self.active_grid_positions[gk]["qty"] = rem_ct * ct_v
                                     self.active_grid_positions[gk]["cond_sl_live"] = False
+                                self._settle_partial_slot_fill(
+                                    cfg=cfg,
+                                    tracker=tracker,
+                                    lv=lv,
+                                    filled_ct=acc_ct,
+                                    exit_avg=avg_px,
+                                    is_maker=False,
+                                    exit_reason=sl_reason,
+                                    order_id=str(ast.get("ord_id") or sl_aid),
+                                    exec_mode="LIVE",
+                                    actual_exit_fee_usdt=fee_u,
+                                )
                                 state_changed = True
                                 continue
-                            sl_reason = tracker.get_cond_sl_exit_reason(lv)
                             self._finalize_grid_slot_trade(
                                 cfg=cfg,
                                 tracker=tracker,
@@ -996,17 +1290,31 @@ class BidirectionalSniperEngine:
                             state_changed = True
                         elif st_a in ("order_failed", "partially_failed") or (st_a == "effective" and child_st in ("canceled", "mmp_canceled") and acc_ct <= 0):
                             # Exchange conditional SL failed -> IMMEDIATELY escalate to emergency market exit!
+                            intended_reason = tracker.get_cond_sl_exit_reason(lv)
+                            failover_reason = (
+                                "GRID_TRAIL_TP"
+                                if intended_reason == "GRID_TRAIL_TP"
+                                else (intended_reason if intended_reason in ("GRID_GLOBAL_SL", "TREND_BE_SL") else "GRID_SL_FAILOVER")
+                            )
+                            ref_px = float(lv.get("sl_price") or lv.get("entry_price") or 0.0)
                             lv["cond_sl_live"] = False
                             lv["cond_sl_algo_id"] = ""
                             self.executor._active_cond_sl_orders.pop(gk, None)
+                            if not self.is_guest_preview:
+                                self.db.update_order_status_async(sl_aid, "FAILED", user_id=self.user_id)
                             lv["status"] = "EXITING"
-                            failover_tasks.append((cfg, tracker, {**lv, "exit_reason": "GRID_SL_FAILOVER", "target_price": float(lv.get("sl_price") or lv.get("entry_price") or 0.0)}))
-                            self.append_log("CRITICAL", sym, f"[条件止损失败兜底] {sym} [{sid}] OKX 条件止损状态={st_a}，立即切换紧急市价平仓！", mode="LIVE")
+                            lv["exiting_is_sl"] = ("SL" in failover_reason and failover_reason != "TREND_BE_SL")
+                            failover_tasks.append((cfg, tracker, {**lv, "exit_reason": failover_reason, "target_price": ref_px}))
+                            if tracker.active_grid_mode == "REVERSE_OSCILLATING" and failover_reason in ("GRID_TRAIL_TP", "GRID_GLOBAL_SL"):
+                                cascade_triggers[(sym, side)] = (cfg, tracker, side, failover_reason, ref_px)
+                            self.append_log("CRITICAL", sym, f"[条件单失败兜底] {sym} [{sid}] OKX 条件单状态={st_a}，立即切换紧急市价平仓({failover_reason})！", mode="LIVE")
                             state_changed = True
                         elif st_a == "canceled":
                             lv["cond_sl_live"] = False
                             lv["cond_sl_algo_id"] = ""
                             self.executor._active_cond_sl_orders.pop(gk, None)
+                            if not self.is_guest_preview:
+                                self.db.update_order_status_async(sl_aid, "CANCELED", user_id=self.user_id)
                             if gk in self.active_grid_positions:
                                 self.active_grid_positions[gk]["cond_sl_live"] = False
                             state_changed = True
@@ -3127,8 +3435,12 @@ class BidirectionalSniperEngine:
             for gk in [k for k, v in list(self.active_grid_positions.items()) if v.get("mode", prev_mode) == prev_mode]:
                 self.active_grid_positions.pop(gk, None)
             self._uncertain_grid_notional.clear()
+            target_sym_stats = self.stats_by_mode.get(new_mode, {}).get("symbol_stats", {})
             for sym, trk in list(self.grid_trackers.items()):
                 trk.reset_runtime_state()
+                s_st = target_sym_stats.get(sym, {})
+                trk.completed_cycles = int(s_st.get("wins", 0) or 0)
+                trk.total_net_pnl = round(float(s_st.get("net_pnl", 0.0) or 0.0), 4)
 
         if new_mode == "LIVE":
             if self._owns_gateway:
@@ -3518,29 +3830,6 @@ class BidirectionalSniperEngine:
         regime_msg = tracker.consume_regime_log()
         if regime_msg:
             self.append_log("INFO", sym, regime_msg, mode=cur_mode)
-            self._save_open_strategy_state()
-
-        # Sync any zero-order in-place slot conversions (e.g. REVERSE_GRID C -> Q or CS -> QS)
-        conversions = tracker.consume_slot_conversions()
-        if conversions:
-            for conv in conversions:
-                old_gk = f"{sym}:{conv['from_slot']}"
-                new_gk = f"{sym}:{conv['to_slot']}"
-                old_pos = self.active_grid_positions.pop(old_gk, None)
-                new_lv = tracker.levels.get(conv["to_slot"])
-                if old_pos and new_lv:
-                    old_pos["grid_slot_id"] = conv["to_slot"]
-                    old_pos["tp_price"] = float(new_lv.get("tp_price") or 0.0)
-                    old_pos["sl_price"] = float(new_lv.get("sl_price") or old_pos.get("sl_price") or 0.0)
-                    old_pos["maker_tp_live"] = False
-                    self.active_grid_positions[new_gk] = old_pos
-                if cur_mode == "LIVE" and conv.get("cancel_maker_tp_order_id"):
-                    self._spawn_task(
-                        self.executor.cancel_slot_protective_orders(
-                            sym, old_gk, exchange_cfg=follower_ex, cancel_tp=True, cancel_sl=False
-                        )
-                    )
-                self.executor.migrate_slot_orders(old_gk, new_gk)
             self._save_open_strategy_state()
 
         # Post-cycle flat reconciliation & residual cleanup (REVERSE_GRID restart gate)
@@ -4140,6 +4429,8 @@ class BidirectionalSniperEngine:
                     "recovered": False,
                     "managed_by_strategy": True,
                 }
+                if exec_mode == "LIVE":
+                    self._sync_cached_exchange_position_from_slots(sym, side)
                 # Sync Livermore stepped-up stop-losses & deep-dip breakeven TP to earlier open slots of this symbol
                 be_tp_slots: List[str] = []
                 for slv in tracker.levels.values():
@@ -4211,6 +4502,7 @@ class BidirectionalSniperEngine:
                 if new_sl <= 0:
                     return
                 side = str(lv.get("side") or "LONG")
+                old_sl_aid = str(lv.get("cond_sl_algo_id") or "") if lv.get("cond_sl_live") else ""
                 upd = await self.executor.update_slot_sl_order(
                     cfg=cfg,
                     slot_key=f"{sym}:{slot_id}",
@@ -4224,7 +4516,10 @@ class BidirectionalSniperEngine:
                 )
                 upd_st = str(upd.get("status") or "")
                 if upd_st == "updated":
-                    lv["cond_sl_algo_id"] = str(upd.get("algo_id") or "")
+                    new_aid = str(upd.get("algo_id") or "")
+                    if not self.is_guest_preview and old_sl_aid and old_sl_aid != new_aid:
+                        self.db.update_order_status_async(old_sl_aid, "CANCELED", user_id=self.user_id)
+                    lv["cond_sl_algo_id"] = new_aid
                     lv["cond_sl_live"] = bool(upd.get("sl_is_live", False))
                     if not self.is_guest_preview and lv["cond_sl_live"] and lv["cond_sl_algo_id"]:
                         self.db.record_order_async(
@@ -4244,6 +4539,7 @@ class BidirectionalSniperEngine:
                         )
                 elif upd_st == "old_triggered":
                     fi = upd.get("fill_info") or {}
+                    old_tp_id = str(lv.get("maker_tp_order_id") or "") if lv.get("maker_tp_live") else ""
                     lv["cond_sl_algo_id"] = ""
                     lv["cond_sl_live"] = False
                     if lv.get("maker_tp_live"):
@@ -4253,6 +4549,13 @@ class BidirectionalSniperEngine:
                         lv["maker_tp_order_id"] = ""
                         lv["maker_tp_live"] = False
                     avg_px = float(fi.get("avg_px") or new_sl or lv.get("entry_price") or 0.0)
+                    if not self.is_guest_preview:
+                        if old_sl_aid:
+                            self.db.update_order_status_async(
+                                old_sl_aid, "FILLED", filled_qty=float(lv.get("filled_qty") or 0.0), avg_price=avg_px, user_id=self.user_id
+                            )
+                        if old_tp_id:
+                            self.db.update_order_status_async(old_tp_id, "CANCELED", user_id=self.user_id)
                     amend_reason = tracker.get_cond_sl_exit_reason(lv)
                     self._finalize_grid_slot_trade(
                         cfg=cfg,
@@ -4401,6 +4704,7 @@ class BidirectionalSniperEngine:
                         return
 
                 if lv.get("cond_sl_live"):
+                    old_sl_aid = str(lv.get("cond_sl_algo_id") or "")
                     c_info = await self.executor.cancel_slot_protective_orders(
                         symbol=sym,
                         slot_key=gk,
@@ -4412,6 +4716,10 @@ class BidirectionalSniperEngine:
                     if c_info.get("sl_already_filled"):
                         avg_px = float(c_info.get("sl_avg_px") or slot_sl_px or lv.get("entry_price") or 0.0)
                         sl_reason = tracker.get_cond_sl_exit_reason(lv)
+                        if not self.is_guest_preview and old_sl_aid:
+                            self.db.update_order_status_async(
+                                old_sl_aid, "FILLED", filled_qty=qty, avg_price=avg_px, user_id=self.user_id
+                            )
                         lv["cond_sl_algo_id"] = ""
                         lv["cond_sl_live"] = False
                         self._finalize_grid_slot_trade(
@@ -4437,6 +4745,8 @@ class BidirectionalSniperEngine:
                     if c_info.get("reconcile_uncertain"):
                         lv["maker_tp_retry_until_mono"] = mono_ms() + 5000.0
                         return
+                    if not self.is_guest_preview and old_sl_aid:
+                        self.db.update_order_status_async(old_sl_aid, "CANCELED", user_id=self.user_id)
                     lv["cond_sl_algo_id"] = ""
                     lv["cond_sl_live"] = False
 
@@ -4559,6 +4869,7 @@ class BidirectionalSniperEngine:
                         return
 
                 if lv.get("maker_tp_live"):
+                    old_tp_id = str(lv.get("maker_tp_order_id") or "")
                     c_info = await self.executor.cancel_slot_protective_orders(
                         symbol=sym,
                         slot_key=gk,
@@ -4570,6 +4881,10 @@ class BidirectionalSniperEngine:
                     if c_info.get("tp_fully_filled"):
                         avg_px = float(c_info.get("tp_avg_px") or new_tp_px or lv.get("entry_price") or 0.0)
                         tp_reason = tracker.get_maker_tp_exit_reason(lv)
+                        if not self.is_guest_preview and old_tp_id:
+                            self.db.update_order_status_async(
+                                old_tp_id, "FILLED", filled_qty=qty, avg_price=avg_px, user_id=self.user_id
+                            )
                         lv["maker_tp_order_id"] = ""
                         lv["maker_tp_live"] = False
                         self._finalize_grid_slot_trade(
@@ -4595,8 +4910,34 @@ class BidirectionalSniperEngine:
                     if c_info.get("reconcile_uncertain"):
                         lv["maker_tp_retry_until_mono"] = mono_ms() + 5000.0
                         return
+                    partial_tp_ct = float(c_info.get("tp_filled_ct") or 0.0)
+                    if not self.is_guest_preview and old_tp_id:
+                        self.db.update_order_status_async(
+                            old_tp_id,
+                            "PARTIAL_CANCELED" if partial_tp_ct > 0 else "CANCELED",
+                            filled_qty=(partial_tp_ct * slot_ct_val) if partial_tp_ct > 0 else 0.0,
+                            avg_price=float(c_info.get("tp_avg_px") or 0.0) if partial_tp_ct > 0 else None,
+                            user_id=self.user_id,
+                        )
                     lv["maker_tp_order_id"] = ""
                     lv["maker_tp_live"] = False
+                    if partial_tp_ct > 0 and slot_ct > partial_tp_ct:
+                        slot_ct, qty = self._settle_partial_slot_fill(
+                            cfg=cfg,
+                            tracker=tracker,
+                            lv=lv,
+                            filled_ct=partial_tp_ct,
+                            exit_avg=float(c_info.get("tp_avg_px") or new_tp_px),
+                            is_maker=True,
+                            exit_reason=tracker.get_maker_tp_exit_reason(lv),
+                            order_id=str(c_info.get("tp_order_id") or old_tp_id or "maker-tp"),
+                            exec_mode=exec_mode,
+                            actual_exit_fee_usdt=float(c_info.get("tp_fee_usdt") or 0.0),
+                        )
+                        new_tp_px = float(lv.get("tp_price") or new_tp_px)
+                        if qty <= 0:
+                            self._save_open_strategy_state()
+                            return
 
                 await self.executor.place_protective_orders(
                     cfg=cfg,
@@ -4695,6 +5036,7 @@ class BidirectionalSniperEngine:
                 slot_ct_val = float(lv.get("ct_val") or 1.0)
                 side = str(lv.get("side") or "LONG")
 
+                old_tp_id = str(lv.get("maker_tp_order_id") or "")
                 c_info = await self.executor.cancel_slot_protective_orders(
                     symbol=sym,
                     slot_key=gk,
@@ -4706,6 +5048,10 @@ class BidirectionalSniperEngine:
                 if c_info.get("tp_fully_filled"):
                     avg_px = float(c_info.get("tp_avg_px") or old_tp_px or lv.get("entry_price") or 0.0)
                     tp_reason = tracker.get_maker_tp_exit_reason(lv)
+                    if not self.is_guest_preview and old_tp_id:
+                        self.db.update_order_status_async(
+                            old_tp_id, "FILLED", filled_qty=qty, avg_price=avg_px, user_id=self.user_id
+                        )
                     lv["maker_tp_order_id"] = ""
                     lv["maker_tp_live"] = False
                     lv.pop("maker_tp_placed_price", None)
@@ -4733,9 +5079,31 @@ class BidirectionalSniperEngine:
                     lv["maker_tp_retry_until_mono"] = mono_ms() + 5000.0
                     return
 
+                partial_tp_ct = float(c_info.get("tp_filled_ct") or 0.0)
+                if not self.is_guest_preview and old_tp_id:
+                    self.db.update_order_status_async(
+                        old_tp_id,
+                        "PARTIAL_CANCELED" if partial_tp_ct > 0 else "CANCELED",
+                        filled_qty=(partial_tp_ct * slot_ct_val) if partial_tp_ct > 0 else 0.0,
+                        avg_price=float(c_info.get("tp_avg_px") or 0.0) if partial_tp_ct > 0 else None,
+                        user_id=self.user_id,
+                    )
                 lv["maker_tp_order_id"] = ""
                 lv["maker_tp_live"] = False
                 lv.pop("maker_tp_placed_price", None)
+                if partial_tp_ct > 0 and slot_ct > partial_tp_ct:
+                    slot_ct, qty = self._settle_partial_slot_fill(
+                        cfg=cfg,
+                        tracker=tracker,
+                        lv=lv,
+                        filled_ct=partial_tp_ct,
+                        exit_avg=float(c_info.get("tp_avg_px") or old_tp_px),
+                        is_maker=True,
+                        exit_reason=tracker.get_maker_tp_exit_reason(lv),
+                        order_id=str(c_info.get("tp_order_id") or old_tp_id or "maker-tp"),
+                        exec_mode=exec_mode,
+                        actual_exit_fee_usdt=float(c_info.get("tp_fee_usdt") or 0.0),
+                    )
 
                 if not lv.get("cond_sl_live") and slot_sl_px > 0 and qty > 0:
                     await self.executor.place_protective_orders(
@@ -4808,6 +5176,56 @@ class BidirectionalSniperEngine:
                     return
                 res = await self.executor.reconcile_and_cleanup_symbol_flat(sym, follower_ex)
                 if res.get("is_flat"):
+                    closed_res_list = list(res.get("closed_residuals") or [])
+                    if closed_res_list:
+                        leader_ex, _ = self.get_leader_And_follower_cfg()
+                        taker_fee = float(follower_ex.get("taker_fee", 0.0005))
+                        now_wall = wall_ms()
+                        for r_idx, cr in enumerate(closed_res_list):
+                            r_side = str(cr.get("side") or "LONG")
+                            r_qty = float(cr.get("qty") or 0.0)
+                            r_ep = float(cr.get("entry_price") or 0.0)
+                            r_xp = float(cr.get("close_price") or r_ep)
+                            if r_qty <= 0 or r_ep <= 0:
+                                continue
+                            r_gross = (r_xp - r_ep) * r_qty if r_side == "LONG" else (r_ep - r_xp) * r_qty
+                            r_fee = (r_ep * r_qty + r_xp * r_qty) * taker_fee
+                            r_net = r_gross - r_fee
+                            r_tr = {
+                                "time": now_utc_time_ms_str(),
+                                "symbol": sym,
+                                "strategy_type": cfg.strategy_type,
+                                "leader_ex": leader_ex["exchange_id"],
+                                "follower_ex": follower_ex["exchange_id"],
+                                "side": r_side,
+                                "trading_mode": exec_mode,
+                                "order_id": f"reconcile-flat-{sym}-{r_side}-{now_wall}-{r_idx}",
+                                "exit_order_type": "TAKER_IOC",
+                                "leader_jump_pct": 0.0,
+                                "follower_lag_pct": float(cfg.grid_step_pct),
+                                "expected_net_pct": 0.0,
+                                "actual_slippage_pct": 0.0,
+                                "beta_est": 1.0,
+                                "leader_snapshot_price": r_ep,
+                                "follower_snapshot_price": r_ep,
+                                "reservation_price": r_xp,
+                                "entry_price": r_ep,
+                                "exit_price": r_xp,
+                                "filled_qty": r_qty,
+                                "gross_pnl_usdt": round(r_gross, 4),
+                                "fee_usdt": round(r_fee, 4),
+                                "net_pnl_usdt": round(r_net, 4),
+                                "signal_ts_ms": now_wall,
+                                "submit_ts_ms": now_wall,
+                                "ack_ts_ms": now_wall,
+                                "signal_to_fill_ms": 0.0,
+                                "hold_duration_ms": 1,
+                                "exit_reason": "GRID_RECONCILE_RESIDUAL",
+                            }
+                            if not self.is_guest_preview:
+                                self.db.record_trade_async(r_tr, user_id=self.user_id)
+                            self._accumulate_trade_into_stats(r_tr, is_historical=False, mode_override=exec_mode)
+                            tracker.total_net_pnl = round(tracker.total_net_pnl + r_net, 4)
                     tracker.mark_reconcile_verified_clean()
                     self.exchange_live_positions.pop(f"{sym}:LONG", None)
                     self.exchange_live_positions.pop(f"{sym}:SHORT", None)
@@ -4834,6 +5252,32 @@ class BidirectionalSniperEngine:
             if hasattr(self, "_flat_reconcile_inflight"):
                 self._flat_reconcile_inflight.discard(sym)
 
+    def _sync_cached_exchange_position_from_slots(self, sym: str, side: str):
+        ex_key = f"{sym}:{side}"
+        ex_p = self.exchange_live_positions.get(ex_key)
+        if not ex_p:
+            return
+        slots = [
+            p
+            for p in self.active_grid_positions.values()
+            if p.get("mode") == "LIVE" and p.get("symbol") == sym and p.get("side") == side and float(p.get("qty") or 0.0) > 0
+        ]
+        if not slots:
+            self.exchange_live_positions.pop(ex_key, None)
+            return
+        tot_q = sum(float(p.get("qty") or 0.0) for p in slots)
+        tot_ct = sum(float(p.get("contracts") or 0.0) for p in slots)
+        vwap_ep = sum(float(p.get("entry_price") or 0.0) * float(p.get("qty") or 0.0) for p in slots) / max(1e-12, tot_q)
+        mark_px = float(ex_p.get("mark_price") or vwap_ep)
+        upl_u = (mark_px - vwap_ep) * tot_q if side == "LONG" else (vwap_ep - mark_px) * tot_q
+        notional_u = round(tot_q * mark_px, 4)
+        ex_p["qty"] = tot_q
+        ex_p["contracts"] = tot_ct
+        ex_p["entry_price"] = vwap_ep
+        ex_p["notional_usdt"] = notional_u
+        ex_p["unrealized_usdt"] = round(upl_u, 4)
+        ex_p["unrealized_net_pct"] = round(upl_u / max(1e-9, notional_u), 6) if notional_u > 0 else 0.0
+
     def _finalize_grid_slot_trade(
         self,
         cfg: SymbolStrategy,
@@ -4852,9 +5296,12 @@ class BidirectionalSniperEngine:
         slot_id = lv["slot_id"]
         side = lv["side"]
         full_order_id = f"grid-{slot_id}-{order_id}"
+        is_sl_exit = ("SL" in str(exit_reason)) and str(exit_reason) != "TREND_BE_SL"
         if order_id and full_order_id in self._finalized_grid_order_ids:
-            tracker.mark_exited(slot_id, 0.0, is_sl=("SL" in str(exit_reason)))
-            self.active_grid_positions.pop( f"{sym}:{slot_id}", None)
+            cur_lv_ref = tracker.levels.get(slot_id)
+            if cur_lv_ref and cur_lv_ref.get("status") != "IDLE":
+                tracker.mark_exited(slot_id, 0.0, is_sl=is_sl_exit)
+            self.active_grid_positions.pop(f"{sym}:{slot_id}", None)
             self._uncertain_grid_notional.pop(f"{sym}:{slot_id}", None)
             return
         if order_id:
@@ -4882,10 +5329,15 @@ class BidirectionalSniperEngine:
         exit_fee = float(actual_exit_fee_usdt) if float(actual_exit_fee_usdt or 0.0) > 0 else (notional_exit * eff_exit_fee_rate)
         total_fee = entry_fee + exit_fee
         net_pnl = gross_pnl - total_fee
-        hold_ms = int(max(1.0, mono_ms() - float(lv.get("opened_mono_ms") or mono_ms())))
 
         now_time_str = now_utc_time_ms_str()
         now_wall = wall_ms()
+        opened_wall = int(lv.get("opened_wall_ms") or 0)
+        hold_ms = (
+            max(1, int(now_wall - opened_wall))
+            if opened_wall > 0
+            else int(max(1.0, mono_ms() - float(lv.get("opened_mono_ms") or mono_ms())))
+        )
 
         trade_record = {
             "time": now_time_str,
@@ -4922,9 +5374,11 @@ class BidirectionalSniperEngine:
             self.db.record_trade_async(trade_record, user_id=self.user_id)
         self._accumulate_trade_into_stats(trade_record, is_historical=False, mode_override=exec_mode)
         self._record_symbol_rolling_pnl_and_check_auto_disable(sym, cfg, net_pnl, exec_mode)
-        tracker.mark_exited(slot_id, net_pnl, is_sl=("SL" in str(exit_reason)))
+        tracker.mark_exited(slot_id, net_pnl, is_sl=is_sl_exit)
         self.active_grid_positions.pop(gk, None)
         self._uncertain_grid_notional.pop(gk, None)
+        if tracker.deep_dip_breakeven_active:
+            self._sync_open_grid_slot_orders(cfg, tracker, exec_mode)
         if tracker.needs_post_cycle_flat_reconcile():
             if exec_mode != "LIVE":
                 tracker.mark_reconcile_verified_clean()
@@ -4941,6 +5395,8 @@ class BidirectionalSniperEngine:
         )
         if not has_more_side:
             self.exchange_live_positions.pop(f"{sym}:{side}", None)
+        elif exec_mode == "LIVE":
+            self._sync_cached_exchange_position_from_slots(sym, side)
         mode_str = "Maker被动挂单" if is_maker else "Taker吃单"
         exit_tag = tracker.get_exit_log_tag()
         self.append_log(
@@ -5008,8 +5464,17 @@ class BidirectionalSniperEngine:
                             cancel_sl=True,
                             expected_contracts=slot_ct,
                         )
-                        if c_info["tp_fully_filled"]:
-                            avg_px = float(c_info["tp_avg_px"] or it.get("tp_price") or it.get("entry_price") or 0.0)
+                        old_tp_id = str(c_info.get("tp_order_id") or it.get("maker_tp_order_id") or "")
+                        old_sl_id = str(c_info.get("sl_order_id") or it.get("cond_sl_algo_id") or "")
+                        if c_info.get("tp_fully_filled"):
+                            avg_px = float(c_info.get("tp_avg_px") or it.get("tp_price") or it.get("entry_price") or 0.0)
+                            if not self.is_guest_preview:
+                                if old_tp_id:
+                                    self.db.update_order_status_async(
+                                        old_tp_id, "FILLED", filled_qty=float(it.get("filled_qty") or 0.0), avg_price=avg_px, user_id=self.user_id
+                                    )
+                                if old_sl_id:
+                                    self.db.update_order_status_async(old_sl_id, "CANCELED", user_id=self.user_id)
                             self._finalize_grid_slot_trade(
                                 cfg=cfg,
                                 tracker=tracker,
@@ -5017,14 +5482,21 @@ class BidirectionalSniperEngine:
                                 exit_avg=avg_px,
                                 is_maker=True,
                                 exit_reason=tracker.get_maker_tp_exit_reason(it),
-                                order_id=c_info["tp_order_id"] or "maker-tp",
+                                order_id=str(c_info.get("tp_order_id") or "maker-tp"),
                                 latency_ms=0.0,
                                 exec_mode=exec_mode,
                                 actual_exit_fee_usdt=float(c_info.get("tp_fee_usdt") or 0.0),
                             )
                             any_settled = True
-                        elif c_info["sl_already_filled"]:
-                            avg_px = float(c_info["sl_avg_px"] or it.get("sl_price") or it.get("entry_price") or 0.0)
+                        elif c_info.get("sl_already_filled"):
+                            avg_px = float(c_info.get("sl_avg_px") or it.get("sl_price") or it.get("entry_price") or 0.0)
+                            if not self.is_guest_preview:
+                                if old_sl_id:
+                                    self.db.update_order_status_async(
+                                        old_sl_id, "FILLED", filled_qty=float(it.get("filled_qty") or 0.0), avg_price=avg_px, user_id=self.user_id
+                                    )
+                                if old_tp_id:
+                                    self.db.update_order_status_async(old_tp_id, "CANCELED", user_id=self.user_id)
                             self._finalize_grid_slot_trade(
                                 cfg=cfg,
                                 tracker=tracker,
@@ -5032,7 +5504,7 @@ class BidirectionalSniperEngine:
                                 exit_avg=avg_px,
                                 is_maker=False,
                                 exit_reason=str(it.get("exit_reason") or "GRID_SL"),
-                                order_id=c_info["sl_order_id"] or "cond-sl",
+                                order_id=str(c_info.get("sl_order_id") or "cond-sl"),
                                 latency_ms=0.0,
                                 exec_mode=exec_mode,
                                 actual_exit_fee_usdt=float(c_info.get("sl_fee_usdt") or 0.0),
@@ -5049,11 +5521,22 @@ class BidirectionalSniperEngine:
                             )
                             self._spawn_task(self.sync_live_exchange_positions(trigger="protective_uncertain"))
                         else:
-                            partial_ct = float(c_info["tp_filled_ct"] or 0.0)
+                            partial_ct = float(c_info.get("tp_filled_ct") or 0.0)
+                            if not self.is_guest_preview:
+                                if old_tp_id:
+                                    self.db.update_order_status_async(
+                                        old_tp_id,
+                                        "PARTIAL_CANCELED" if partial_ct > 0 else "CANCELED",
+                                        filled_qty=(partial_ct * slot_ct_val) if partial_ct > 0 else 0.0,
+                                        avg_price=float(c_info.get("tp_avg_px") or 0.0) if partial_ct > 0 else None,
+                                        user_id=self.user_id,
+                                    )
+                                if old_sl_id:
+                                    self.db.update_order_status_async(old_sl_id, "CANCELED", user_id=self.user_id)
                             rem_ct_dec = max(Decimal("0"), Decimal(str(max(0.0, slot_ct))) - Decimal(str(max(0.0, partial_ct))))
                             rem_ct = float(rem_ct_dec)
                             if slot_ct > 0 and rem_ct <= 0.0:
-                                avg_px = float(c_info["tp_avg_px"] or it.get("tp_price") or it.get("entry_price") or 0.0)
+                                avg_px = float(c_info.get("tp_avg_px") or it.get("tp_price") or it.get("entry_price") or 0.0)
                                 self._finalize_grid_slot_trade(
                                     cfg=cfg,
                                     tracker=tracker,
@@ -5061,7 +5544,7 @@ class BidirectionalSniperEngine:
                                     exit_avg=avg_px,
                                     is_maker=True,
                                     exit_reason=tracker.get_maker_tp_exit_reason(it),
-                                    order_id=c_info["tp_order_id"] or "maker-tp",
+                                    order_id=str(c_info.get("tp_order_id") or "maker-tp"),
                                     latency_ms=0.0,
                                     exec_mode=exec_mode,
                                     actual_exit_fee_usdt=float(c_info.get("tp_fee_usdt") or 0.0),
@@ -5070,7 +5553,7 @@ class BidirectionalSniperEngine:
                             else:
                                 item_copy = dict(it)
                                 item_copy["_partial_maker_ct"] = partial_ct
-                                item_copy["_partial_maker_px"] = float(c_info["tp_avg_px"] or 0.0)
+                                item_copy["_partial_maker_px"] = float(c_info.get("tp_avg_px") or 0.0)
                                 item_copy["_partial_maker_fee"] = float(c_info.get("tp_fee_usdt") or 0.0)
                                 item_copy["_rem_contracts"] = rem_ct if slot_ct > 0 else 0.0
                                 item_copy["_rem_qty"] = (
@@ -5203,6 +5686,22 @@ class BidirectionalSniperEngine:
                     return
 
                 exit_avg = exit_res.avg_price
+                if not self.is_guest_preview and exit_res.order_id and not exit_res.is_maker:
+                    self.db.record_order_async(
+                        order_id=exit_res.order_id,
+                        symbol=sym,
+                        exchange_id=follower_ex["exchange_id"],
+                        purpose="GRID_EXIT",
+                        side="SHORT" if side == "LONG" else "LONG",
+                        order_type="EXIT_IOC",
+                        price=ref_tp,
+                        requested_qty=total_qty,
+                        filled_qty=float(exit_res.filled_qty or total_qty),
+                        avg_price=exit_avg,
+                        status=exit_res.status,
+                        latency_ms=exit_res.latency_ms,
+                        user_id=self.user_id,
+                    )
                 total_rem_qty_sum = max(1e-12, sum(max(0.0, float(it.get("_rem_qty") or 0.0)) for it in remaining_items))
                 batch_exit_fee = float(exit_res.fee_usdt or 0.0)
                 # Finalize outer add-on legs (L3/S3) first and heavy base leg (L1/S1) last so a winning batch ends on L1/S1's win!
@@ -5773,6 +6272,22 @@ class BidirectionalSniperEngine:
             }
 
             if not self.is_guest_preview:
+                if tp_oid:
+                    self.db.update_order_status_async(
+                        tp_oid,
+                        "FILLED" if exit_res.order_id == tp_oid else "CANCELED",
+                        filled_qty=filled_qty if exit_res.order_id == tp_oid else None,
+                        avg_price=exit_avg if exit_res.order_id == tp_oid else None,
+                        user_id=self.user_id,
+                    )
+                if sl_oid:
+                    self.db.update_order_status_async(
+                        sl_oid,
+                        "FILLED" if exit_res.order_id == sl_oid else "CANCELED",
+                        filled_qty=filled_qty if exit_res.order_id == sl_oid else None,
+                        avg_price=exit_avg if exit_res.order_id == sl_oid else None,
+                        user_id=self.user_id,
+                    )
                 self.db.record_trade_async(trade_record, user_id=self.user_id)
                 self.db.upsert_position_async(
                     sym, follower_ex["exchange_id"], sig.side, 0.0, entry_avg, "", "", "CLOSED", ack_wall_ms, user_id=self.user_id
@@ -5884,7 +6399,7 @@ class BidirectionalSniperEngine:
         sym_stat["net_pnl"] = round(sym_stat["net_pnl"] + net, 4)
         if net > 0:
             sym_stat["wins"] += 1
-        else:
+        elif net < 0:
             sym_stat["losses"] += 1
         if side == "LONG":
             sym_stat["long_trades"] += 1
@@ -5955,17 +6470,34 @@ class BidirectionalSniperEngine:
             "net_pnl": round(net, 4),
             "reason": tr.get("exit_reason", "TAKE_PROFIT"),
         }
+        st_counts = bucket.setdefault(
+            "strategy_trade_counts",
+            {
+                "ALL": 0,
+                "LEAD_LAG": 0,
+                "LONG_SHORT_GRID": 0,
+                "REVERSE_GRID": 0,
+                "TREND_GRID": 0,
+                "ADAPTIVE_GRID": 0,
+            },
+        )
+        st_counts["ALL"] = int(st_counts.get("ALL", 0)) + 1
+        st_counts[resolved_st] = int(st_counts.get(resolved_st, 0)) + 1
+
         bucket["recent_trades"].insert(0, ui_trade)
         bucket["recent_trades"] = bucket["recent_trades"][:100]
 
+        eq_seq = int(bucket.get("equity_seq", len(bucket["equity_curve"])) or 0) + 1
+        bucket["equity_seq"] = eq_seq
         bucket["equity_curve"].append(
             {
-                "index": len(bucket["equity_curve"]) + 1,
+                "index": eq_seq,
                 "ts_ms": tr_ts_ms,
                 "time": ui_trade["time"],
                 "net_pnl": bucket["total_net_pnl"],
                 "gross_pnl": bucket["total_gross_pnl"],
                 "trade_pnl": round(net, 4),
+                "trade_gross_pnl": round(gross, 4),
                 "symbol": tr["symbol"],
             }
         )
@@ -6258,6 +6790,7 @@ class BidirectionalSniperEngine:
                 radar_data[sym] = list(m.radar_series)[-90:]
 
         active_bucket = self.stats_by_mode.get(cur_mode, self.stats_by_mode["SHADOW"])
+        self._ensure_daily_pnl_date(active_bucket)
         total_closed = active_bucket["win_count"] + active_bucket["loss_count"]
         win_rate = round((active_bucket["win_count"] / total_closed) * 100.0, 1) if total_closed > 0 else 0.0
         fill_attempted = active_bucket["ioc_filled_count"] + active_bucket["ioc_missed_count"]

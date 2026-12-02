@@ -231,7 +231,7 @@ function resolveStrategyStateMachine(cfg, tel) {
         value: groupTrailActive
           ? `${fmtPx(liveTrailPx)} (均 ${fmtPx(groupVwap || groupFloor)})`
           : deepDipBeActive && fullTpPx > 0
-          ? `${fmtPx(fullTpPx)} (${lockedMode === 'LONG' ? 'Q+' : "Q'-"}${(Number(grid?.breakeven_buffer_pct || 0.0018) * 100).toFixed(2)}%) / ${fmtPx(globalSlPx)}`
+          ? `${fmtPx(fullTpPx)} (${lockedMode === 'LONG' ? '均价+' : '均价-'}${(Number(grid?.breakeven_buffer_pct || 0.0018) * 100).toFixed(2)}%) / ${fmtPx(globalSlPx)}`
           : cdRemSec > 0
           ? `${Math.ceil(cdRemSec)}s (${grid?.restart_reason === 'GLOBAL_SL_COOLDOWN' ? '止损冷却' : '止盈冷却'})`
           : lockedMode !== 'NONE'
@@ -2520,6 +2520,25 @@ export default function App() {
       ADAPTIVE_GRID: 0,
       LEAD_LAG: 0,
     };
+    const backendCounts = stats.strategy_trade_counts;
+    if (analyticsSymbolFilter === 'ALL' && backendCounts && typeof backendCounts === 'object') {
+      for (const k of Object.keys(counts)) {
+        counts[k] = Number(backendCounts[k] || 0);
+      }
+      return counts;
+    }
+    if (analyticsSymbolFilter !== 'ALL') {
+      const symItem = (stats.symbol_pnl_breakdown || []).find((it) => it?.symbol === analyticsSymbolFilter);
+      const recentMatches = decoratedRecentTrades.filter((tr) => tr.symbol === analyticsSymbolFilter);
+      if (symItem && Number(symItem.trades || 0) > recentMatches.length && symItem.strategy_type) {
+        const tot = Number(symItem.trades || 0);
+        counts.ALL = tot;
+        if (counts[symItem.strategy_type] !== undefined) {
+          counts[symItem.strategy_type] = tot;
+        }
+        return counts;
+      }
+    }
     for (const tr of decoratedRecentTrades) {
       if (analyticsSymbolFilter !== 'ALL' && tr.symbol !== analyticsSymbolFilter) continue;
       counts.ALL += 1;
@@ -2528,22 +2547,28 @@ export default function App() {
       }
     }
     return counts;
-  }, [decoratedRecentTrades, analyticsSymbolFilter]);
+  }, [decoratedRecentTrades, analyticsSymbolFilter, stats.strategy_trade_counts, stats.symbol_pnl_breakdown]);
 
   const { symbolFilterOptions, strategyFilteredTotalTrades } = useMemo(() => {
     const bySymbol = new Map();
-    let totalMatchingStrategy = 0;
     for (const tr of decoratedRecentTrades) {
       if (analyticsStrategyFilter !== 'ALL' && tr._strategyType !== analyticsStrategyFilter) continue;
-      totalMatchingStrategy += 1;
       bySymbol.set(tr.symbol, (bySymbol.get(tr.symbol) || 0) + 1);
     }
     for (const item of stats.symbol_pnl_breakdown || []) {
       if (!item?.symbol) continue;
       if (analyticsStrategyFilter !== 'ALL' && item.strategy_type !== analyticsStrategyFilter) continue;
-      if (!bySymbol.has(item.symbol)) {
-        bySymbol.set(item.symbol, 0);
-      }
+      const fullSymTrades = Number(item.trades || 0);
+      const curCnt = bySymbol.get(item.symbol) || 0;
+      bySymbol.set(item.symbol, Math.max(curCnt, fullSymTrades));
+    }
+    let totalMatchingStrategy = 0;
+    for (const cnt of bySymbol.values()) {
+      totalMatchingStrategy += cnt;
+    }
+    const backendCounts = stats.strategy_trade_counts;
+    if (backendCounts && typeof backendCounts[analyticsStrategyFilter] === 'number') {
+      totalMatchingStrategy = Math.max(totalMatchingStrategy, Number(backendCounts[analyticsStrategyFilter] || 0));
     }
     const list = Array.from(bySymbol.entries())
       .map(([symbol, trades]) => ({ symbol, trades }))
@@ -2552,7 +2577,7 @@ export default function App() {
       symbolFilterOptions: list,
       strategyFilteredTotalTrades: totalMatchingStrategy,
     };
-  }, [decoratedRecentTrades, stats.symbol_pnl_breakdown, analyticsStrategyFilter]);
+  }, [decoratedRecentTrades, stats.symbol_pnl_breakdown, stats.strategy_trade_counts, analyticsStrategyFilter]);
 
   const filteredTradesSummary = useMemo(() => {
     let wins = 0;
@@ -3622,8 +3647,10 @@ export default function App() {
                   <div className="text-[11px] sm:text-xs text-dim mt-1 leading-snug flex flex-wrap items-baseline gap-x-1 gap-y-0.5">
                     <span className="hidden sm:inline">触发信号 ·</span>
                     <span className="font-mono whitespace-nowrap">
-                      在途 {(snapshot.active_positions || []).length}/
-                      {snapshot.risk?.max_concurrent_positions ?? 2} 仓
+                      {strategies.some((s) => s.strategy_type && s.strategy_type !== 'LEAD_LAG') ||
+                      (snapshot.active_positions || []).some((p) => p.grid_slot_id)
+                        ? `在途 ${snapshot.position_pnl_summary?.total_positions ?? 0} 仓 (${(snapshot.active_positions || []).length} 槽)`
+                        : `在途 ${(snapshot.active_positions || []).length}/${snapshot.risk?.max_concurrent_positions ?? 2} 仓`}
                     </span>
                   </div>
                 </div>
@@ -6096,7 +6123,7 @@ export default function App() {
                                     className="input-field font-mono"
                                   />
                                   <div className="text-[10px] text-dim mt-1">
-                                    约 {(((currentStrategy.order_usdt ?? 100) * (currentStrategy.rev_c_pct ?? 100)) / 100).toFixed(1)}U（无底仓回升 L1 原地转 Q）
+                                    约 {(((currentStrategy.order_usdt ?? 100) * (currentStrategy.rev_c_pct ?? 100)) / 100).toFixed(1)}U（回踩中枢建仓，回升 L1 / 回落 S1 独立挂单止盈）
                                   </div>
                                 </div>
 

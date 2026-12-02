@@ -11,6 +11,7 @@ Delegates all strategy-specific trading logic to isolated, standalone strategy m
 This router preserves full backward compatibility for engine callers and tests while guaranteeing
 zero cross-strategy code or state interference.
 """
+import time
 from typing import Dict, List, Optional, Tuple
 
 from backend.models import SymbolStrategy
@@ -325,6 +326,9 @@ class LongShortGridTracker:
             cfg=cfg,
             round_trip_fee=round_trip_fee,
         )
+        lv = self._strategy.levels.get(slot_id)
+        if lv and lv.get("status") == "OPEN" and not int(lv.get("opened_wall_ms") or 0):
+            lv["opened_wall_ms"] = int(time.time() * 1000)
 
     def recover_open_position(
         self,
@@ -339,7 +343,7 @@ class LongShortGridTracker:
         mgn_mode: str = "cross",
     ) -> str:
         self._ensure_strategy(cfg, current_mid=entry_price)
-        return self._strategy.recover_open_position(
+        sid = self._strategy.recover_open_position(
             side=side,
             entry_price=entry_price,
             filled_qty=filled_qty,
@@ -350,15 +354,25 @@ class LongShortGridTracker:
             preferred_slot=preferred_slot,
             mgn_mode=mgn_mode,
         )
+        lv = self._strategy.levels.get(sid)
+        if lv and lv.get("status") == "OPEN" and not int(lv.get("opened_wall_ms") or 0):
+            lv["opened_wall_ms"] = int(time.time() * 1000)
+        return sid
 
     def mark_entry_missed(self, slot_id: str, backoff_ms: float = 1200.0):
         self._strategy.mark_entry_missed(slot_id, backoff_ms=backoff_ms)
 
     def clear_external_exit(self, slot_id: str):
         self._strategy.clear_external_exit(slot_id)
+        lv = self._strategy.levels.get(slot_id)
+        if lv and lv.get("status") == "IDLE":
+            lv["opened_wall_ms"] = 0
 
     def mark_exited(self, slot_id: str, net_pnl: float, is_sl: bool = False):
         self._strategy.mark_exited(slot_id, net_pnl, is_sl=is_sl)
+        lv = self._strategy.levels.get(slot_id)
+        if lv and lv.get("status") == "IDLE":
+            lv["opened_wall_ms"] = 0
 
     def revert_exit_failed(self, slot_id: str, backoff_ms: float = 5000.0):
         self._strategy.revert_exit_failed(slot_id, backoff_ms=backoff_ms)

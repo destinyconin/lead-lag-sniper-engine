@@ -1720,7 +1720,7 @@ async def dashboard_ws(
 
         reader_task = asyncio.create_task(_recv_client_msgs())
 
-        while engine_manager._running:
+        while engine_manager._running and not reader_task.done():
             tick_counter += 1
             if bound_uid > 0 and tick_counter % 20 == 0:
                 refreshed = await asyncio.to_thread(user_manager.get_user_from_token, raw_token)
@@ -1760,13 +1760,17 @@ async def dashboard_ws(
                 snapshot = eng.build_dashboard_snapshot(radar_symbol=target_radar)
             else:
                 if ws_state["hidden"]:
-                    await asyncio.sleep(2.0)
+                    done_h, _ = await asyncio.wait([reader_task], timeout=2.0)
+                    if reader_task in done_h:
+                        break
                     continue
                 snapshot = eng.build_public_preview_snapshot(radar_symbol=target_radar)
 
             await asyncio.wait_for(websocket.send_text(orjson.dumps(snapshot).decode("utf-8")), timeout=5.0)
-            # Throttle hidden/background tabs to 3s pushes (saves server snapshot builds, bandwidth & client CPU)
-            await asyncio.sleep(3.0 if ws_state["hidden"] else 0.35)
+            # Wake immediately when client disconnects or Uvicorn initiates graceful shutdown
+            done_w, _ = await asyncio.wait([reader_task], timeout=(3.0 if ws_state["hidden"] else 0.35))
+            if reader_task in done_w:
+                break
     except WebSocketDisconnect:
         pass
     except Exception:

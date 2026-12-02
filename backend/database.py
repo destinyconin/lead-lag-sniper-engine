@@ -19,7 +19,7 @@ logger = logging.getLogger("sniper.db")
 from typing import Any, Dict, List
 from backend.crypto_utils import vault
 from backend.models import ExchangeConfigModel, SymbolStrategy
-from backend.time_utils import now_utc_iso_str, now_utc_str
+from backend.time_utils import format_ts_utc, now_utc_iso_str, now_utc_str
 
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sniper_engine.db")
@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS trade_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL DEFAULT 0,
     symbol VARCHAR(32) NOT NULL,
+    strategy_type VARCHAR(24) DEFAULT '',
     leader_ex VARCHAR(32) DEFAULT 'binanceusdm',
     follower_ex VARCHAR(32) NOT NULL,
     side VARCHAR(8) NOT NULL,
@@ -415,6 +416,33 @@ class AsyncDatabaseManager:
             if col not in existing:
                 conn.execute(ddl)
 
+    def _ensure_trade_log_columns_sync(self, conn: sqlite3.Connection):
+        """Additive `strategy_type` column migration and deterministic backfill for historical `trade_logs`."""
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(trade_logs)").fetchall()}
+        if "strategy_type" not in existing:
+            conn.execute("ALTER TABLE trade_logs ADD COLUMN strategy_type VARCHAR(24) DEFAULT ''")
+        has_blank = conn.execute(
+            "SELECT 1 FROM trade_logs WHERE strategy_type IS NULL OR strategy_type = '' LIMIT 1"
+        ).fetchone()
+        if has_blank:
+            conn.execute(
+                """UPDATE trade_logs
+                   SET strategy_type = CASE
+                       WHEN exit_reason LIKE 'GRID_BREAKEVEN_TP%'
+                         OR exit_reason LIKE 'GRID_GROUP_TP%'
+                         OR exit_reason LIKE 'GRID_GLOBAL_SL%'
+                         OR exit_reason LIKE 'GRID_TRAIL_TP%' THEN 'REVERSE_GRID'
+                       WHEN exit_reason LIKE 'TREND_%' THEN 'TREND_GRID'
+                       WHEN exit_reason IN ('TAKE_PROFIT', 'TRAILING_TP', 'REVERSAL_SL', 'HARD_SL', 'TIMEOUT') THEN 'LEAD_LAG'
+                       ELSE COALESCE(
+                           (SELECT sc.strategy_type FROM symbol_configs sc
+                            WHERE sc.user_id = trade_logs.user_id AND sc.symbol = trade_logs.symbol LIMIT 1),
+                           'LONG_SHORT_GRID'
+                       )
+                   END
+                   WHERE strategy_type IS NULL OR strategy_type = ''"""
+            )
+
     def init_sync(self):
         """Initialize multi-tenant schema, migrate legacy data if present, and seed default guest workspace."""
         conn = self._connect()
@@ -422,6 +450,7 @@ class AsyncDatabaseManager:
             self._migrate_legacy_single_tenant_tables(conn)
             conn.executescript(SCHEMA_SQL)
             self._ensure_symbol_columns_sync(conn)
+            self._ensure_trade_log_columns_sync(conn)
             conn.commit()
         finally:
             conn.close()
@@ -958,6 +987,84 @@ class AsyncDatabaseManager:
         finally:
             conn.close()
 
+    def load_all_trades_for_stats_sync(
+        self,
+        user_id: int = 0,
+        reset_by_mode: Dict[str, int] | None = None,
+    ) -> List[Dict[str, Any]]:
+        """Loads 100% of post-reset `trade_logs` in chronological (`id ASC`) order with no row-count truncation."""
+        rbm = reset_by_mode or {}
+        shadow_rst = int(rbm.get("SHADOW") or 0)
+        live_rst = int(rbm.get("LIVE") or 0)
+        conn = self._connect()
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                """SELECT * FROM trade_logs
+                   WHERE user_id = ?
+                     AND (
+                         (COALESCE(UPPER(trading_mode), 'SHADOW') = 'LIVE'
+                          AND (? <= 0 OR COALESCE(ack_ts_ms, submit_ts_ms, signal_ts_ms, 0) >= ?))
+                         OR
+                         (COALESCE(UPPER(trading_mode), 'SHADOW') != 'LIVE'
+                          AND (? <= 0 OR COALESCE(ack_ts_ms, submit_ts_ms, signal_ts_ms, 0) >= ?))
+                     )
+                   ORDER BY id ASC""",
+                (user_id, live_rst, live_rst, shadow_rst, shadow_rst),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def load_ioc_order_stats_since_sync(
+        self,
+        user_id: int = 0,
+        min_ts_ms: int = 0,
+    ) -> Dict[str, Dict[str, int]]:
+        """Aggregates post-reset LIVE entry `IOC_LIMIT` filled/missed counts per symbol from `orders`."""
+        conn = self._connect()
+        conn.row_factory = sqlite3.Row
+        entry_filter = (
+            "order_type = 'IOC_LIMIT' AND order_id NOT LIKE 'SHDW-%' "
+            "AND (purpose = 'ENTRY' OR (purpose LIKE 'GRID_%' AND purpose NOT LIKE 'GRID_EXIT%'))"
+        )
+        try:
+            if int(min_ts_ms or 0) > 0:
+                min_utc = format_ts_utc(float(min_ts_ms) / 1000.0)
+                rows = conn.execute(
+                    f"""SELECT symbol,
+                              SUM(CASE WHEN status IN ('FILLED', 'PARTIAL') THEN 1 ELSE 0 END) AS filled_cnt,
+                              SUM(CASE WHEN status = 'MISSED' THEN 1 ELSE 0 END) AS missed_cnt
+                       FROM orders
+                       WHERE user_id = ?
+                         AND {entry_filter}
+                         AND created_at >= ?
+                       GROUP BY symbol""",
+                    (user_id, min_utc),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""SELECT symbol,
+                              SUM(CASE WHEN status IN ('FILLED', 'PARTIAL') THEN 1 ELSE 0 END) AS filled_cnt,
+                              SUM(CASE WHEN status = 'MISSED' THEN 1 ELSE 0 END) AS missed_cnt
+                       FROM orders
+                       WHERE user_id = ?
+                         AND {entry_filter}
+                       GROUP BY symbol""",
+                    (user_id,),
+                ).fetchall()
+            out: Dict[str, Dict[str, int]] = {}
+            for r in rows:
+                sym = str(r["symbol"] or "")
+                if sym:
+                    out[sym] = {
+                        "filled": int(r["filled_cnt"] or 0),
+                        "missed": int(r["missed_cnt"] or 0),
+                    }
+            return out
+        finally:
+            conn.close()
+
     def load_open_positions_sync(self, user_id: int = 0) -> List[Dict[str, Any]]:
         conn = self._connect()
         conn.row_factory = sqlite3.Row
@@ -985,18 +1092,19 @@ class AsyncDatabaseManager:
         ord_id = str(trade.get("order_id") or "")
         created_at_str = now_utc_str()
         sql = """INSERT INTO trade_logs (
-            user_id, symbol, leader_ex, follower_ex, side, trading_mode, order_id, exit_order_type,
+            user_id, symbol, strategy_type, leader_ex, follower_ex, side, trading_mode, order_id, exit_order_type,
             leader_jump_pct, follower_lag_pct, expected_net_pct, actual_slippage_pct,
             beta_est, leader_snapshot_price, follower_snapshot_price, reservation_price,
             entry_price, exit_price, filled_qty, gross_pnl_usdt, fee_usdt, net_pnl_usdt,
             signal_ts_ms, submit_ts_ms, ack_ts_ms, signal_to_fill_ms, hold_duration_ms, exit_reason, created_at
-        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         WHERE NOT EXISTS (
             SELECT 1 FROM trade_logs WHERE user_id = ? AND order_id = ? AND order_id != ''
         )"""
         params = (
             user_id,
             trade["symbol"],
+            str(trade.get("strategy_type") or ""),
             trade.get("leader_ex", "binanceusdm"),
             trade.get("follower_ex", "okx"),
             trade["side"],
@@ -1028,6 +1136,72 @@ class AsyncDatabaseManager:
             ord_id,
         )
         self.enqueue_write(sql, params)
+
+    def update_order_status_async(
+        self,
+        order_id: str,
+        status: str,
+        filled_qty: float | None = None,
+        avg_price: float | None = None,
+        user_id: int = 0,
+    ):
+        oid = str(order_id or "").strip()
+        if not oid:
+            return
+        if filled_qty is not None and avg_price is not None:
+            sql = "UPDATE orders SET status = ?, filled_qty = ?, avg_price = ? WHERE order_id = ? AND user_id = ?"
+            self.enqueue_write(sql, (status, float(filled_qty), float(avg_price), oid, int(user_id)))
+        elif filled_qty is not None:
+            sql = "UPDATE orders SET status = ?, filled_qty = ? WHERE order_id = ? AND user_id = ?"
+            self.enqueue_write(sql, (status, float(filled_qty), oid, int(user_id)))
+        else:
+            sql = "UPDATE orders SET status = ? WHERE order_id = ? AND user_id = ?"
+            self.enqueue_write(sql, (status, oid, int(user_id)))
+
+    def reconcile_stale_live_orders_sync(self, active_order_ids: set[str], user_id: int = 0) -> Dict[str, int]:
+        """
+        Reconciles `orders` rows left at `status = 'LIVE'` that are no longer resting on active slots/positions:
+        - Rows matching a closed `trade_logs.order_id` (exact or `<id>:%` suffix) transition to `'FILLED'`.
+        - Remaining non-active `'LIVE'` rows transition to `'CANCELED'`.
+        """
+        active_clean = {str(x).strip() for x in (active_order_ids or set()) if str(x).strip()}
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            live_rows = cur.execute(
+                "SELECT order_id, requested_qty, price FROM orders WHERE user_id = ? AND status = 'LIVE'",
+                (user_id,),
+            ).fetchall()
+            if not live_rows:
+                return {"filled": 0, "canceled": 0}
+            candidates = [(str(r[0]), float(r[1] or 0.0), float(r[2] or 0.0)) for r in live_rows if str(r[0]) not in active_clean]
+            if not candidates:
+                return {"filled": 0, "canceled": 0}
+            filled_cnt = 0
+            canceled_cnt = 0
+            for oid, req_qty, px in candidates:
+                matched = cur.execute(
+                    """SELECT filled_qty, exit_price FROM trade_logs
+                       WHERE user_id = ? AND (order_id = ? OR order_id LIKE ?)
+                       LIMIT 1""",
+                    (user_id, oid, f"{oid}:%"),
+                ).fetchone()
+                if matched:
+                    cur.execute(
+                        "UPDATE orders SET status = 'FILLED', filled_qty = ?, avg_price = ? WHERE order_id = ? AND user_id = ?",
+                        (float(matched[0] or req_qty), float(matched[1] or px), oid, user_id),
+                    )
+                    filled_cnt += 1
+                else:
+                    cur.execute(
+                        "UPDATE orders SET status = 'CANCELED' WHERE order_id = ? AND user_id = ?",
+                        (oid, user_id),
+                    )
+                    canceled_cnt += 1
+            conn.commit()
+            return {"filled": filled_cnt, "canceled": canceled_cnt}
+        finally:
+            conn.close()
 
     def record_order_async(
         self,
@@ -1227,13 +1401,41 @@ class AsyncDatabaseManager:
             ).fetchall():
                 uid = int(r["user_id"])
                 summary.setdefault(uid, {})["symbols_count"] = int(r["cnt"])
+            reset_map: Dict[int, int] = {}
             for r in conn.execute(
-                "SELECT user_id, COUNT(*) AS cnt, COALESCE(SUM(net_pnl_usdt), 0.0) AS pnl FROM trade_logs WHERE user_id > 0 AND trading_mode = 'LIVE' GROUP BY user_id"
+                "SELECT user_id, value_json FROM runtime_settings WHERE user_id > 0 AND key = 'stats_reset_at_by_mode'"
             ).fetchall():
-                uid = int(r["user_id"])
+                try:
+                    val = json.loads(r["value_json"])
+                    reset_map[int(r["user_id"])] = int(val.get("LIVE") or 0)
+                except Exception:
+                    pass
+            uids_with_trades = [
+                int(r[0])
+                for r in conn.execute(
+                    "SELECT DISTINCT user_id FROM trade_logs WHERE user_id > 0 AND trading_mode = 'LIVE'"
+                ).fetchall()
+            ]
+            for uid in uids_with_trades:
+                rst_ms = reset_map.get(uid, 0)
+                if rst_ms > 0:
+                    row_p = conn.execute(
+                        """SELECT COUNT(*) AS cnt, COALESCE(SUM(net_pnl_usdt), 0.0) AS pnl
+                           FROM trade_logs
+                           WHERE user_id = ? AND trading_mode = 'LIVE'
+                             AND COALESCE(ack_ts_ms, submit_ts_ms, signal_ts_ms, 0) >= ?""",
+                        (uid, rst_ms),
+                    ).fetchone()
+                else:
+                    row_p = conn.execute(
+                        """SELECT COUNT(*) AS cnt, COALESCE(SUM(net_pnl_usdt), 0.0) AS pnl
+                           FROM trade_logs
+                           WHERE user_id = ? AND trading_mode = 'LIVE'""",
+                        (uid,),
+                    ).fetchone()
                 entry = summary.setdefault(uid, {})
-                entry["live_trades_count"] = int(r["cnt"] or 0)
-                entry["live_net_pnl_usdt"] = round(float(r["pnl"] or 0.0), 4)
+                entry["live_trades_count"] = int(row_p["cnt"] or 0) if row_p else 0
+                entry["live_net_pnl_usdt"] = round(float(row_p["pnl"] or 0.0), 4) if row_p else 0.0
             for r in conn.execute(
                 "SELECT user_id, value_json FROM runtime_settings WHERE user_id > 0 AND key = 'trading_active_by_mode'"
             ).fetchall():

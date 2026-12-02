@@ -22,26 +22,48 @@ export default function EquityChart({ equityCurve = [], stats = {}, activePositi
   const gridStroke = isLight ? '#e2e8f0' : 'rgba(240, 208, 152, 0.115)';
   const axisTextFill = isLight ? '#64748b' : '#9d9385';
 
-  const { netLine, grossLine, netArea, zeroY, minV, maxV, coordPts } = useMemo(() => {
-    const pts = [{ index: 0, net_pnl: 0, gross_pnl: 0, trade_pnl: 0, symbol: '初始基准' }, ...equityCurve];
+  const { netLine, grossLine, netArea, zeroY, showZeroLine, minV, maxV, coordPts } = useMemo(() => {
+    const first = equityCurve[0];
+    const startIdx = first ? Math.max(0, Number(first.index || 1) - 1) : 0;
+    const startNet = first
+      ? Number((Number(first.net_pnl || 0) - Number(first.trade_pnl || 0)).toFixed(4))
+      : 0;
+    const startGross = first
+      ? Number(
+          (Number(first.gross_pnl || 0) - Number(first.trade_gross_pnl ?? first.trade_pnl ?? 0)).toFixed(4)
+        )
+      : 0;
+    const pts = [
+      {
+        index: startIdx,
+        net_pnl: startNet,
+        gross_pnl: startGross,
+        trade_pnl: 0,
+        symbol: startIdx > 0 ? '窗口起点' : '初始基准',
+      },
+      ...equityCurve,
+    ];
     if (pts.length < 2) {
       return {
         netLine: '',
         grossLine: '',
         netArea: '',
         zeroY: padT + plotH / 2,
+        showZeroLine: true,
         minV: -1,
         maxV: 1,
         coordPts: [],
       };
     }
 
-    let lo = 0;
-    let hi = 0.5;
+    let lo = startIdx > 0 ? Infinity : 0;
+    let hi = startIdx > 0 ? -Infinity : 0.5;
     for (const p of pts) {
       lo = Math.min(lo, Number(p.net_pnl || 0), Number(p.gross_pnl || 0));
       hi = Math.max(hi, Number(p.net_pnl || 0), Number(p.gross_pnl || 0));
     }
+    if (!Number.isFinite(lo)) lo = 0;
+    if (!Number.isFinite(hi)) hi = 0.5;
     const span = Math.max(hi - lo, 0.5);
     const minVal = lo - span * 0.15;
     const maxVal = hi + span * 0.15;
@@ -62,7 +84,9 @@ export default function EquityChart({ equityCurve = [], stats = {}, activePositi
       mapped.push({ x, yn, yg, raw: pts[i] });
     }
 
-    const baseY = toY(0);
+    const rawZeroY = toY(0);
+    const hasZeroInView = minVal <= 0 && maxVal >= 0;
+    const baseY = Math.min(padT + plotH, Math.max(padT, rawZeroY));
     const areaPoints = [
       `${toX(0).toFixed(1)},${baseY.toFixed(1)}`,
       ...nCoords,
@@ -74,6 +98,7 @@ export default function EquityChart({ equityCurve = [], stats = {}, activePositi
       grossLine: gCoords.join(' '),
       netArea: areaPoints,
       zeroY: baseY,
+      showZeroLine: hasZeroInView,
       minV: minVal,
       maxV: maxVal,
       coordPts: mapped,
@@ -165,7 +190,9 @@ export default function EquityChart({ equityCurve = [], stats = {}, activePositi
           })}
 
           {/* Zero Baseline */}
-          <line x1={padL} y1={zeroY} x2={width - padR} y2={zeroY} stroke={axisTextFill} strokeWidth="1" opacity="0.45" />
+          {showZeroLine && (
+            <line x1={padL} y1={zeroY} x2={width - padR} y2={zeroY} stroke={axisTextFill} strokeWidth="1" opacity="0.45" />
+          )}
 
           {netArea && <polygon points={netArea} fill="url(#netEquityAreaGrad)" />}
 

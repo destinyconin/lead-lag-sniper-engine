@@ -3611,14 +3611,37 @@ class ExecutionAdapter:
                         pass
 
                 # 3) Market-close every residual position
+                spec_res = resolve_okx_spec(symbol)
+                ct_val_res = float(spec_res.get("ctVal") or 1.0)
+                closed_residuals: List[Dict[str, Any]] = []
                 for prow in open_pos:
                     mgn_m = str(prow.get("mgnMode") or "cross")
                     p_side = str(prow.get("posSide") or "net").lower()
+                    raw_ct = float(prow.get("pos") or 0.0)
+                    abs_ct = abs(raw_ct)
+                    if p_side == "long":
+                        eff_side = "LONG"
+                    elif p_side == "short":
+                        eff_side = "SHORT"
+                    else:
+                        eff_side = "LONG" if raw_ct > 0 else "SHORT"
+                    e_px = float(prow.get("avgPx") or 0.0)
+                    m_px = float(prow.get("markPx") or prow.get("last") or e_px)
                     payload: Dict[str, Any] = {"instId": inst_id, "mgnMode": mgn_m, "autoCxl": True}
                     if pos_mode == "long_short_mode" and p_side in ("long", "short"):
                         payload["posSide"] = p_side
                     try:
-                        await self._okx_request(client, creds, "POST", "/api/v5/trade/close-position", payload)
+                        cp_res = await self._okx_request(client, creds, "POST", "/api/v5/trade/close-position", payload)
+                        if str(cp_res.get("code", "")) == "0" and abs_ct > 0 and e_px > 0:
+                            closed_residuals.append(
+                                {
+                                    "side": eff_side,
+                                    "contracts": abs_ct,
+                                    "qty": abs_ct * ct_val_res,
+                                    "entry_price": e_px,
+                                    "close_price": m_px if m_px > 0 else e_px,
+                                }
+                            )
                     except Exception:
                         pass
 
@@ -3635,6 +3658,7 @@ class ExecutionAdapter:
                         "ok": False,
                         "is_flat": False,
                         "cleaned": True,
+                        "closed_residuals": closed_residuals,
                         "residual_positions": -1,
                         "residual_orders": -1,
                         "message": "已执行残仓清理但二次对账查询失败，稍后复查",
@@ -3646,6 +3670,7 @@ class ExecutionAdapter:
                     "ok": True,
                     "is_flat": is_flat,
                     "cleaned": True,
+                    "closed_residuals": closed_residuals if is_flat else [],
                     "residual_positions": rem_pos,
                     "residual_orders": rem_ord,
                     "message": (

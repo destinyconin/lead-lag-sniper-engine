@@ -8,6 +8,7 @@ implements its own complete trading logic in its dedicated sibling module so cha
 one strategy cannot affect another.
 """
 import math
+import time
 from typing import Dict, List, Optional, Tuple
 
 from backend.math_engine import mono_ms
@@ -223,28 +224,40 @@ class BaseGridStrategy:
         self._last_user_sig_params = None
 
     def _serialize_open_slots(self) -> List[dict]:
-        return [
-            {
-                "slot_id": lv["slot_id"],
-                "side": lv["side"],
-                "entry_price": float(lv.get("entry_price") or 0.0),
-                "filled_qty": float(lv.get("filled_qty") or 0.0),
-                "contracts": float(lv.get("contracts") or 0.0),
-                "ct_val": float(lv.get("ct_val") or 1.0),
-                "mgn_mode": str(lv.get("mgn_mode") or "cross"),
-                "tp_price": float(lv.get("tp_price") or 0.0),
-                "sl_price": float(lv.get("sl_price") or 0.0),
-                "order_usdt": float(lv.get("order_usdt") or 0.0),
-                "weight_pct": float(lv.get("weight_pct") or 0.0),
-                "maker_tp_order_id": str(lv.get("maker_tp_order_id") or "") if lv.get("maker_tp_live") else "",
-                "maker_tp_live": bool(lv.get("maker_tp_live", False) and lv.get("maker_tp_order_id")),
-                "cond_sl_algo_id": str(lv.get("cond_sl_algo_id") or "") if lv.get("cond_sl_live") else "",
-                "cond_sl_live": bool(lv.get("cond_sl_live", False) and lv.get("cond_sl_algo_id")),
-                "status": "OPEN",
-            }
-            for lv in self.levels.values()
-            if lv.get("status") in ("OPEN", "EXITING") and float(lv.get("entry_price") or 0.0) > 0
-        ]
+        now_w = int(time.time() * 1000)
+        now_m = mono_ms()
+        out: List[dict] = []
+        for lv in self.levels.values():
+            if lv.get("status") not in ("OPEN", "EXITING") or float(lv.get("entry_price") or 0.0) <= 0:
+                continue
+            opened_w = int(lv.get("opened_wall_ms") or 0)
+            if opened_w <= 0:
+                opened_m = float(lv.get("opened_mono_ms") or 0.0)
+                elapsed = max(0.0, now_m - opened_m) if opened_m > 0 else 0.0
+                opened_w = max(1, int(now_w - elapsed))
+            out.append(
+                {
+                    "slot_id": lv["slot_id"],
+                    "side": lv["side"],
+                    "entry_price": float(lv.get("entry_price") or 0.0),
+                    "filled_qty": float(lv.get("filled_qty") or 0.0),
+                    "contracts": float(lv.get("contracts") or 0.0),
+                    "ct_val": float(lv.get("ct_val") or 1.0),
+                    "mgn_mode": str(lv.get("mgn_mode") or "cross"),
+                    "tp_price": float(lv.get("tp_price") or 0.0),
+                    "sl_price": float(lv.get("sl_price") or 0.0),
+                    "order_usdt": float(lv.get("order_usdt") or 0.0),
+                    "weight_pct": float(lv.get("weight_pct") or 0.0),
+                    "entry_fee_usdt": round(float(lv.get("entry_fee_usdt") or 0.0), 6),
+                    "opened_wall_ms": opened_w,
+                    "maker_tp_order_id": str(lv.get("maker_tp_order_id") or "") if lv.get("maker_tp_live") else "",
+                    "maker_tp_live": bool(lv.get("maker_tp_live", False) and lv.get("maker_tp_order_id")),
+                    "cond_sl_algo_id": str(lv.get("cond_sl_algo_id") or "") if lv.get("cond_sl_live") else "",
+                    "cond_sl_live": bool(lv.get("cond_sl_live", False) and lv.get("cond_sl_algo_id")),
+                    "status": "OPEN",
+                }
+            )
+        return out
 
     def _select_or_create_recovery_slot(
         self,
@@ -354,6 +367,10 @@ class BaseGridStrategy:
             lv["sl_price"] = float(slot["sl_price"])
         if float(slot.get("order_usdt") or 0.0) > 0:
             lv["order_usdt"] = float(slot["order_usdt"])
+        if float(slot.get("entry_fee_usdt") or 0.0) > 0:
+            lv["entry_fee_usdt"] = float(slot["entry_fee_usdt"])
+        saved_wall_ms = int(slot.get("opened_wall_ms") or 0)
+        lv["opened_wall_ms"] = saved_wall_ms if saved_wall_ms > 0 else int(time.time() * 1000)
         tp_id = str(slot.get("maker_tp_order_id") or "")
         sl_id = str(slot.get("cond_sl_algo_id") or "")
         lv["maker_tp_live"] = bool(slot.get("maker_tp_live", False) and tp_id and not tp_id.startswith("tp-po-"))
