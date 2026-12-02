@@ -4061,15 +4061,56 @@ class BidirectionalSniperEngine:
         return True
 
     def _record_symbol_rolling_pnl_and_check_auto_disable(
-        self, sym: str, cfg: SymbolStrategy, net_pnl: float, exec_mode: str
+        self,
+        sym: str,
+        cfg: SymbolStrategy,
+        net_pnl: float,
+        exec_mode: str,
+        exit_reason: str = "",
+        basket_anchor: Optional[float] = None,
+        defer_check: bool = False,
     ):
         r_key = (exec_mode, sym)
         rolling = self.symbol_rolling_pnls.get(r_key)
         if rolling is None:
             rolling = deque(maxlen=100)
             self.symbol_rolling_pnls[r_key] = rolling
-        rolling.append(net_pnl)
-        if not cfg.is_running or net_pnl >= 0:
+        reason_upper = str(exit_reason or "").upper()
+        basket_prefix = ""
+        for pfx in ("GRID_BREAKEVEN_TP", "GRID_TRAIL_TP", "TREND_TRAIL_TP"):
+            if reason_upper.startswith(pfx):
+                basket_prefix = pfx
+                break
+        if not hasattr(self, "_rolling_pnl_last_basket"):
+            self._rolling_pnl_last_basket: Dict[Tuple[str, str], Tuple[str, float, float]] = {}
+        now_m = mono_ms()
+        coalesced = False
+        if basket_prefix and len(rolling) > 0:
+            prev_b = self._rolling_pnl_last_basket.get(r_key)
+            cur_anchor = round(float(basket_anchor or 0.0), 10)
+            if (
+                prev_b is not None
+                and prev_b[0] == basket_prefix
+                and abs(prev_b[1] - cur_anchor) <= 1e-9
+                and (now_m - prev_b[2]) <= 60_000.0
+            ):
+                rolling[-1] = round(float(rolling[-1]) + float(net_pnl), 6)
+                self._rolling_pnl_last_basket[r_key] = (basket_prefix, cur_anchor, now_m)
+                coalesced = True
+        if not coalesced:
+            rolling.append(float(net_pnl))
+            if basket_prefix:
+                self._rolling_pnl_last_basket[r_key] = (
+                    basket_prefix,
+                    round(float(basket_anchor or 0.0), 10),
+                    now_m,
+                )
+            else:
+                self._rolling_pnl_last_basket.pop(r_key, None)
+        if basket_prefix and defer_check:
+            return
+        latest_cycle_pnl = float(rolling[-1])
+        if not cfg.is_running or latest_cycle_pnl >= 0:
             return
         win_n = max(1, int(self.risk_config.auto_disable_rolling_trades))
         if len(rolling) >= win_n:
@@ -5372,8 +5413,20 @@ class BidirectionalSniperEngine:
         }
         if not self.is_guest_preview:
             self.db.record_trade_async(trade_record, user_id=self.user_id)
+        has_other_active_legs = any(
+            sid != slot_id and slv.get("status") in ("OPEN", "EXITING")
+            for sid, slv in tracker.levels.items()
+        )
         self._accumulate_trade_into_stats(trade_record, is_historical=False, mode_override=exec_mode)
-        self._record_symbol_rolling_pnl_and_check_auto_disable(sym, cfg, net_pnl, exec_mode)
+        self._record_symbol_rolling_pnl_and_check_auto_disable(
+            sym,
+            cfg,
+            net_pnl,
+            exec_mode,
+            exit_reason=trade_record["exit_reason"],
+            basket_anchor=tracker.center_price,
+            defer_check=has_other_active_legs,
+        )
         tracker.mark_exited(slot_id, net_pnl, is_sl=is_sl_exit)
         self.active_grid_positions.pop(gk, None)
         self._uncertain_grid_notional.pop(gk, None)
@@ -6375,6 +6428,10 @@ class BidirectionalSniperEngine:
             bucket["short_trades"] += 1
             bucket["short_net_pnl"] = round(bucket["short_net_pnl"] + net, 4)
 
+        exit_reason_upper = str(tr.get("exit_reason") or "").upper()
+        is_tp_basket_leg = exit_reason_upper.startswith(
+            ("GRID_BREAKEVEN_TP", "GRID_TRAIL_TP", "TREND_TRAIL_TP")
+        )
         if net > 0:
             bucket["win_count"] += 1
             bucket["gross_profit_sum"] = round(bucket["gross_profit_sum"] + net, 4)
@@ -6382,9 +6439,10 @@ class BidirectionalSniperEngine:
         elif net < 0:
             bucket["loss_count"] += 1
             bucket["gross_loss_sum"] = round(bucket["gross_loss_sum"] + abs(net), 4)
-            bucket["consecutive_losses"] += 1
-            if not is_historical:
-                self._last_loss_mono_by_mode[target_mode] = mono_ms()
+            if not is_tp_basket_leg:
+                bucket["consecutive_losses"] += 1
+                if not is_historical:
+                    self._last_loss_mono_by_mode[target_mode] = mono_ms()
         else:
             bucket["consecutive_losses"] = 0
 
@@ -6965,6 +7023,7 @@ class BidirectionalSniperEngine:
                     "grid_side_mode": cfg.grid_side_mode if cfg else "LONG_SHORT",
                     "is_monitored": cfg is not None,
                     "is_running": bool(cfg.is_running) if cfg else False,
+                    "auto_disabled_reason": (cfg.auto_disabled_reason or "") if cfg else "",
                     "direction": cfg.direction if cfg else "BOTH",
                     "order_usdt": float(cfg.order_usdt) if cfg else 300.0,
                     "leverage": int(cfg.leverage) if cfg else 5,

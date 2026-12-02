@@ -8297,6 +8297,189 @@ def test_engine_partial_fills_trail_failover_db_backfill_and_stats_reconcile():
     asyncio.run(_run())
 
 
+def test_tp_basket_hedge_leg_does_not_trigger_consecutive_loss_or_auto_disable():
+    """
+    Verify that multi-leg profitable cycle exits (GRID_BREAKEVEN_TP / GRID_TRAIL_TP)
+    never falsely increment consecutive_losses or trigger rolling AUTO_DISABLE due to
+    an offsetting hedge leg (e.g. Q / QS / L2) settling before or after the winning leg,
+    while genuine stop-loss trades still trigger AUTO_DISABLE and expose auto_disabled_reason
+    in symbol_pnl_breakdown.
+    """
+    async def _run():
+        from backend.database import AsyncDatabaseManager
+        from backend.models import GlobalRiskConfig, SymbolStrategy
+        from backend.sniper_engine import BidirectionalSniperEngine
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "basket_tp_stats.db")
+            adb = AsyncDatabaseManager(db_path=db_path)
+            adb.init_sync()
+            adb.ensure_user_workspace_sync(77)
+            await adb.start_worker()
+            try:
+                eng = BidirectionalSniperEngine(adb, user_id=77, is_guest_preview=False)
+                eng.risk_config = GlobalRiskConfig(
+                    trading_mode="LIVE",
+                    max_consecutive_losses=3,
+                    auto_disable_rolling_trades=4,
+                )
+                cfg = SymbolStrategy(
+                    symbol="XAU/USDT:USDT",
+                    exchange_id="okx",
+                    strategy_type="REVERSE_GRID",
+                    grid_side_mode="LONG_SHORT",
+                    order_usdt=15.0,
+                    leverage=5,
+                    is_running=True,
+                )
+                eng.add_or_update_symbol(cfg)
+
+                now_ms = int(time.time() * 1000)
+                # Seed 2 real stop losses (-0.60 each -> -1.20) so rolling window is close to threshold
+                for idx in range(2):
+                    sl_tr = {
+                        "time": "12:00:00.000",
+                        "symbol": "XAU/USDT:USDT",
+                        "strategy_type": "REVERSE_GRID",
+                        "side": "SHORT",
+                        "trading_mode": "LIVE",
+                        "order_id": f"sl-{idx}",
+                        "entry_price": 3500.0,
+                        "exit_price": 3530.0,
+                        "filled_qty": 0.01,
+                        "gross_pnl_usdt": -0.55,
+                        "fee_usdt": 0.05,
+                        "net_pnl_usdt": -0.60,
+                        "signal_ts_ms": now_ms + idx * 100,
+                        "submit_ts_ms": now_ms + idx * 100,
+                        "ack_ts_ms": now_ms + idx * 100,
+                        "hold_duration_ms": 1000,
+                        "exit_reason": f"GRID_STOP_LOSS_SHORT_L{idx + 1}",
+                    }
+                    eng._accumulate_trade_into_stats(sl_tr, is_historical=False, mode_override="LIVE")
+                    eng._record_symbol_rolling_pnl_and_check_auto_disable(
+                        "XAU/USDT:USDT",
+                        eng.strategies["XAU/USDT:USDT"],
+                        -0.60,
+                        "LIVE",
+                        exit_reason=sl_tr["exit_reason"],
+                        basket_anchor=3500.0,
+                    )
+                assert eng.stats_by_mode["LIVE"]["consecutive_losses"] == 2
+                assert eng.strategies["XAU/USDT:USDT"].is_running is True
+
+                # Cycle 1: Winning leg CS (+0.0680) arrives FIRST, negative hedge leg QS (-0.0365) arrives SECOND
+                leg_win_first = {
+                    "time": "12:05:00.000",
+                    "symbol": "XAU/USDT:USDT",
+                    "strategy_type": "REVERSE_GRID",
+                    "side": "SHORT",
+                    "trading_mode": "LIVE",
+                    "order_id": "be-cs-1",
+                    "entry_price": 3604.2,
+                    "exit_price": 3582.3,
+                    "filled_qty": 0.004,
+                    "gross_pnl_usdt": 0.072,
+                    "fee_usdt": 0.004,
+                    "net_pnl_usdt": 0.068,
+                    "signal_ts_ms": now_ms + 5000,
+                    "submit_ts_ms": now_ms + 5000,
+                    "ack_ts_ms": now_ms + 5000,
+                    "hold_duration_ms": 2000,
+                    "exit_reason": "GRID_BREAKEVEN_TP_SHORT_CS",
+                }
+                leg_hedge_second = {
+                    **leg_win_first,
+                    "order_id": "be-qs-1",
+                    "entry_price": 3575.1,
+                    "gross_pnl_usdt": -0.0325,
+                    "fee_usdt": 0.004,
+                    "net_pnl_usdt": -0.0365,
+                    "exit_reason": "GRID_BREAKEVEN_TP_SHORT_QS",
+                }
+                eng._accumulate_trade_into_stats(leg_win_first, is_historical=False, mode_override="LIVE")
+                eng._record_symbol_rolling_pnl_and_check_auto_disable(
+                    "XAU/USDT:USDT",
+                    eng.strategies["XAU/USDT:USDT"],
+                    0.068,
+                    "LIVE",
+                    exit_reason=leg_win_first["exit_reason"],
+                    basket_anchor=3604.2,
+                    defer_check=True,
+                )
+                eng._accumulate_trade_into_stats(leg_hedge_second, is_historical=False, mode_override="LIVE")
+                eng._record_symbol_rolling_pnl_and_check_auto_disable(
+                    "XAU/USDT:USDT",
+                    eng.strategies["XAU/USDT:USDT"],
+                    -0.0365,
+                    "LIVE",
+                    exit_reason=leg_hedge_second["exit_reason"],
+                    basket_anchor=3604.2,
+                    defer_check=False,
+                )
+                # Consecutive losses MUST remain 0 (not incremented to 1 by hedge leg!)
+                assert eng.stats_by_mode["LIVE"]["consecutive_losses"] == 0
+                assert eng.strategies["XAU/USDT:USDT"].is_running is True
+
+                # Cycle 2: Negative hedge leg (-0.04) arrives FIRST (defer_check=True), winning leg (+0.09) arrives SECOND
+                eng._accumulate_trade_into_stats(
+                    {**leg_hedge_second, "order_id": "tr-l2-2", "net_pnl_usdt": -0.04, "exit_reason": "GRID_TRAIL_TP_LONG_L2"},
+                    is_historical=False,
+                    mode_override="LIVE",
+                )
+                eng._record_symbol_rolling_pnl_and_check_auto_disable(
+                    "XAU/USDT:USDT",
+                    eng.strategies["XAU/USDT:USDT"],
+                    -0.04,
+                    "LIVE",
+                    exit_reason="GRID_TRAIL_TP_LONG_L2",
+                    basket_anchor=3590.0,
+                    defer_check=True,
+                )
+                assert eng.strategies["XAU/USDT:USDT"].is_running is True
+                eng._accumulate_trade_into_stats(
+                    {**leg_win_first, "order_id": "tr-q-2", "net_pnl_usdt": 0.09, "exit_reason": "GRID_TRAIL_TP_LONG_Q"},
+                    is_historical=False,
+                    mode_override="LIVE",
+                )
+                eng._record_symbol_rolling_pnl_and_check_auto_disable(
+                    "XAU/USDT:USDT",
+                    eng.strategies["XAU/USDT:USDT"],
+                    0.09,
+                    "LIVE",
+                    exit_reason="GRID_TRAIL_TP_LONG_Q",
+                    basket_anchor=3590.0,
+                    defer_check=False,
+                )
+                assert eng.strategies["XAU/USDT:USDT"].is_running is True
+                # 2 SL entries + 2 coalesced profitable basket entries = 4 entries total
+                assert len(eng.symbol_rolling_pnls[("LIVE", "XAU/USDT:USDT")]) == 4
+                assert round(eng.symbol_rolling_pnls[("LIVE", "XAU/USDT:USDT")][-2], 4) == 0.0315
+                assert round(eng.symbol_rolling_pnls[("LIVE", "XAU/USDT:USDT")][-1], 4) == 0.05
+
+                # Now record 3 genuine stop losses -> AUTO_DISABLE triggers and surfaces in symbol_pnl_breakdown
+                for idx in range(3):
+                    eng._record_symbol_rolling_pnl_and_check_auto_disable(
+                        "XAU/USDT:USDT",
+                        eng.strategies["XAU/USDT:USDT"],
+                        -0.50,
+                        "LIVE",
+                        exit_reason=f"GRID_STOP_LOSS_LONG_S{idx + 1}",
+                        basket_anchor=3550.0,
+                    )
+                assert eng.strategies["XAU/USDT:USDT"].is_running is False
+                assert "自动熔断停用" in (eng.strategies["XAU/USDT:USDT"].auto_disabled_reason or "")
+                snap = eng.build_dashboard_snapshot()
+                row = next(r for r in snap["stats"]["symbol_pnl_breakdown"] if r["symbol"] == "XAU/USDT:USDT")
+                assert row["is_running"] is False
+                assert "自动熔断停用" in row["auto_disabled_reason"]
+            finally:
+                await adb.stop_worker()
+
+    asyncio.run(_run())
+
+
+
 
 
 

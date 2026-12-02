@@ -928,6 +928,9 @@ export default function App() {
   });
 
   const [strategies, setStrategies] = useState([]);
+  const [strategyDraft, setStrategyDraft] = useState(null);
+  const [unsavedNavPrompt, setUnsavedNavPrompt] = useState(null);
+  const [savingDraftOnSwitch, setSavingDraftOnSwitch] = useState(false);
   const [catalog, setCatalog] = useState([]);
   const [exchanges, setExchanges] = useState([]);
   const [riskForm, setRiskForm] = useState(null);
@@ -1134,6 +1137,8 @@ export default function App() {
     setCurrentUser(null);
     setExchanges([]);
     setStrategies([]);
+    setStrategyDraft(null);
+    setUnsavedNavPrompt(null);
     setRiskForm(null);
     setPreflightResult(null);
     setBatchReport(null);
@@ -1177,6 +1182,38 @@ export default function App() {
   useEffect(() => {
     fetchInitialData();
   }, [fetchInitialData]);
+
+  // Live-sync contract running status & auto_disabled_reason from WebSocket snapshots
+  useEffect(() => {
+    const breakdown = snapshot?.stats?.symbol_pnl_breakdown;
+    if (!Array.isArray(breakdown) || breakdown.length === 0) return;
+    const bySym = new Map();
+    for (const row of breakdown) {
+      if (row && row.symbol && row.is_monitored) {
+        bySym.set(row.symbol, row);
+      }
+    }
+    if (bySym.size === 0) return;
+    setStrategies((prev) => {
+      if (!Array.isArray(prev) || prev.length === 0) return prev;
+      let mutated = false;
+      const next = prev.map((item) => {
+        const b = bySym.get(item.symbol);
+        if (!b) return item;
+        const nextRunning = Boolean(b.is_running);
+        const nextReason =
+          typeof b.auto_disabled_reason === 'string'
+            ? b.auto_disabled_reason || null
+            : item.auto_disabled_reason || null;
+        if (Boolean(item.is_running) !== nextRunning || (item.auto_disabled_reason || null) !== nextReason) {
+          mutated = true;
+          return { ...item, is_running: nextRunning, auto_disabled_reason: nextReason };
+        }
+        return item;
+      });
+      return mutated ? next : prev;
+    });
+  }, [snapshot?.stats?.symbol_pnl_breakdown]);
 
   // Real-time VIP expiration watcher: immediately sync user & stopped strategies when VIP expires mid-session
   const vipExpiryHandledRef = useRef(0);
@@ -1542,6 +1579,7 @@ export default function App() {
         if (Array.isArray(data.strategies)) {
           setStrategies(data.strategies);
         }
+        setStrategyDraft((prev) => (prev && prev.symbol === sanitizedCfg.symbol ? null : prev));
         if (data.warning) {
           showToast(
             customSuccessMsg
@@ -1571,6 +1609,7 @@ export default function App() {
     if (res.ok) {
       const data = await res.json();
       setStrategies(data.strategies);
+      setStrategyDraft((prev) => (prev && prev.symbol === sym ? null : prev));
       if (selectedSymbol === sym && data.strategies.length > 0) {
         setSelectedSymbol(data.strategies[0].symbol);
       }
@@ -1950,7 +1989,10 @@ export default function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        if (Array.isArray(data.strategies)) setStrategies(data.strategies);
+        if (Array.isArray(data.strategies)) {
+          setStrategies(data.strategies);
+          setStrategyDraft(null);
+        }
         if (data.snapshot) setSnapshot(data.snapshot);
         setSelectedSymbol(symbol);
         showToast(data.message || `已将 ${symbol} 纳入多空网格策略`, 'success');
@@ -2101,7 +2143,12 @@ export default function App() {
       if (res.ok && data.ok !== false) {
         setBatchReport(data);
         setBatchConfirmApply(false);
-        if (Array.isArray(data.strategies)) setStrategies(data.strategies);
+        if (Array.isArray(data.strategies)) {
+          setStrategies(data.strategies);
+          if (action === 'apply') {
+            setStrategyDraft(null);
+          }
+        }
         if (data.snapshot) setSnapshot(data.snapshot);
         showToast(data.message || (action === 'apply' ? '批量参数更新完成' : '存量参数体检完成'), 'success');
       } else {
@@ -2219,12 +2266,167 @@ export default function App() {
   }, [catalog, strategies, selectedSector, selectedExchangeFilter, searchQuery]);
 
   const currentStrategyIdx = strategies.findIndex((s) => s.symbol === selectedSymbol);
-  const currentStrategy =
+  const savedCurrentStrategy =
     currentStrategyIdx >= 0 ? strategies[currentStrategyIdx] : strategies[0] || {};
-  const activeStrategyIndex = currentStrategyIdx >= 0 ? currentStrategyIdx : 0;
+  const currentStrategy = useMemo(() => {
+    if (
+      strategyDraft &&
+      savedCurrentStrategy?.symbol &&
+      strategyDraft.symbol === savedCurrentStrategy.symbol
+    ) {
+      return { ...savedCurrentStrategy, ...strategyDraft };
+    }
+    return savedCurrentStrategy;
+  }, [savedCurrentStrategy, strategyDraft]);
+
+  const unsavedDiffLabels = useMemo(() => {
+    if (
+      !strategyDraft ||
+      !savedCurrentStrategy?.symbol ||
+      strategyDraft.symbol !== savedCurrentStrategy.symbol
+    ) {
+      return [];
+    }
+    const specs = [
+      { key: 'exchange_id', label: '执行通道', kind: 'str', def: 'okx' },
+      { key: 'strategy_type', label: '策略模式', kind: 'str', def: 'LEAD_LAG' },
+      { key: 'grid_side_mode', label: '网格方向', kind: 'str', def: 'LONG_SHORT' },
+      { key: 'direction', label: '狙击方向', kind: 'str', def: 'BOTH' },
+      { key: 'is_running', label: '运行启停开关', kind: 'bool', def: true },
+      { key: 'order_usdt', label: '每格金额', kind: 'num', def: 10 },
+      { key: 'leverage', label: '杠杆倍数', kind: 'num', def: 5 },
+      { key: 'grid_levels', label: '网格层数', kind: 'num', def: 5 },
+      { key: 'grid_step_pct', label: '每格间距', kind: 'num', def: 0.006 },
+      { key: 'grid_take_profit_pct', label: '单格止盈', kind: 'num', def: 0.0065 },
+      { key: 'grid_range_pct', label: '重锚/铺网跨度', kind: 'num', def: 0.046 },
+      { key: 'grid_stop_loss_pct', label: '止损比例', kind: 'num', def: 0.038 },
+      { key: 'grid_recenter_enabled', label: '自动重锚开关', kind: 'bool', def: true },
+      { key: 'use_post_only_tp', label: 'Maker止盈开关', kind: 'bool', def: true },
+      { key: 'sl_trigger_px_type', label: '止损触发基准', kind: 'str', def: 'mark' },
+      { key: 'rev_c_pct', label: '中枢仓位比例', kind: 'num', def: 100 },
+      { key: 'rev_l_pcts', label: 'L档仓位配比', kind: 'str', def: '100,70,40,100,0' },
+      { key: 'rev_s_pcts', label: 'S档仓位配比', kind: 'str', def: '40,40,40,40,40' },
+      { key: 'rev_tp_cooldown_min', label: '止盈冷却时长', kind: 'num', def: 30 },
+      { key: 'rev_sl_cooldown_min', label: '止损冷却时长', kind: 'num', def: 120 },
+      { key: 'rev_trail_start_level', label: '移动止盈起算档', kind: 'num', def: 2 },
+      { key: 'rev_trail_retracement_pct', label: '移动止盈回撤', kind: 'num', def: 0.008 },
+      { key: 'rev_max_level_mode', label: '最末档止盈模式', kind: 'str', def: 'CAP_TP' },
+      { key: 'trend_dead_zone_mult', label: '顺势死区倍数', kind: 'num', def: 1.25 },
+      { key: 'trend_trailing_mult', label: '顺势回撤倍数', kind: 'num', def: 1.25 },
+      { key: 'bbw_timeframe', label: 'BBW周期', kind: 'str', def: '15m' },
+      { key: 'bbw_squeeze_percentile', label: 'BBW压缩分位', kind: 'num', def: 20 },
+      { key: 'trend_pyramid_decay', label: '金字塔递减开关', kind: 'bool', def: true },
+      { key: 'trend_use_bb_breakout', label: '布林带突破开关', kind: 'bool', def: true },
+      { key: 'window_ms', label: '脉冲检测窗口', kind: 'num', def: 150 },
+      { key: 'min_jump_pct', label: '主所跳变阈值', kind: 'num', def: 0.006 },
+      { key: 'take_profit_pct', label: '狙击止盈', kind: 'num', def: 0.0025 },
+      { key: 'stop_loss_pct', label: '狙击止损', kind: 'num', def: 0.0035 },
+      { key: 'max_hold_ms', label: '最大持仓时长', kind: 'num', def: 1500 },
+      { key: 'slippage_pct', label: '滑点保护', kind: 'num', def: 0.0005 },
+      { key: 'lag_confirm_max_pct', label: '滞后确认上限', kind: 'num', def: 0.001 },
+      { key: 'trailing_stop_enabled', label: '移动追踪开关', kind: 'bool', def: true },
+      { key: 'trailing_retracement_pct', label: '追踪回撤比例', kind: 'num', def: 0.0008 },
+      { key: 'require_volume_confirm', label: '量价同向确认', kind: 'bool', def: true },
+    ];
+    const diffs = [];
+    for (const sp of specs) {
+      const a = currentStrategy[sp.key] ?? sp.def;
+      const b = savedCurrentStrategy[sp.key] ?? sp.def;
+      if (sp.kind === 'bool') {
+        if (Boolean(a) !== Boolean(b)) diffs.push(sp.label);
+      } else if (sp.kind === 'str') {
+        if (String(a).trim() !== String(b).trim()) diffs.push(sp.label);
+      } else {
+        const na = Number(a);
+        const nb = Number(b);
+        if (Number.isFinite(na) !== Number.isFinite(nb) || Math.abs(na - nb) > 1e-7) {
+          diffs.push(sp.label);
+        }
+      }
+    }
+    return diffs;
+  }, [strategyDraft, currentStrategy, savedCurrentStrategy]);
+
+  const hasUnsavedStrategyChanges = unsavedDiffLabels.length > 0;
+
+  useEffect(() => {
+    if (!hasUnsavedStrategyChanges) return undefined;
+    const onBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasUnsavedStrategyChanges]);
+
+  const handleDiscardStrategyDraft = useCallback(() => {
+    setStrategyDraft(null);
+    setUnsavedNavPrompt(null);
+    if (savedCurrentStrategy?.symbol) {
+      showToast(`已还原 ${savedCurrentStrategy.symbol} 为当前实盘已保存参数`, 'info');
+    }
+  }, [savedCurrentStrategy?.symbol, showToast]);
+
+  const requestSelectSymbol = useCallback(
+    (nextSym) => {
+      if (!nextSym || nextSym === selectedSymbol) return;
+      if (activeTab === 'symbols' && hasUnsavedStrategyChanges) {
+        setUnsavedNavPrompt({ kind: 'symbol', target: nextSym });
+        return;
+      }
+      setStrategyDraft(null);
+      setSelectedSymbol(nextSym);
+    },
+    [activeTab, hasUnsavedStrategyChanges, selectedSymbol]
+  );
+
+  const requestSwitchTab = useCallback(
+    (nextTab) => {
+      if (!nextTab || nextTab === activeTab) return;
+      if (activeTab === 'symbols' && hasUnsavedStrategyChanges) {
+        setUnsavedNavPrompt({ kind: 'tab', target: nextTab });
+        return;
+      }
+      setStrategyDraft(null);
+      setActiveTab(nextTab);
+    },
+    [activeTab, hasUnsavedStrategyChanges]
+  );
+
+  const handleConfirmPromptDiscardAndSwitch = useCallback(() => {
+    if (!unsavedNavPrompt) return;
+    const { kind, target } = unsavedNavPrompt;
+    setStrategyDraft(null);
+    setUnsavedNavPrompt(null);
+    if (kind === 'symbol') {
+      setSelectedSymbol(target);
+    } else if (kind === 'tab') {
+      setActiveTab(target);
+    }
+  }, [unsavedNavPrompt]);
+
+  const handleConfirmPromptSaveAndSwitch = async () => {
+    if (!unsavedNavPrompt || savingDraftOnSwitch) return;
+    setSavingDraftOnSwitch(true);
+    try {
+      const ok = await handleSaveSymbol(currentStrategy);
+      if (ok) {
+        const { kind, target } = unsavedNavPrompt;
+        setStrategyDraft(null);
+        setUnsavedNavPrompt(null);
+        if (kind === 'symbol') {
+          setSelectedSymbol(target);
+        } else if (kind === 'tab') {
+          setActiveTab(target);
+        }
+      }
+    } finally {
+      setSavingDraftOnSwitch(false);
+    }
+  };
 
   const updateCurrentStrategyField = (patch) => {
-    if (!strategies.length) return;
+    if (!strategies.length || !savedCurrentStrategy?.symbol) return;
     const mergedPatch = { ...patch };
     if (autoLinkGridParams && patch.strategy_type && patch.strategy_type !== currentStrategy.strategy_type) {
       const step = Math.max(0.0005, Number(currentStrategy.grid_step_pct ?? 0.006) || 0.006);
@@ -2246,9 +2448,13 @@ export default function App() {
         );
       }
     }
-    const next = [...strategies];
-    next[activeStrategyIndex] = { ...currentStrategy, ...mergedPatch };
-    setStrategies(next);
+    setStrategyDraft((prev) => {
+      const base =
+        prev && prev.symbol === savedCurrentStrategy.symbol
+          ? { ...savedCurrentStrategy, ...prev }
+          : { ...savedCurrentStrategy };
+      return { ...base, ...mergedPatch, symbol: savedCurrentStrategy.symbol };
+    });
   };
 
   const updateGridParamWithLinkage = (field, rawVal) => {
@@ -2669,7 +2875,7 @@ export default function App() {
         <div className="flex lg:hidden items-center justify-between px-3 h-14 gap-2">
           <button
             type="button"
-            onClick={() => setActiveTab('radar')}
+            onClick={() => requestSwitchTab('radar')}
             className="flex items-center gap-2 min-w-0 text-left"
             title="返回矩阵观察"
           >
@@ -2763,7 +2969,7 @@ export default function App() {
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setActiveTab('radar')}
+              onClick={() => requestSwitchTab('radar')}
               className="group flex items-center gap-2.5 sm:gap-3 min-w-0 text-left rounded-2xl pr-2 py-0.5"
               title="返回矩阵观察"
             >
@@ -2895,7 +3101,7 @@ export default function App() {
               <div className="flex items-center gap-1.5 px-2 sm:px-2.5 h-9 rounded-full neu-well max-w-full">
                 <button
                   type="button"
-                  onClick={() => setActiveTab('membership')}
+                  onClick={() => requestSwitchTab('membership')}
                   className="flex items-center gap-1.5 text-left hover:text-sky-600 dark:hover:text-sky-400 min-w-0 px-1 rounded-full"
                   title="点击进入会员中心"
                 >
@@ -2971,7 +3177,7 @@ export default function App() {
                     <button
                       key={tab.id}
                       type="button"
-                      onClick={() => setActiveTab(tab.id)}
+                      onClick={() => requestSwitchTab(tab.id)}
                       className={`nav-tab-pill px-4 py-1.5 text-xs ${
                         active
                           ? 'nav-tab-active btn-primary-pill'
@@ -3036,7 +3242,7 @@ export default function App() {
                 )}
                 <button
                   type="button"
-                  onClick={() => setActiveTab('exchanges')}
+                  onClick={() => requestSwitchTab('exchanges')}
                   title={liveStatus.follower_auth_message || '点击配置执行端 API'}
                   className="px-3 py-1.5 rounded-full neu-btn text-main whitespace-nowrap shrink-0 cursor-pointer max-w-[240px] sm:max-w-[280px] truncate"
                 >
@@ -3212,7 +3418,7 @@ export default function App() {
                     key={tab.id}
                     type="button"
                     onClick={() => {
-                      setActiveTab(tab.id);
+                      requestSwitchTab(tab.id);
                       setMobileMenuOpen(false);
                     }}
                     className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-full text-xs font-semibold transition-all ${
@@ -3278,7 +3484,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    setActiveTab('exchanges');
+                    requestSwitchTab('exchanges');
                     setMobileMenuOpen(false);
                   }}
                   title={liveStatus.follower_auth_message || '点击配置执行端 API'}
@@ -3357,7 +3563,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      setActiveTab('membership');
+                      requestSwitchTab('membership');
                       setMobileMenuOpen(false);
                     }}
                     className="w-full flex items-center justify-between gap-2 text-left"
@@ -4154,7 +4360,7 @@ export default function App() {
             {/* Adaptive Multi-Strategy Millisecond Position State Machine */}
             <div className="surface-card p-4 sm:p-6 lg:p-7">
               {(() => {
-                const sm = resolveStrategyStateMachine(currentStrategy, currentTelemetry);
+                const sm = resolveStrategyStateMachine(savedCurrentStrategy, currentTelemetry);
                 const toneClsMap = {
                   emerald: 'text-emerald-600 dark:text-emerald-400',
                   rose: 'text-rose-600 dark:text-rose-400',
@@ -5184,7 +5390,7 @@ export default function App() {
                         return (
                           <div
                             key={item.symbol}
-                            onClick={() => setSelectedSymbol(item.symbol)}
+                            onClick={() => requestSelectSymbol(item.symbol)}
                             className={`cursor-pointer p-3 sm:p-3.5 rounded-2xl transition flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0 ${
                               active
                                 ? 'bg-[#0f1419] text-white dark:bg-gradient-to-br dark:from-[#2f2518] dark:to-[#16130e] dark:text-[#fbf0dc] dark:border dark:border-[#e6c07d]/60 shadow-sm dark:shadow-[0_10px_24px_-8px_rgba(230,192,125,0.32)]'
@@ -5193,8 +5399,13 @@ export default function App() {
                           >
                             <div className="min-w-0 flex-1 space-y-1">
                               <div className="flex items-center justify-between gap-2 sm:block">
-                                <span className="font-mono font-bold text-sm leading-snug break-words">
-                                  {itemIsUsdEquity ? itemNativeSym : item.symbol.replace(':USDT', '')}
+                                <span className="inline-flex flex-wrap items-center gap-1.5 font-mono font-bold text-sm leading-snug break-words">
+                                  <span>{itemIsUsdEquity ? itemNativeSym : item.symbol.replace(':USDT', '')}</span>
+                                  {active && hasUnsavedStrategyChanges && (
+                                    <span className="px-1.5 py-0.5 rounded-full text-[9px] font-sans font-bold bg-amber-400 text-[#0f1419]">
+                                      草稿未保存
+                                    </span>
+                                  )}
                                 </span>
                                 <div className="flex sm:hidden items-center gap-1 shrink-0">
                                   <span
@@ -5426,6 +5637,23 @@ export default function App() {
                                 ? `美股永续合约 · ${curQuoteCcy} (${curNativeCode})`
                                 : `加密永续合约 · ${curQuoteCcy}`}
                             </span>
+                            {hasUnsavedStrategyChanges ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                未保存草稿 ({unsavedDiffLabels.length}项 · 实盘未变更)
+                              </span>
+                            ) : (
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  savedCurrentStrategy.is_running
+                                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                                    : 'bg-slate-500/15 text-dim'
+                                }`}
+                              >
+                                <Check className="w-3 h-3 shrink-0" strokeWidth={2.2} />
+                                {savedCurrentStrategy.is_running ? '已与实盘运行参数同步' : '已暂停 · 参数已同步'}
+                              </span>
+                            )}
                           </div>
                           <p className="text-xs text-dim mt-0.5 leading-snug">
                             {currentStrategy.strategy_type === 'TREND_GRID'
@@ -5485,6 +5713,18 @@ export default function App() {
                           </select>
                         )}
 
+                        {hasUnsavedStrategyChanges && (
+                          <button
+                            type="button"
+                            onClick={handleDiscardStrategyDraft}
+                            className="btn-soft-pill px-3.5 sm:px-4 py-2 text-xs text-amber-700 dark:text-amber-300"
+                            title="放弃当前页面的未保存草稿，恢复显示后台实盘已保存参数"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.85} />
+                            <span>还原已保存</span>
+                          </button>
+                        )}
+
                         <button
                           onClick={() => handleDeleteSymbol(currentStrategy.symbol)}
                           className="btn-soft-pill px-3.5 sm:px-4 py-2 text-xs text-rose-600"
@@ -5496,12 +5736,63 @@ export default function App() {
 
                         <button
                           onClick={() => handleSaveSymbol(currentStrategy)}
-                          className="col-span-2 sm:col-span-1 btn-primary-pill px-6 py-2.5 text-xs"
+                          className={`col-span-2 sm:col-span-1 btn-primary-pill px-6 py-2.5 text-xs ${
+                            hasUnsavedStrategyChanges ? 'ring-2 ring-amber-400/80 shadow-md' : ''
+                          }`}
                         >
-                          保存策略参数
+                          {hasUnsavedStrategyChanges ? `保存并生效 (${unsavedDiffLabels.length}项)` : '保存策略参数'}
                         </button>
                       </div>
                     </div>
+
+                    {/* Auto-Disabled Risk Notice Banner */}
+                    {!savedCurrentStrategy.is_running && savedCurrentStrategy.auto_disabled_reason && (
+                      <div className="p-3.5 rounded-2xl border border-rose-500/30 bg-rose-500/10 text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                        <div className="flex items-start gap-2 text-rose-700 dark:text-rose-300">
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <div className="leading-relaxed">
+                            <span className="font-bold">风控自动熔断暂停原因：</span>
+                            <span>{savedCurrentStrategy.auto_disabled_reason}</span>
+                            <span className="text-sub ml-1">（如需重新启用，请勾选下方「启用该合约策略运行」并点击保存）</span>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Unsaved Draft Isolation Notice Banner */}
+                    {hasUnsavedStrategyChanges && (
+                      <div className="p-3.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                        <div className="flex items-start gap-2 text-amber-800 dark:text-amber-200 min-w-0">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                          <div className="leading-relaxed">
+                            <span className="font-bold">当前有 {unsavedDiffLabels.length} 项未保存修改：</span>
+                            <span className="font-semibold">
+                              {unsavedDiffLabels.slice(0, 6).join('、')}
+                              {unsavedDiffLabels.length > 6 ? ` 等 ${unsavedDiffLabels.length} 项` : ''}
+                            </span>
+                            <span className="ml-1 opacity-90">
+                              — 未点击保存前仅保留在当前草稿中，<strong>后台实盘策略仍按原已保存参数运行</strong>。
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={handleDiscardStrategyDraft}
+                            className="btn-soft-pill px-3 py-1.5 text-[11px] font-semibold"
+                          >
+                            放弃修改
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSaveSymbol(currentStrategy)}
+                            className="btn-primary-pill px-4 py-1.5 text-[11px]"
+                          >
+                            立即保存生效
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Traditional Broker USD Equity Notice Banner */}
                     {curIsUsdEquity && (
@@ -6893,6 +7184,38 @@ export default function App() {
                         </div>
                       </>
                     )}
+
+                    {/* Sticky Bottom Save / Discard Action Bar when Draft Has Unsaved Edits */}
+                    {hasUnsavedStrategyChanges && (
+                      <div className="sticky bottom-16 lg:bottom-4 z-20 p-3 sm:p-3.5 rounded-2xl surface-card border border-amber-500/45 shadow-lg flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                        <div className="flex items-center gap-2 text-xs min-w-0">
+                          <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                          <span className="font-bold text-main shrink-0">
+                            {currentStrategy.symbol.replace(':USDT', '')} 有 {unsavedDiffLabels.length} 项修改未保存
+                          </span>
+                          <span className="text-dim truncate hidden md:inline">
+                            （{unsavedDiffLabels.slice(0, 5).join('、')}
+                            {unsavedDiffLabels.length > 5 ? '…' : ''} · 实盘仍按原参数运行）
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-end gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={handleDiscardStrategyDraft}
+                            className="btn-soft-pill px-4 py-2 text-xs text-sub hover:text-main"
+                          >
+                            还原已保存参数
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSaveSymbol(currentStrategy)}
+                            className="btn-primary-pill px-5 py-2 text-xs"
+                          >
+                            保存并应用到实盘
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                   );
                 })() : (
@@ -8157,7 +8480,7 @@ export default function App() {
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => requestSwitchTab(tab.id)}
                 className={`flex flex-col items-center justify-center gap-0.5 h-11 rounded-2xl text-[10px] font-semibold transition-all ${
                   active ? 'btn-primary-pill !gap-0.5 !rounded-2xl' : 'text-sub hover:text-main'
                 }`}
@@ -8182,6 +8505,87 @@ export default function App() {
           </button>
         </div>
       </nav>
+
+      {/* ==================== UNSAVED STRATEGY CHANGES NAVIGATION GUARD MODAL ==================== */}
+      {unsavedNavPrompt && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="未保存策略参数提醒"
+          onClick={() => !savingDraftOnSwitch && setUnsavedNavPrompt(null)}
+        >
+          <div
+            className="surface-card w-full max-w-md p-5 sm:p-6 space-y-4 shadow-2xl border border-amber-500/35"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-4 h-4" strokeWidth={2.1} />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-bold text-main">
+                    {savedCurrentStrategy?.symbol?.replace(':USDT', '') || '当前标的'} 有未保存的参数修改
+                  </h3>
+                  <p className="text-[11px] text-dim mt-0.5">
+                    未保存的修改不会应用到后台实盘运行策略
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={savingDraftOnSwitch}
+                onClick={() => setUnsavedNavPrompt(null)}
+                className="w-7 h-7 rounded-full neu-btn flex items-center justify-center text-sub hover:text-main shrink-0"
+                aria-label="关闭弹窗"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="surface-subtle p-3.5 rounded-2xl text-xs space-y-1.5">
+              <div className="text-main font-semibold">
+                已改动 {unsavedDiffLabels.length} 项：
+                <span className="text-amber-600 dark:text-amber-300 ml-1">
+                  {unsavedDiffLabels.join('、')}
+                </span>
+              </div>
+              <div className="text-[11px] text-sub leading-relaxed">
+                • 选择<strong>「保存并切换」</strong>：立即写入服务器并热更新到实盘策略后再切换。
+                <br />• 选择<strong>「放弃修改并切换」</strong>：丢弃本次草稿，切回该标的时将如实显示原已保存参数。
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={savingDraftOnSwitch}
+                onClick={() => setUnsavedNavPrompt(null)}
+                className="btn-soft-pill px-4 py-2 text-xs text-sub hover:text-main justify-center"
+              >
+                继续编辑
+              </button>
+              <button
+                type="button"
+                disabled={savingDraftOnSwitch}
+                onClick={handleConfirmPromptDiscardAndSwitch}
+                className="btn-soft-pill px-4 py-2 text-xs text-rose-600 dark:text-rose-400 justify-center"
+              >
+                放弃修改并切换
+              </button>
+              <button
+                type="button"
+                disabled={savingDraftOnSwitch}
+                onClick={handleConfirmPromptSaveAndSwitch}
+                className="btn-primary-pill px-5 py-2 text-xs justify-center"
+              >
+                {savingDraftOnSwitch ? '保存中…' : '保存并切换'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
