@@ -8479,6 +8479,150 @@ def test_tp_basket_hedge_leg_does_not_trigger_consecutive_loss_or_auto_disable()
     asyncio.run(_run())
 
 
+def test_sol_trailing_tp_never_arms_underwater_and_initial_entry_anti_chase():
+    """
+    Exact regression test for the SOL/USDT:USDT SHORT double-loss incident (QS@70.59 + S2@70.41 -> GRID_TRAIL_TP @ 70.95):
+      1. Bug 2 (Anti-chase on initial Q/QS): When idle in NONE mode and price drifts > 0.45*step past S1/L1
+         (e.g. exposure queue held QS until bid=70.59 vs S1=70.992), strategy MUST NOT chase a stale QS right on
+         top of S2 — it cleanly re-anchors C to live mid when recentering is enabled (or blocks entry when disabled).
+      2. Bug 1 (No underwater trailing TP): Even if QS & S2 fill very close together (70.59 & 70.41, VWAP=70.520)
+         so group_floor_price (70.421) is NOT yet locked (trough 70.39 > max_clear 70.315), short_trail_stop_price
+         MUST stay 0.0 (never 70.973 / 70.95 above cost!), slots MUST retain global_sl_price, get_cond_sl_exit_reason
+         MUST stay GRID_GLOBAL_SL, and bouncing to 70.95 MUST NOT trigger GRID_TRAIL_TP at a loss!
+      3. Once price genuinely clears max_clear (70.25 <= 70.315), group_floor_price locks at 70.421 (< VWAP),
+         short_trail_stop_price arms <= 70.421 (< VWAP), and trailing exit closes cleanly in net profit.
+      4. Mirror verification for LONG mode + restore_state sanitization of legacy underwater trail stops.
+    """
+    from backend.grid_engine import LongShortGridTracker
+    from backend.models import SymbolStrategy
+
+    cfg = SymbolStrategy(
+        symbol="SOL/USDT:USDT",
+        strategy_type="REVERSE_GRID",
+        grid_side_mode="LONG_SHORT",
+        order_usdt=10.0,
+        leverage=5,
+        grid_levels=5,
+        grid_step_pct=0.008,
+        grid_take_profit_pct=0.0085,
+        grid_range_pct=0.046,
+        grid_stop_loss_pct=0.05,
+        grid_recenter_enabled=True,
+        rev_l_pcts="100,70,40,100,5",
+        rev_s_pcts="40,40,40,40,40",
+        rev_c_pct=100.0,
+        rev_trail_start_level=2,
+        rev_trail_retracement_pct=0.008,
+        rev_max_level_mode="CAP_TP",
+        price_precision=3,
+        qty_precision=2,
+    )
+
+    # --- 1) Anti-chase guard in SHORT (reproducing SOL C=71.564, S1=70.992, live bid=70.59) ---
+    trk = LongShortGridTracker("SOL/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk.sync_config(cfg, current_mid=71.564)
+    assert trk.levels["QS"]["trigger_price"] == 70.991 or abs(trk.levels["QS"]["trigger_price"] - 70.992) <= 0.002
+
+    # Price has drifted to 70.59 (> 0.45*step past S1) -> MUST NOT open QS; MUST re-anchor C to 70.595!
+    en_chase, ex_chase = trk.evaluate_tick(70.59, 70.60, 70.595, cfg, is_net_mode=False, round_trip_fee=0.0010)
+    assert en_chase == [] and ex_chase == []
+    assert trk.locked_mode == "NONE"
+    assert abs(trk.center_price - 70.595) < 1e-6
+
+    # With grid_recenter_enabled=False, chasing is still blocked and center stays unchanged
+    cfg_no_rec = cfg.model_copy(update={"grid_recenter_enabled": False})
+    trk_nr = LongShortGridTracker("SOL/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk_nr.sync_config(cfg_no_rec, current_mid=71.564)
+    en_nr, ex_nr = trk_nr.evaluate_tick(70.59, 70.60, 70.595, cfg_no_rec, is_net_mode=False, round_trip_fee=0.0010)
+    assert en_nr == [] and ex_nr == []
+    assert trk_nr.center_price == 71.564
+
+    # Normal entry right near S1 (bid=70.98 inside [70.736, 70.992]) still triggers QS cleanly!
+    en_ok, _ = trk_nr.evaluate_tick(70.98, 70.99, 70.985, cfg_no_rec, is_net_mode=False, round_trip_fee=0.0010)
+    assert [e["slot_id"] for e in en_ok] == ["QS"]
+
+    # Anti-chase mirror in LONG (C=100.0, L1=100.80, ask=101.40 > 100.80*(1+0.0036)=101.163)
+    trk_l = LongShortGridTracker("SOL/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk_l.sync_config(cfg, current_mid=100.0)
+    en_lc, ex_lc = trk_l.evaluate_tick(101.39, 101.40, 101.395, cfg, is_net_mode=False, round_trip_fee=0.0010)
+    assert en_lc == [] and ex_lc == []
+    assert trk_l.locked_mode == "NONE"
+    assert abs(trk_l.center_price - 101.395) < 1e-6
+
+    # --- 2) Exact SOL underwater trailing TP regression (QS@70.59, S2@70.41 -> bounce to 70.95) ---
+    trk_sol = LongShortGridTracker("SOL/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk_sol.sync_config(cfg_no_rec, current_mid=71.564)
+    trk_sol.levels["QS"]["status"] = "ENTERING"
+    trk_sol.mark_entry_filled("QS", 70.59, 0.14, 14.0, 0.01, cfg_no_rec, round_trip_fee=0.0010)
+    assert trk_sol.locked_mode == "SHORT"
+    global_sl = trk_sol.strategy.global_sl_price
+    assert global_sl > 77.0
+
+    # Fill S2 at 70.41 (activates group_trail_active, VWAP=70.520, raw_floor=70.421, max_clear=70.315)
+    trk_sol.levels["S2"]["status"] = "ENTERING"
+    trk_sol.mark_entry_filled("S2", 70.41, 0.09, 9.0, 0.01, cfg_no_rec, round_trip_fee=0.0010)
+    assert trk_sol.strategy.group_trail_active is True
+    assert trk_sol.strategy.group_floor_price == 0.0
+    # CRITICAL: short_trail_stop_price MUST remain 0.0 (NOT 70.973!), and slots retain global_sl_price!
+    assert trk_sol.short_trail_stop_price == 0.0
+    assert trk_sol.levels["QS"]["sl_price"] == global_sl
+    assert trk_sol.levels["S2"]["sl_price"] == global_sl
+    assert trk_sol.strategy.get_cond_sl_exit_reason(trk_sol.levels["QS"]) == "GRID_GLOBAL_SL"
+
+    # Dip slightly to 70.39 (still > max_clear 70.315) -> floor STILL 0, trail_stop STILL 0 (NOT 70.95!)
+    _, ex_dip = trk_sol.evaluate_tick(70.38, 70.39, 70.385, cfg_no_rec, is_net_mode=False, round_trip_fee=0.0010)
+    assert ex_dip == []
+    assert trk_sol.strategy.group_floor_price == 0.0
+    assert trk_sol.short_trail_stop_price == 0.0
+
+    # Bounce to 70.95 (exact price that previously dumped BOTH slots at a loss!) -> MUST NOT fire GRID_TRAIL_TP!
+    _, ex_bounce = trk_sol.evaluate_tick(70.94, 70.95, 70.945, cfg_no_rec, is_net_mode=False, round_trip_fee=0.0010)
+    assert ex_bounce == []
+    assert trk_sol.levels["QS"]["status"] == "OPEN" and trk_sol.levels["S2"]["status"] == "OPEN"
+
+    # --- 3) Price genuinely breaks past max_clear (70.25 <= 70.315) -> floor locks < VWAP & trail exits in profit! ---
+    _, ex_prof = trk_sol.evaluate_tick(70.24, 70.25, 70.245, cfg_no_rec, is_net_mode=False, round_trip_fee=0.0010)
+    assert ex_prof == []
+    assert 0 < trk_sol.strategy.group_floor_price < trk_sol.strategy.group_vwap
+    assert 0 < trk_sol.short_trail_stop_price <= trk_sol.strategy.group_floor_price
+    assert trk_sol.strategy.get_cond_sl_exit_reason(trk_sol.levels["QS"]) == "GRID_TRAIL_TP"
+
+    # Rebound past locked profit floor (70.45 >= 70.421) -> closes BOTH legs cleanly in net profit!
+    _, ex_win = trk_sol.evaluate_tick(70.44, 70.45, 70.445, cfg_no_rec, is_net_mode=False, round_trip_fee=0.0010)
+    assert sorted(e["slot_id"] for e in ex_win) == ["QS", "S2"]
+    assert all(e["exit_reason"] == "GRID_TRAIL_TP" for e in ex_win)
+
+    # --- 4) LONG mirror + restore_state sanitization of legacy underwater trail stop ---
+    trk_lm = LongShortGridTracker("SOL/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk_lm.sync_config(cfg_no_rec, current_mid=100.0)
+    trk_lm.levels["Q"]["status"] = "ENTERING"
+    trk_lm.mark_entry_filled("Q", 101.40, 0.10, 10.0, 0.01, cfg_no_rec, round_trip_fee=0.0010)
+    trk_lm.levels["L2"]["status"] = "ENTERING"
+    trk_lm.mark_entry_filled("L2", 101.60, 0.07, 7.0, 0.01, cfg_no_rec, round_trip_fee=0.0010)
+    assert trk_lm.strategy.group_trail_active is True
+    assert trk_lm.strategy.group_floor_price == 0.0
+    assert trk_lm.long_trail_stop_price == 0.0
+    # Drop back to 100.70 (below Q=101.40) MUST NOT trigger GRID_TRAIL_TP at a loss!
+    _, ex_l_drop = trk_lm.evaluate_tick(100.70, 100.71, 100.705, cfg_no_rec, is_net_mode=False, round_trip_fee=0.0010)
+    assert ex_l_drop == []
+    # Rally past min_clear (101.85) locks floor > VWAP and arms trail_stop >= floor!
+    _, ex_l_rally = trk_lm.evaluate_tick(101.85, 101.86, 101.855, cfg_no_rec, is_net_mode=False, round_trip_fee=0.0010)
+    assert ex_l_rally == []
+    assert trk_lm.strategy.group_floor_price > trk_lm.strategy.group_vwap
+    assert trk_lm.long_trail_stop_price >= trk_lm.strategy.group_floor_price
+
+    # Legacy snapshot with group_floor_price=0 and underwater short_trail_stop_price=70.95 is sanitized on restore!
+    bad_snap = trk_lm.export_state()
+    bad_snap["group_floor_price"] = 0.0
+    bad_snap["long_trail_stop_price"] = 100.50
+    bad_snap["short_trail_stop_price"] = 70.95
+    trk_rest = LongShortGridTracker("SOL/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk_rest.restore_state(bad_snap, cfg_no_rec)
+    assert trk_rest.long_trail_stop_price == 0.0
+    assert trk_rest.short_trail_stop_price == 0.0
+
+
+
 
 
 

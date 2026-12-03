@@ -169,7 +169,8 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
 
     def get_cond_sl_exit_reason(self, lv: dict) -> str:
         role = str(lv.get("role") or "")
-        if role in ("BASE", "PYRAMID") and self.group_trail_active:
+        trail_px = self.long_trail_stop_price if self.locked_mode == "LONG" else self.short_trail_stop_price
+        if role in ("BASE", "PYRAMID") and self.group_trail_active and self.group_floor_price > 0 and trail_px > 0:
             return "GRID_TRAIL_TP"
         return "GRID_GLOBAL_SL"
 
@@ -219,8 +220,12 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             )
         trail_note = (
             f"组均价: {self.group_vwap:.{prec}f} | 保底: {self.group_floor_price:.{prec}f}"
-            if self.group_trail_active
-            else f"顶格全平: {self.full_tp_price:.{prec}f}"
+            if (self.group_trail_active and self.group_floor_price > 0)
+            else (
+                f"组均价: {self.group_vwap:.{prec}f} | 移动止盈待破保本位锁定"
+                if self.group_trail_active
+                else f"顶格全平: {self.full_tp_price:.{prec}f}"
+            )
         )
         return (
             f"[多空震荡成交] {self.symbol} [{slot_id}] {side} ({'底仓' if role == 'BASE' else '金字塔'}) "
@@ -351,9 +356,14 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             self.last_regime_reason = f"多空震荡 · {tag}，冷却结束后拉最新价重锚"
         elif self.locked_mode == "LONG":
             if self.group_trail_active:
-                self.last_regime_reason = (
-                    f"多头模式(锁定) · L组移动止盈已激活 (回撤 {self.trail_retracement_pct*100:.2f}% · 均价 {self.group_vwap:g} / 保底 {self.group_floor_price:g})"
-                )
+                if self.group_floor_price > 0:
+                    self.last_regime_reason = (
+                        f"多头模式(锁定) · L组移动止盈已激活 (回撤 {self.trail_retracement_pct*100:.2f}% · 均价 {self.group_vwap:g} / 保底 {self.group_floor_price:g})"
+                    )
+                else:
+                    self.last_regime_reason = (
+                        f"多头模式(锁定) · L组移动止盈待破保本位锁定 (均价 {self.group_vwap:g} · 当前维持全局止损 {self.global_sl_price:g})"
+                    )
             elif self.deep_dip_breakeven_active:
                 buf_str = f"{float(self.breakeven_buffer_pct or DEEP_DIP_BREAKEVEN_MIN_BUFFER_PCT) * 100:.2f}%"
                 self.last_regime_reason = (
@@ -365,9 +375,14 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                 )
         elif self.locked_mode == "SHORT":
             if self.group_trail_active:
-                self.last_regime_reason = (
-                    f"空头模式(锁定) · S组移动止盈已激活 (回撤 {self.trail_retracement_pct*100:.2f}% · 均价 {self.group_vwap:g} / 保底 {self.group_floor_price:g})"
-                )
+                if self.group_floor_price > 0:
+                    self.last_regime_reason = (
+                        f"空头模式(锁定) · S组移动止盈已激活 (回撤 {self.trail_retracement_pct*100:.2f}% · 均价 {self.group_vwap:g} / 保底 {self.group_floor_price:g})"
+                    )
+                else:
+                    self.last_regime_reason = (
+                        f"空头模式(锁定) · S组移动止盈待破保本位锁定 (均价 {self.group_vwap:g} · 当前维持全局止损 {self.global_sl_price:g})"
+                    )
             elif self.deep_dip_breakeven_active:
                 buf_str = f"{float(self.breakeven_buffer_pct or DEEP_DIP_BREAKEVEN_MIN_BUFFER_PCT) * 100:.2f}%"
                 self.last_regime_reason = (
@@ -1029,13 +1044,20 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             slip_buf = min(0.0010, max(0.0005, headroom_pct * 0.35)) if headroom_pct > rt_fee + 0.0006 else 0.0004
             raw_floor = round(vwap * (1.0 + rt_fee + slip_buf), prec)
             self.long_peak_price = max(self.long_peak_price, max_entry, ref_price)
-            # Anti-suicide guard: under inverted/custom weights or L1 trigger, only lock raw_floor once peak
-            # has actually cleared raw_floor with a tiny breathing buffer so trailing never dumps above market!
+            # Anti-suicide guard: under inverted/custom weights, L1 trigger, or tight multi-slot fills,
+            # only lock raw_floor once peak has genuinely cleared raw_floor with a breathing buffer.
             min_clear = raw_floor * (1.0 + min(0.0015, retr * 0.25))
             if self.long_peak_price >= min_clear:
                 self.group_floor_price = max(self.group_floor_price, raw_floor) if self.group_floor_price > 0 else raw_floor
+            # HARD INVARIANT: Never arm a trailing TP stop until group_floor_price (> VWAP) is locked;
+            # otherwise peak*(1-retr) can lie BELOW VWAP/entry, turning trailing TP into a tight losing SL!
+            if self.group_floor_price <= 0:
+                self.long_trail_stop_price = 0.0
+                self._trail_retracement_widened = False
+                self._update_regime_reason()
+                return
             raw_trail = round(self.long_peak_price * (1.0 - retr), prec)
-            cand_trail = max(self.group_floor_price, raw_trail) if self.group_floor_price > 0 else raw_trail
+            cand_trail = max(self.group_floor_price, raw_trail)
             self.long_trail_stop_price = (
                 cand_trail
                 if (self.long_trail_stop_price <= 0 or getattr(self, "_trail_retracement_widened", False))
@@ -1074,8 +1096,15 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             max_clear = raw_floor * max(0.05, 1.0 - min(0.0015, retr * 0.25))
             if 0 < self.short_trough_price <= max_clear:
                 self.group_floor_price = min(self.group_floor_price, raw_floor) if self.group_floor_price > 0 else raw_floor
+            # HARD INVARIANT: Never arm a trailing TP stop until group_floor_price (< VWAP) is locked;
+            # otherwise trough*(1+retr) can lie ABOVE VWAP/entry, turning trailing TP into a tight losing SL!
+            if self.group_floor_price <= 0:
+                self.short_trail_stop_price = 0.0
+                self._trail_retracement_widened = False
+                self._update_regime_reason()
+                return
             raw_trail = round(self.short_trough_price * (1.0 + retr), prec)
-            cand_trail = min(self.group_floor_price, raw_trail) if self.group_floor_price > 0 else raw_trail
+            cand_trail = min(self.group_floor_price, raw_trail)
             self.short_trail_stop_price = (
                 cand_trail
                 if (self.short_trail_stop_price <= 0 or getattr(self, "_trail_retracement_widened", False))
@@ -1591,7 +1620,12 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                     return [], []
 
             # 1d. L-Group Trailing Stop Hit -> close 100% of ALL open LONG slots cleanly so cycle reconciles & cools down
-            if self.group_trail_active and self.long_trail_stop_price > 0 and bid <= self.long_trail_stop_price:
+            if (
+                self.group_trail_active
+                and self.group_floor_price > 0
+                and self.long_trail_stop_price > 0
+                and bid <= self.long_trail_stop_price
+            ):
                 for lv in self.levels.values():
                     if lv["status"] != "OPEN" or lv["side"] != "LONG":
                         continue
@@ -1725,7 +1759,12 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                     return [], []
 
             # 1d. S-Group Trailing Stop Hit -> close 100% of ALL open SHORT slots cleanly
-            if self.group_trail_active and self.short_trail_stop_price > 0 and ask >= self.short_trail_stop_price:
+            if (
+                self.group_trail_active
+                and self.group_floor_price > 0
+                and self.short_trail_stop_price > 0
+                and ask >= self.short_trail_stop_price
+            ):
                 for lv in self.levels.values():
                     if lv["status"] != "OPEN" or lv["side"] != "SHORT":
                         continue
@@ -1854,32 +1893,47 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         # 4. Evaluate Entries
         if self.locked_mode == "NONE":
             # First break of L1 (upward -> LONG mode) or S1 (downward -> SHORT mode) locks direction!
-            # Guard: under CAP_TP, never open initial Q at/above L_N (or QS at/below S_N) even if recentering is disabled.
+            # Anti-chase guard: never chase initial Q/QS more than 0.45*step past L1/S1 (nor past L_N/S_N under CAP_TP).
+            # If exposure queues or flash moves carried price past the chase band while idle, cleanly re-anchor C to mid
+            # (when recentering is enabled) instead of filling Q/QS right on top of L2/S2!
             q_lv = self.levels.get("Q")
             qs_lv = self.levels.get("QS")
             rt_pad = max(float(round_trip_fee) * 2.0, step * 0.25)
-            max_long_entry = (
-                max(
-                    float(q_lv["trigger_price"]) * (1.0 + step * 0.5) if q_lv else 0.0,
-                    round(self.center_price * (1.0 + n * step), prec) * max(0.05, 1.0 - rt_pad),
-                )
-                if (cap_at_max and n >= 2)
-                else float("inf")
+            chase_band = step * 0.45
+            q_trig = float(q_lv["trigger_price"]) if q_lv else 0.0
+            qs_trig = float(qs_lv["trigger_price"]) if qs_lv else 0.0
+            raw_max_long = q_trig * (1.0 + chase_band) if q_trig > 0 else float("inf")
+            if cap_at_max and n >= 2:
+                cap_max_long = round(self.center_price * (1.0 + n * step), prec) * max(0.05, 1.0 - rt_pad)
+                max_long_entry = min(raw_max_long, cap_max_long)
+            else:
+                max_long_entry = raw_max_long
+            raw_min_short = qs_trig * max(0.05, 1.0 - chase_band) if qs_trig > 0 else 0.0
+            if cap_at_max and n >= 2:
+                cap_min_short = round(self.center_price * max(0.05, 1.0 - n * step), prec) * (1.0 + rt_pad)
+                min_short_entry = max(raw_min_short, cap_min_short)
+            else:
+                min_short_entry = raw_min_short
+
+            chased_past_band = (
+                (q_trig > 0 and ask > max_long_entry)
+                or (qs_trig > 0 and bid < min_short_entry)
             )
-            min_short_entry = (
-                min(
-                    float(qs_lv["trigger_price"]) * max(0.05, 1.0 - step * 0.5) if qs_lv else float("inf"),
-                    round(self.center_price * max(0.05, 1.0 - n * step), prec) * (1.0 + rt_pad),
-                )
-                if (cap_at_max and n >= 2)
-                else 0.0
-            )
+            if chased_past_band:
+                if allow_recenter and cfg.grid_recenter_enabled and not self._has_active_slots():
+                    self.center_price = mid
+                    self._build_levels(cfg)
+                    sig_params = self._compute_sig_params(cfg)
+                    self._last_user_sig_params = sig_params
+                    self._last_sig_params = sig_params
+                return entries, exits
+
             if (
                 q_lv
                 and q_lv["status"] == "IDLE"
                 and q_lv.get("armed", True)
                 and now_m >= self._slot_cooldown_until(q_lv)
-                and float(q_lv["trigger_price"]) <= ask < max_long_entry
+                and q_trig <= ask <= max_long_entry
             ):
                 q_lv["status"] = "ENTERING"
                 res_px = round(ask * (1.0 + cfg.slippage_pct), prec)
@@ -1889,7 +1943,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                 and qs_lv["status"] == "IDLE"
                 and qs_lv.get("armed", True)
                 and now_m >= self._slot_cooldown_until(qs_lv)
-                and min_short_entry < bid <= float(qs_lv["trigger_price"])
+                and min_short_entry <= bid <= qs_trig
             ):
                 qs_lv["status"] = "ENTERING"
                 res_px = round(bid * max(0.05, 1.0 - cfg.slippage_pct), prec)
@@ -2068,16 +2122,19 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             # (never tighter than siblings if can_place prevented sibling amend).
             if self.group_trail_active:
                 trail_px = self.long_trail_stop_price if self.locked_mode == "LONG" else self.short_trail_stop_price
-                peer_sls = [
-                    float(s.get("sl_price") or 0.0)
-                    for s in self._group_open_slots()
-                    if s["slot_id"] != slot_id and float(s.get("sl_price") or 0.0) > 0
-                ]
-                cur_lv_sl = float(lv.get("sl_price") or 0.0)
-                if peer_sls and abs(cur_lv_sl - trail_px) > 1e-9:
-                    lv["sl_price"] = min(peer_sls) if self.locked_mode == "LONG" else max(peer_sls)
+                if self.group_floor_price > 0 and trail_px > 0:
+                    peer_sls = [
+                        float(s.get("sl_price") or 0.0)
+                        for s in self._group_open_slots()
+                        if s["slot_id"] != slot_id and float(s.get("sl_price") or 0.0) > 0
+                    ]
+                    cur_lv_sl = float(lv.get("sl_price") or 0.0)
+                    if peer_sls and abs(cur_lv_sl - trail_px) > 1e-9:
+                        lv["sl_price"] = min(peer_sls) if self.locked_mode == "LONG" else max(peer_sls)
+                    else:
+                        lv["sl_price"] = trail_px
                 else:
-                    lv["sl_price"] = trail_px or self.global_sl_price
+                    lv["sl_price"] = self.global_sl_price
             else:
                 lv["sl_price"] = self.global_sl_price
         elif role == "BASE":
@@ -2098,16 +2155,19 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             if self.group_trail_active:
                 self._recompute_group_trailing(cfg, round_trip_fee, ref_price=entry_price)
                 trail_px = self.long_trail_stop_price if self.locked_mode == "LONG" else self.short_trail_stop_price
-                peer_sls = [
-                    float(s.get("sl_price") or 0.0)
-                    for s in self._group_open_slots()
-                    if s["slot_id"] != slot_id and float(s.get("sl_price") or 0.0) > 0
-                ]
-                cur_lv_sl = float(lv.get("sl_price") or 0.0)
-                if peer_sls and abs(cur_lv_sl - trail_px) > 1e-9:
-                    lv["sl_price"] = min(peer_sls) if self.locked_mode == "LONG" else max(peer_sls)
+                if self.group_floor_price > 0 and trail_px > 0:
+                    peer_sls = [
+                        float(s.get("sl_price") or 0.0)
+                        for s in self._group_open_slots()
+                        if s["slot_id"] != slot_id and float(s.get("sl_price") or 0.0) > 0
+                    ]
+                    cur_lv_sl = float(lv.get("sl_price") or 0.0)
+                    if peer_sls and abs(cur_lv_sl - trail_px) > 1e-9:
+                        lv["sl_price"] = min(peer_sls) if self.locked_mode == "LONG" else max(peer_sls)
+                    else:
+                        lv["sl_price"] = trail_px
                 else:
-                    lv["sl_price"] = trail_px or self.global_sl_price
+                    lv["sl_price"] = self.global_sl_price
         elif role == "OSC":
             # Oscillation scalp slot keeps its adjacent grid-line TP (or breakeven cap) and global SL
             lv["sl_price"] = self.global_sl_price
@@ -2434,6 +2494,9 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         self.short_trough_price = float(data.get("short_trough_price") or 0.0)
         self.long_trail_stop_price = float(data.get("long_trail_stop_price") or 0.0)
         self.short_trail_stop_price = float(data.get("short_trail_stop_price") or 0.0)
+        if self.group_floor_price <= 0:
+            self.long_trail_stop_price = 0.0
+            self.short_trail_stop_price = 0.0
         self.cycle_phase = str(data.get("cycle_phase") or "ACTIVE")
         self.needs_flat_reconcile = bool(data.get("needs_flat_reconcile", False))
         self.reconcile_verified = bool(data.get("reconcile_verified", True))
