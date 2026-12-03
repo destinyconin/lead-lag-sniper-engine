@@ -3139,11 +3139,19 @@ class BidirectionalSniperEngine:
                             ("rev_trail_start_level", "追踪触发档"),
                             ("rev_trail_retracement_pct", "追踪回撤"),
                             ("rev_max_level_mode", "顶格模式"),
+                            ("rev_breakeven_start_level", "全局保本启动档"),
                         ):
                             req_v = getattr(req, attr_k, None)
                             if req_v is not None and getattr(new_cfg, attr_k, None) != req_v:
                                 setattr(new_cfg, attr_k, req_v)
-                                fixes.append(f"{lbl_k}→已更新")
+                                if attr_k == "rev_max_level_mode":
+                                    mode_txt = "触及顶格全平(CAP_TP)" if req_v == "CAP_TP" else "顶格不封顶追踪(TRAIL_ONLY)"
+                                    fixes.append(f"{lbl_k}→{mode_txt}")
+                                elif attr_k == "rev_breakeven_start_level":
+                                    be_txt = "关闭" if int(req_v) <= 0 else f"穿过S{int(req_v)}/L{int(req_v)}"
+                                    fixes.append(f"{lbl_k}→{be_txt}")
+                                else:
+                                    fixes.append(f"{lbl_k}→已更新")
                                 changed = True
                     if req.auto_fix_anomalies:
                         eff_rt_fee = maker_rt_fee if (new_cfg.use_post_only_tp and new_cfg.strategy_type != "TREND_GRID") else taker_rt_fee
@@ -3253,6 +3261,8 @@ class BidirectionalSniperEngine:
                     "trend_trailing_mult": new_cfg.trend_trailing_mult,
                     "use_post_only_tp": bool(new_cfg.use_post_only_tp),
                     "sl_trigger_px_type": str(new_cfg.sl_trigger_px_type or "mark"),
+                    "rev_max_level_mode": str(getattr(new_cfg, "rev_max_level_mode", "CAP_TP") or "CAP_TP"),
+                    "rev_breakeven_start_level": int(getattr(new_cfg, "rev_breakeven_start_level", 2) if getattr(new_cfg, "rev_breakeven_start_level", None) is not None else 2),
                     "order_usdt": new_cfg.order_usdt,
                     "thinnest_leg_usdt": thinnest_leg_usdt,
                     "okx_min_notional_usdt": round(min_notional, 2),
@@ -4275,6 +4285,10 @@ class BidirectionalSniperEngine:
                     for s_id, s_lv in tracker.levels.items()
                     if s_id != slot_id and s_lv.get("side") == side and s_lv.get("status") == "OPEN"
                 }
+                live_bbo_post_fill = self.gateway.real_follower_bbo.get(sym)
+                exit_ref_px = 0.0
+                if live_bbo_post_fill and live_bbo_post_fill[0] > 0 and live_bbo_post_fill[1] > 0:
+                    exit_ref_px = float(live_bbo_post_fill[0]) if side == "LONG" else float(live_bbo_post_fill[1])
                 tracker.mark_entry_filled(
                     slot_id=slot_id,
                     entry_price=entry_res.avg_price,
@@ -4283,6 +4297,7 @@ class BidirectionalSniperEngine:
                     ct_val=entry_res.ct_val,
                     cfg=cfg,
                     round_trip_fee=grid_rt_fee,
+                    exit_ref_price=exit_ref_px,
                 )
                 entry_filled_done = True
                 lv = tracker.levels.get(slot_id, {})
@@ -4509,13 +4524,58 @@ class BidirectionalSniperEngine:
 
                 # If SL was already breached at placement time or Kill Switch fired while IOC was in flight -> exit immediately!
                 if sl_breached_on_place and lv.get("status") == "OPEN":
-                    lv["status"] = "EXITING"
-                    self.append_log("CRITICAL", sym, f"[止损已击穿] {sym} [{slot_id}] 挂止损时价格已穿破止损位，立即转入市价紧急止损", mode=exec_mode)
-                    self._spawn_task(
-                        self._run_grid_exit(
-                            cfg, tracker, {**lv, "exit_reason": "GRID_SL_BREACHED", "target_price": entry_res.avg_price}, exec_mode
+                    intended_sl_reason = tracker.get_cond_sl_exit_reason(lv)
+                    if intended_sl_reason == "GRID_TRAIL_TP":
+                        # Trailing TP conditional order rejected by OKX markPx spread gap: verify live BBO first!
+                        cur_bbo = self.gateway.real_follower_bbo.get(sym)
+                        bbo_breached = True
+                        ref_exit_px = entry_res.avg_price
+                        if cur_bbo and cur_bbo[0] > 0 and cur_bbo[1] > 0:
+                            bbo_bid, bbo_ask = float(cur_bbo[0]), float(cur_bbo[1])
+                            sl_chk = float(lv.get("sl_price") or 0.0)
+                            if side == "LONG":
+                                bbo_breached = sl_chk > 0 and bbo_bid <= sl_chk
+                                ref_exit_px = bbo_bid
+                            else:
+                                bbo_breached = sl_chk > 0 and bbo_ask >= sl_chk
+                                ref_exit_px = bbo_ask
+                        if bbo_breached:
+                            lv["status"] = "EXITING"
+                            lv["exiting_is_sl"] = False
+                            self.append_log(
+                                "INFO",
+                                sym,
+                                f"[移动止盈触发] {sym} [{slot_id}] 挂出移动止盈条件单时实时盘口已触及保护位，立即执行组移动止盈全平",
+                                mode=exec_mode,
+                            )
+                            self._spawn_task(
+                                self._run_grid_exit(
+                                    cfg, tracker, {**lv, "exit_reason": "GRID_TRAIL_TP", "target_price": ref_exit_px}, exec_mode
+                                )
+                            )
+                            if tracker.active_grid_mode == "REVERSE_OSCILLATING":
+                                self._spawn_task(
+                                    self._cascade_reverse_grid_group_exit(
+                                        cfg, tracker, side, "GRID_TRAIL_TP", ref_exit_px, exec_mode, delay_sec=0.10
+                                    )
+                                )
+                        else:
+                            lv["sl_needs_amend"] = True
+                            self.append_log(
+                                "WARN",
+                                sym,
+                                f"[移动止盈挂单延后] {sym} [{slot_id}] OKX标记价瞬时偏离导致移动止盈条件单暂拒，实时盘口未击穿，继续由本地移动止盈与全局止损守护",
+                                mode=exec_mode,
+                            )
+                    else:
+                        lv["status"] = "EXITING"
+                        lv["exiting_is_sl"] = True
+                        self.append_log("CRITICAL", sym, f"[止损已击穿] {sym} [{slot_id}] 挂止损时价格已穿破止损位，立即转入市价紧急止损", mode=exec_mode)
+                        self._spawn_task(
+                            self._run_grid_exit(
+                                cfg, tracker, {**lv, "exit_reason": "GRID_SL_BREACHED", "target_price": entry_res.avg_price}, exec_mode
+                            )
                         )
-                    )
                 elif self.risk_config.kill_switch_active and lv.get("status") == "OPEN":
                     lv["status"] = "EXITING"
                     kill_exit = {**lv, "exit_reason": "KILL_SWITCH", "target_price": entry_res.avg_price}

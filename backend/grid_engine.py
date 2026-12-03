@@ -316,16 +316,29 @@ class LongShortGridTracker:
         ct_val: float,
         cfg: SymbolStrategy,
         round_trip_fee: float,
+        exit_ref_price: float = 0.0,
     ):
-        self._strategy.mark_entry_filled(
-            slot_id=slot_id,
-            entry_price=entry_price,
-            filled_qty=filled_qty,
-            contracts=contracts,
-            ct_val=ct_val,
-            cfg=cfg,
-            round_trip_fee=round_trip_fee,
-        )
+        if getattr(self._strategy, "_supports_exit_ref_on_fill", False):
+            self._strategy.mark_entry_filled(
+                slot_id=slot_id,
+                entry_price=entry_price,
+                filled_qty=filled_qty,
+                contracts=contracts,
+                ct_val=ct_val,
+                cfg=cfg,
+                round_trip_fee=round_trip_fee,
+                exit_ref_price=exit_ref_price,
+            )
+        else:
+            self._strategy.mark_entry_filled(
+                slot_id=slot_id,
+                entry_price=entry_price,
+                filled_qty=filled_qty,
+                contracts=contracts,
+                ct_val=ct_val,
+                cfg=cfg,
+                round_trip_fee=round_trip_fee,
+            )
         lv = self._strategy.levels.get(slot_id)
         if lv and lv.get("status") == "OPEN" and not int(lv.get("opened_wall_ms") or 0):
             lv["opened_wall_ms"] = int(time.time() * 1000)

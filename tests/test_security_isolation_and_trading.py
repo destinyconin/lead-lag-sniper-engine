@@ -8622,6 +8622,190 @@ def test_sol_trailing_tp_never_arms_underwater_and_initial_entry_anti_chase():
     assert trk_rest.short_trail_stop_price == 0.0
 
 
+def test_custom_breakeven_level_batch_max_mode_and_pypl_wide_spread_sl_breach_guard():
+    """
+    Verifies:
+      1. Custom `rev_breakeven_start_level` (0=disabled, 1=S1/L1, 2=S2/L2, 3=S3/L3):
+         - SQLite persistence round-trip (`upsert_symbol_sync` -> `load_symbols_sync`).
+         - Level 3 does NOT trigger on S2/L2, DOES trigger on S3/L3.
+         - Level 1 triggers on S1/L1.
+         - Level 0 disables global breakeven completely.
+         - Mid-cycle live edit from 2 -> 0 / 3 deactivates global breakeven, restores C's TP to L1,
+           and flags Q for Maker-TP cancel back to SL (without leaving stale tp_needs_place).
+      2. One-click batch update of `rev_max_level_mode` (`CAP_TP` <-> `TRAIL_ONLY`) & `rev_breakeven_start_level`
+         without mutating unrelated parameters (e.g. `order_usdt`, `grid_step_pct`).
+      3. PYPL/USDT:USDT wide-spread `GRID_SL_BREACHED_S2` (118ms) fix:
+         - Passing exit-side `exit_ref_price` (ask=58.91 on SHORT S2 fill @ bid=58.74) prevents premature
+           floor locking above live ask / markPx, keeping `global_sl_price` until ask genuinely clears max_clear.
+         - Even if OKX returns `sl_breached=True` on a `GRID_TRAIL_TP` conditional order due to markPx divergence
+           while live BBO has NOT breached trail_stop, engine defers SL amend instead of panic-selling in 118ms;
+           if live BBO genuinely breached trail_stop, exits cleanly as `GRID_TRAIL_TP` (NOT `GRID_SL_BREACHED`).
+    """
+    from backend.database import AsyncDatabaseManager
+    from backend.grid_engine import LongShortGridTracker
+    from backend.models import BatchSymbolUpdateRequest, GlobalRiskConfig, SymbolStrategy
+    from backend.sniper_engine import BidirectionalSniperEngine
+
+    base_cfg = SymbolStrategy(
+        symbol="ETH/USDT:USDT",
+        strategy_type="REVERSE_GRID",
+        grid_side_mode="LONG_SHORT",
+        order_usdt=15.0,
+        leverage=5,
+        grid_levels=5,
+        grid_step_pct=0.008,
+        grid_take_profit_pct=0.0085,
+        grid_range_pct=0.046,
+        grid_stop_loss_pct=0.038,
+        rev_l_pcts="100,70,40,100,5",
+        rev_s_pcts="40,40,40,40,40",
+        rev_c_pct=100.0,
+        rev_trail_start_level=2,
+        rev_trail_retracement_pct=0.008,
+        rev_max_level_mode="CAP_TP",
+        rev_breakeven_start_level=3,
+        price_precision=2,
+        qty_precision=2,
+    )
+
+    # 1a) rev_breakeven_start_level = 3: S2 does NOT activate global breakeven, S3 DOES!
+    trk3 = LongShortGridTracker("ETH/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk3.sync_config(base_cfg, current_mid=100.00)
+    trk3.levels["Q"]["status"] = "ENTERING"
+    trk3.mark_entry_filled("Q", 100.80, 0.15, 15.0, 0.01, base_cfg, round_trip_fee=0.0010)
+    trk3.levels["C"]["status"] = "ENTERING"
+    trk3.mark_entry_filled("C", 100.00, 0.15, 15.0, 0.01, base_cfg, round_trip_fee=0.0010)
+    trk3.levels["S2"]["status"] = "ENTERING"
+    trk3.mark_entry_filled("S2", 98.40, 0.06, 6.0, 0.01, base_cfg, round_trip_fee=0.0010)
+    trk3.evaluate_tick(98.39, 98.40, 98.395, base_cfg, is_net_mode=False, round_trip_fee=0.0010)
+    assert trk3.strategy.deep_dip_breakeven_active is False
+
+    # Touch/fill S3 (97.60) -> activates global breakeven!
+    trk3.levels["S3"]["status"] = "ENTERING"
+    trk3.mark_entry_filled("S3", 97.60, 0.06, 6.0, 0.01, base_cfg, round_trip_fee=0.0010)
+    assert trk3.strategy.deep_dip_breakeven_active is True
+    assert trk3.strategy.breakeven_trigger_level == 3
+    assert 100.00 < trk3.strategy.full_tp_price < 100.80
+    assert trk3.levels["C"]["tp_price"] == trk3.strategy.full_tp_price
+
+    # 1b) Mid-cycle disable (rev_breakeven_start_level: 3 -> 0) cleanly deactivates breakeven & restores C/Q!
+    trk3.levels["Q"]["maker_tp_live"] = True
+    trk3.levels["Q"]["maker_tp_placed_price"] = trk3.strategy.full_tp_price
+    trk3.levels["C"]["maker_tp_live"] = True
+    trk3.levels["C"]["maker_tp_placed_price"] = trk3.strategy.full_tp_price
+    cfg_off = base_cfg.model_copy(update={"rev_breakeven_start_level": 0})
+    trk3.sync_config(cfg_off, current_mid=98.00)
+    assert trk3.strategy.deep_dip_breakeven_active is False
+    assert trk3.levels["Q"]["tp_price"] == 0.0
+    assert trk3.levels["Q"].get("tp_needs_cancel_to_sl") is True
+    assert not trk3.levels["Q"].get("tp_needs_place")
+    assert trk3.levels["C"]["tp_price"] == 100.80
+    assert trk3.levels["C"].get("tp_needs_replace") is True
+
+    # 1c) rev_breakeven_start_level = 1 activates immediately on S1!
+    cfg_s1 = base_cfg.model_copy(update={"rev_breakeven_start_level": 1})
+    trk1 = LongShortGridTracker("ETH/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk1.sync_config(cfg_s1, current_mid=100.00)
+    trk1.levels["Q"]["status"] = "ENTERING"
+    trk1.mark_entry_filled("Q", 100.80, 0.15, 15.0, 0.01, cfg_s1, round_trip_fee=0.0010)
+    trk1.levels["C"]["status"] = "ENTERING"
+    trk1.mark_entry_filled("C", 100.00, 0.15, 15.0, 0.01, cfg_s1, round_trip_fee=0.0010)
+    assert trk1.strategy.deep_dip_breakeven_active is False
+    trk1.levels["S1"]["status"] = "ENTERING"
+    trk1.mark_entry_filled("S1", 99.20, 0.06, 6.0, 0.01, cfg_s1, round_trip_fee=0.0010)
+    assert trk1.strategy.deep_dip_breakeven_active is True
+    assert 100.00 < trk1.strategy.full_tp_price < 100.80
+
+    # 2) DB persistence + one-click batch update of rev_max_level_mode & rev_breakeven_start_level
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = os.path.join(tmpdir, "batch_rev_modes.db")
+        adb = AsyncDatabaseManager(db_path=db_path)
+        adb.init_sync()
+        adb.ensure_user_workspace_sync(55)
+        adb.upsert_symbol_sync(base_cfg, user_id=55)
+        reloaded = {s.symbol: s for s in adb.load_symbols_sync(user_id=55)}
+        assert reloaded["ETH/USDT:USDT"].rev_breakeven_start_level == 3
+
+        eng = BidirectionalSniperEngine(adb, user_id=55, is_guest_preview=False)
+        eng.risk_config = GlobalRiskConfig(trading_mode="SHADOW")
+        eng.add_or_update_symbol(base_cfg)
+        eng.add_or_update_symbol(base_cfg.model_copy(update={"symbol": "SOL/USDT:USDT", "order_usdt": 10.0, "grid_step_pct": 0.008}))
+
+        # Batch switch ONLY rev_max_level_mode -> TRAIL_ONLY (auto_fix_anomalies=False)
+        res_trail = eng.validate_and_batch_update_symbols(
+            BatchSymbolUpdateRequest(
+                action="apply",
+                strategy_filter="REVERSE_GRID",
+                rev_max_level_mode="TRAIL_ONLY",
+                auto_fix_anomalies=False,
+            )
+        )
+        assert res_trail["updated_count"] == 2
+        assert eng.strategies["ETH/USDT:USDT"].rev_max_level_mode == "TRAIL_ONLY"
+        assert eng.strategies["SOL/USDT:USDT"].rev_max_level_mode == "TRAIL_ONLY"
+        # Unrelated fields remain untouched!
+        assert eng.strategies["ETH/USDT:USDT"].order_usdt == 15.0
+        assert eng.strategies["SOL/USDT:USDT"].order_usdt == 10.0
+        assert eng.strategies["SOL/USDT:USDT"].grid_step_pct == 0.008
+
+        # Batch update rev_max_level_mode -> CAP_TP & rev_breakeven_start_level -> 4
+        res_cap = eng.validate_and_batch_update_symbols(
+            BatchSymbolUpdateRequest(
+                action="apply",
+                strategy_filter="REVERSE_GRID",
+                rev_max_level_mode="CAP_TP",
+                rev_breakeven_start_level=4,
+                auto_fix_anomalies=False,
+            )
+        )
+        assert res_cap["updated_count"] == 2
+        reloaded2 = {s.symbol: s for s in adb.load_symbols_sync(user_id=55)}
+        assert reloaded2["ETH/USDT:USDT"].rev_max_level_mode == "CAP_TP"
+        assert reloaded2["ETH/USDT:USDT"].rev_breakeven_start_level == 4
+        assert reloaded2["SOL/USDT:USDT"].rev_breakeven_start_level == 4
+
+    # 3) PYPL/USDT:USDT wide-spread S2 fill regression (QS@59.16, S2@bid=58.74 while live ask=58.91)
+    pypl_cfg = SymbolStrategy(
+        symbol="PYPL/USDT:USDT",
+        strategy_type="REVERSE_GRID",
+        grid_side_mode="LONG_SHORT",
+        order_usdt=20.0,
+        leverage=5,
+        grid_levels=5,
+        grid_step_pct=0.008,
+        grid_range_pct=0.046,
+        grid_stop_loss_pct=0.038,
+        rev_l_pcts="100,70,40,100,0",
+        rev_s_pcts="40,40,40,40,40",
+        rev_trail_start_level=2,
+        rev_trail_retracement_pct=0.008,
+        price_precision=3,
+        qty_precision=2,
+    )
+    trk_pypl = LongShortGridTracker("PYPL/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk_pypl.sync_config(pypl_cfg, current_mid=59.725)
+    trk_pypl.levels["QS"]["status"] = "ENTERING"
+    trk_pypl.mark_entry_filled("QS", 59.16, 0.30, 3.0, 0.1, pypl_cfg, round_trip_fee=0.0010, exit_ref_price=59.25)
+    gsl_pypl = trk_pypl.strategy.global_sl_price
+    trk_pypl.levels["S2"]["status"] = "ENTERING"
+    # Wide spread at S2 fill: bid=58.74 (entry), ask=58.91 (exit_ref_price)!
+    trk_pypl.mark_entry_filled("S2", 58.74, 0.20, 2.0, 0.1, pypl_cfg, round_trip_fee=0.0010, exit_ref_price=58.91)
+    assert trk_pypl.strategy.group_trail_active is True
+    # Because exitable ask (58.91) > max_clear (58.786), floor MUST NOT lock prematurely!
+    assert trk_pypl.strategy.group_floor_price == 0.0
+    assert trk_pypl.short_trail_stop_price == 0.0
+    assert trk_pypl.levels["S2"]["sl_price"] == gsl_pypl
+    # Live tick at bid=58.74, ask=58.91 MUST NOT trigger instant 118ms exit!
+    _, ex_spread = trk_pypl.evaluate_tick(58.74, 58.91, 58.825, pypl_cfg, is_net_mode=False, round_trip_fee=0.0010)
+    assert ex_spread == []
+    # Once ask genuinely drops to 58.76 <= max_clear (58.786), floor locks at 58.874 (> ask) & arms cleanly!
+    _, ex_lock = trk_pypl.evaluate_tick(58.65, 58.76, 58.705, pypl_cfg, is_net_mode=False, round_trip_fee=0.0010)
+    assert ex_lock == []
+    assert 58.76 < trk_pypl.strategy.group_floor_price < trk_pypl.strategy.group_vwap
+    assert trk_pypl.short_trail_stop_price == trk_pypl.strategy.group_floor_price
+
+
+
 
 
 

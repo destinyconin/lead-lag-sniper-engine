@@ -184,6 +184,12 @@ class SymbolStrategy(BaseModel):
         default="CAP_TP",
         description="Outermost Ln/Sn behavior: CAP_TP (close 100% at Ln/Sn) or TRAIL_ONLY (uncapped trailing TP)",
     )
+    rev_breakeven_start_level: int = Field(
+        default=2,
+        ge=0,
+        le=30,
+        description="Counter-oscillation level index k (1..N, or 0 = disabled) whose crossing activates deep-dip global breakeven TP",
+    )
     is_running: bool = True
     auto_disabled_reason: Optional[str] = None
 
@@ -227,6 +233,7 @@ class BatchSymbolUpdateRequest(BaseModel):
     rev_trail_start_level: Optional[int] = Field(default=None, ge=0, le=30)
     rev_trail_retracement_pct: Optional[float] = Field(default=None, ge=0.0005, le=0.50, allow_inf_nan=False)
     rev_max_level_mode: Optional[Literal["CAP_TP", "TRAIL_ONLY"]] = None
+    rev_breakeven_start_level: Optional[int] = Field(default=None, ge=0, le=30)
     auto_fix_anomalies: bool = True
 
 

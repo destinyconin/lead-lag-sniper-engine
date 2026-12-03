@@ -768,6 +768,14 @@ const EXIT_BADGE_MAP = {
     text: '网格止损',
     cls: 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30',
   },
+  GRID_SL_BREACHED: {
+    text: '挂止损击穿急平',
+    cls: 'bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/40',
+  },
+  GRID_SL_FAILOVER: {
+    text: '条件止损兜底平仓',
+    cls: 'bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/40',
+  },
   TREND_TRAIL_TP: {
     text: '顺势追踪止盈',
     cls: 'bg-teal-500/15 text-teal-600 dark:text-teal-300 border-teal-500/30',
@@ -968,14 +976,16 @@ export default function App() {
     only_running: false,
     order_usdt_str: '',
     grid_levels_str: '',
-    grid_step_pct_str: '0.60',
-    grid_take_profit_pct_str: '0.65',
+    grid_step_pct_str: '',
+    grid_take_profit_pct_str: '',
     grid_range_pct_str: '',
     grid_stop_loss_pct_str: '',
     trend_dead_zone_mult_str: '',
     trend_trailing_mult_str: '',
     use_post_only_tp_mode: 'keep',
     sl_trigger_px_type_mode: 'keep',
+    rev_max_level_mode_mode: 'keep',
+    rev_breakeven_start_level_mode: 'keep',
     auto_fix_anomalies: true,
     auto_link_batch: true,
   });
@@ -1567,6 +1577,9 @@ export default function App() {
         ? Number(cfg.rev_trail_retracement_pct)
         : 0.008,
       rev_max_level_mode: cfg.rev_max_level_mode === 'TRAIL_ONLY' ? 'TRAIL_ONLY' : 'CAP_TP',
+      rev_breakeven_start_level: Number.isFinite(Number(cfg.rev_breakeven_start_level))
+        ? Math.max(0, Math.min(30, Math.round(Number(cfg.rev_breakeven_start_level))))
+        : 2,
     };
     try {
       const res = await fetch('/api/symbol/update', {
@@ -1712,6 +1725,7 @@ export default function App() {
         rev_trail_start_level: recGrid.rev_trail_start_level ?? 2,
         rev_trail_retracement_pct: recGrid.rev_trail_retracement_pct ?? 0.008,
         rev_max_level_mode: recGrid.rev_max_level_mode || 'CAP_TP',
+        rev_breakeven_start_level: recGrid.rev_breakeven_start_level ?? 2,
         is_running: true,
       };
       const saved = await handleSaveSymbol(
@@ -2065,7 +2079,7 @@ export default function App() {
     return () => clearTimeout(t);
   }, [batchConfirmApply]);
 
-  const handleBatchSymbols = async (action = 'validate') => {
+  const handleBatchSymbols = async (action = 'validate', overridePayload = null) => {
     if (!authToken || !currentUser) {
       openAuthModal('login');
       return;
@@ -2077,14 +2091,24 @@ export default function App() {
     }
     const bFilter = batchForm.strategy_filter || 'ALL_GRID';
     const isTrendOnlyBatch = bFilter === 'TREND_GRID';
+    const isReverseOnlyBatch = bFilter === 'REVERSE_GRID';
     const isOscOnlyBatch = bFilter === 'LONG_SHORT_GRID' || bFilter === 'REVERSE_GRID';
-    const payload = {
-      action,
-      strategy_filter: bFilter,
-      only_running: Boolean(batchForm.only_running),
-      auto_fix_anomalies: Boolean(batchForm.auto_fix_anomalies),
-    };
-    if (action === 'apply') {
+    const showRevBatchFields = bFilter === 'ALL_GRID' || bFilter === 'REVERSE_GRID';
+    const payload = overridePayload
+      ? {
+          action,
+          strategy_filter: 'REVERSE_GRID',
+          only_running: Boolean(batchForm.only_running),
+          auto_fix_anomalies: false,
+          ...overridePayload,
+        }
+      : {
+          action,
+          strategy_filter: bFilter,
+          only_running: Boolean(batchForm.only_running),
+          auto_fix_anomalies: Boolean(batchForm.auto_fix_anomalies),
+        };
+    if (action === 'apply' && !overridePayload) {
       const ordU = Number(batchForm.order_usdt_str);
       if (batchForm.order_usdt_str !== '' && Number.isFinite(ordU) && ordU >= 5) {
         payload.order_usdt = Number(ordU.toFixed(2));
@@ -2097,7 +2121,7 @@ export default function App() {
       if (batchForm.grid_step_pct_str !== '' && Number.isFinite(stepPct) && stepPct > 0) {
         payload.grid_step_pct = Number((stepPct / 100).toFixed(6));
       }
-      if (!isTrendOnlyBatch) {
+      if (!isTrendOnlyBatch && !isReverseOnlyBatch) {
         const tpPct = Number(batchForm.grid_take_profit_pct_str);
         if (batchForm.grid_take_profit_pct_str !== '' && Number.isFinite(tpPct) && tpPct > 0) {
           payload.grid_take_profit_pct = Number((tpPct / 100).toFixed(6));
@@ -2130,6 +2154,17 @@ export default function App() {
       }
       if (batchForm.sl_trigger_px_type_mode === 'mark' || batchForm.sl_trigger_px_type_mode === 'last') {
         payload.sl_trigger_px_type = batchForm.sl_trigger_px_type_mode;
+      }
+      if (showRevBatchFields) {
+        if (batchForm.rev_max_level_mode_mode === 'CAP_TP' || batchForm.rev_max_level_mode_mode === 'TRAIL_ONLY') {
+          payload.rev_max_level_mode = batchForm.rev_max_level_mode_mode;
+        }
+        if (batchForm.rev_breakeven_start_level_mode !== 'keep') {
+          const beVal = Math.round(Number(batchForm.rev_breakeven_start_level_mode));
+          if (Number.isFinite(beVal) && beVal >= 0 && beVal <= 30) {
+            payload.rev_breakeven_start_level = beVal;
+          }
+        }
       }
     }
     setBatchLoading(true);
@@ -2311,6 +2346,7 @@ export default function App() {
       { key: 'rev_trail_start_level', label: '移动止盈起算档', kind: 'num', def: 2 },
       { key: 'rev_trail_retracement_pct', label: '移动止盈回撤', kind: 'num', def: 0.008 },
       { key: 'rev_max_level_mode', label: '最末档止盈模式', kind: 'str', def: 'CAP_TP' },
+      { key: 'rev_breakeven_start_level', label: '全局保本启动档位', kind: 'num', def: 2 },
       { key: 'trend_dead_zone_mult', label: '顺势死区倍数', kind: 'num', def: 1.25 },
       { key: 'trend_trailing_mult', label: '顺势回撤倍数', kind: 'num', def: 1.25 },
       { key: 'bbw_timeframe', label: 'BBW周期', kind: 'str', def: '15m' },
@@ -4926,9 +4962,10 @@ export default function App() {
 
               {(() => {
                 const bFilter = batchForm.strategy_filter || 'ALL_GRID';
-                const showBatchFixedTp = bFilter !== 'TREND_GRID';
+                const showBatchFixedTp = bFilter !== 'TREND_GRID' && bFilter !== 'REVERSE_GRID';
                 const showBatchTrendTrail = bFilter === 'ALL_GRID' || bFilter === 'TREND_GRID' || bFilter === 'ADAPTIVE_GRID';
                 const showBatchMakerPo = bFilter !== 'TREND_GRID';
+                const showBatchRevControls = bFilter === 'ALL_GRID' || bFilter === 'REVERSE_GRID';
                 return (
                   <>
                     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 items-end">
@@ -5095,7 +5132,77 @@ export default function App() {
                           <option value="last">最新价 Last</option>
                         </select>
                       </div>
+                      {showBatchRevControls && (
+                        <>
+                          <div className="min-w-0">
+                            <label className="block text-[11px] font-semibold text-dim mb-1">
+                              顶格 L5 / S5 止盈模式 (多空震荡)
+                            </label>
+                            <select
+                              value={batchForm.rev_max_level_mode_mode}
+                              onChange={(e) =>
+                                setBatchForm((prev) => ({ ...prev, rev_max_level_mode_mode: e.target.value }))
+                              }
+                              className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-semibold text-main outline-none"
+                            >
+                              <option value="keep">保持原状</option>
+                              <option value="CAP_TP">触及顶格 Ln/Sn 立即全平</option>
+                              <option value="TRAIL_ONLY">突破顶格不封顶·移动追踪</option>
+                            </select>
+                          </div>
+                          <div className="min-w-0">
+                            <label className="block text-[11px] font-semibold text-dim mb-1">
+                              全局保本启动档位 (多空震荡)
+                            </label>
+                            <select
+                              value={batchForm.rev_breakeven_start_level_mode}
+                              onChange={(e) =>
+                                setBatchForm((prev) => ({ ...prev, rev_breakeven_start_level_mode: e.target.value }))
+                              }
+                              className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-semibold text-main outline-none"
+                            >
+                              <option value="keep">保持原状</option>
+                              <option value="0">关闭全局保本止盈</option>
+                              <option value="1">穿过 S1 / L1 启动</option>
+                              <option value="2">穿过 S2 / L2 启动 (默认)</option>
+                              <option value="3">穿过 S3 / L3 启动</option>
+                              <option value="4">穿过 S4 / L4 启动</option>
+                              <option value="5">穿过 S5 / L5 启动</option>
+                            </select>
+                          </div>
+                        </>
+                      )}
                     </div>
+
+                    {showBatchRevControls && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-teal-500/[0.06] border border-teal-500/20 text-xs">
+                        <div className="flex items-center gap-1.5 text-main font-semibold">
+                          <Zap className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" strokeWidth={2} />
+                          <span>一键批量修改顶格 L5 / S5 止盈模式</span>
+                          <span className="text-[11px] font-normal text-dim hidden sm:inline">
+                            （仅修改多空震荡标的的顶格止盈模式，不改动其他参数{batchForm.only_running ? ' · 仅运行中' : ' · 全部多空震荡'}）
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={batchLoading}
+                            onClick={() => handleBatchSymbols('apply', { rev_max_level_mode: 'CAP_TP' })}
+                            className="btn-soft-pill px-3 py-1 text-[11px] font-semibold text-teal-700 dark:text-teal-300 disabled:opacity-50"
+                          >
+                            一键设为「触及顶格全平」
+                          </button>
+                          <button
+                            type="button"
+                            disabled={batchLoading}
+                            onClick={() => handleBatchSymbols('apply', { rev_max_level_mode: 'TRAIL_ONLY' })}
+                            className="btn-soft-pill px-3 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 disabled:opacity-50"
+                          >
+                            一键设为「顶格不封顶追踪」
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     <div className="flex flex-wrap items-center gap-4 pt-0.5">
                       <label className="flex items-center gap-2 text-xs text-sub cursor-pointer select-none">
@@ -6307,6 +6414,12 @@ export default function App() {
                           const effTrig = rawTrigVal <= 0 || rawTrigVal > revN ? revN : Math.round(rawTrigVal);
                           const effMaxMode =
                             effTrig >= revN ? 'TRAIL_ONLY' : currentStrategy.rev_max_level_mode || 'CAP_TP';
+                          const rawBeVal =
+                            currentStrategy.rev_breakeven_start_level === undefined ||
+                            currentStrategy.rev_breakeven_start_level === null
+                              ? 2
+                              : Number(currentStrategy.rev_breakeven_start_level);
+                          const effBeLvl = rawBeVal <= 0 ? 0 : Math.min(revN, Math.round(rawBeVal));
 
                           const updateLevelPctAt = (fieldKey, curArr, idx, nextNum, minZeroIdx = 0) => {
                             const updated = [...curArr];
@@ -6325,17 +6438,17 @@ export default function App() {
                                   <div className="font-bold text-main flex items-center gap-1.5">
                                     <Sliders className="w-3.5 h-3.5 shrink-0 text-teal-600 dark:text-teal-400" strokeWidth={1.75} />
                                     <span>
-                                      多空震荡网格自定义参数（L1~L{revN} 与 S1~S{revN} 百分比 · 穿过启动移动止盈 · 止盈/止损冷却）
+                                      多空震荡网格自定义参数（L1~L{revN} 与 S1~S{revN} 百分比 · 移动止盈 / 全局保本启动档 · 止盈/止损冷却）
                                     </span>
                                   </div>
                                   <div className="text-[11px] text-dim mt-0.5">
-                                    做多与做空模式完全镜像：先破 L1 锁多（或先破 S1 锁空）；支持自定义每一档仓位比例、穿过指定档位（如 L{revN}/S{revN} 或 L2/S2）启动移动止盈及周期结束冷却时间
+                                    做多与做空模式完全镜像：先破 L1 锁多（或先破 S1 锁空）；支持自定义每一档仓位比例、穿过指定档位启动移动止盈与全局保本止盈，以及周期结束冷却时间
                                   </div>
                                 </div>
                               </div>
 
-                              {/* Row 1: Trailing Start Level, Max-Level Mode, Center C%, Cooldowns */}
-                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+                              {/* Row 1 & 2: Trailing Start Level, Max-Level Mode, Breakeven Start Level, Center C%, Cooldowns */}
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                                 <div>
                                   <label className="font-bold text-main block mb-1.5">
                                     穿过哪一档启动移动止盈
@@ -6393,6 +6506,43 @@ export default function App() {
                                     {effMaxMode === 'TRAIL_ONLY'
                                       ? `L1~L${revN} 均可建仓，利润上不封顶，回撤 ${((currentStrategy.rev_trail_retracement_pct ?? 0.008) * 100).toFixed(2)}% 全平`
                                       : `L2~L${Math.max(2, revN - 1)} 建仓，涨到 L${revN} 直接止盈清仓`}
+                                  </div>
+                                </div>
+
+                                <div>
+                                  <label className="font-bold text-main block mb-1.5">
+                                    穿过哪一档启动全局保本止盈
+                                  </label>
+                                  <select
+                                    value={effBeLvl}
+                                    onChange={(e) =>
+                                      updateCurrentStrategyField({
+                                        rev_breakeven_start_level: Math.max(0, Math.min(30, Number(e.target.value) || 0)),
+                                      })
+                                    }
+                                    className="input-field font-semibold"
+                                  >
+                                    <option value={0}>关闭全局保本止盈（仅按各震荡档逐格止盈）</option>
+                                    {Array.from({ length: revN }, (_, i) => i + 1).map((k) => (
+                                      <option key={k} value={k}>
+                                        穿过第 {k} 档 (做多 S{k} / 做空 L{k}) 启动全局保本{k === 2 ? ' (默认)' : ''}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <div className="text-[10px] text-dim mt-1">
+                                    {effBeLvl > 0 ? (
+                                      <>
+                                        当前生效：做多跌穿{' '}
+                                        <span className="font-mono font-bold text-main">
+                                          S{effBeLvl} (-{(effBeLvl * (currentStrategy.grid_step_pct ?? 0.008) * 100).toFixed(2)}%)
+                                        </span>{' '}
+                                        / 做空涨穿{' '}
+                                        <span className="font-mono font-bold text-main">L{effBeLvl}</span>{' '}
+                                        即切入持仓均价保本全平
+                                      </>
+                                    ) : (
+                                      '已关闭全局保本：逆向深跌/深涨仅维持各震荡格逐格止盈，不提前保本清仓底仓'
+                                    )}
                                   </div>
                                 </div>
 

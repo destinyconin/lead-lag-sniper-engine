@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS symbol_configs (
     rev_trail_start_level INTEGER DEFAULT 2,
     rev_trail_retracement_pct DECIMAL(8, 6) DEFAULT 0.0080,
     rev_max_level_mode VARCHAR(16) DEFAULT 'CAP_TP',
+    rev_breakeven_start_level INTEGER DEFAULT 2,
     is_running BOOLEAN DEFAULT 1,
     auto_disabled_reason TEXT DEFAULT NULL,
     UNIQUE(user_id, symbol)
@@ -411,6 +412,7 @@ class AsyncDatabaseManager:
             ("rev_trail_start_level", "ALTER TABLE symbol_configs ADD COLUMN rev_trail_start_level INTEGER DEFAULT 2"),
             ("rev_trail_retracement_pct", "ALTER TABLE symbol_configs ADD COLUMN rev_trail_retracement_pct DECIMAL(8, 6) DEFAULT 0.0080"),
             ("rev_max_level_mode", "ALTER TABLE symbol_configs ADD COLUMN rev_max_level_mode VARCHAR(16) DEFAULT 'CAP_TP'"),
+            ("rev_breakeven_start_level", "ALTER TABLE symbol_configs ADD COLUMN rev_breakeven_start_level INTEGER DEFAULT 2"),
         ]
         for col, ddl in additions:
             if col not in existing:
@@ -816,6 +818,7 @@ class AsyncDatabaseManager:
                     ("rev_sl_cooldown_min", 120.0),
                     ("rev_trail_start_level", 2),
                     ("rev_trail_retracement_pct", 0.0080),
+                    ("rev_breakeven_start_level", 2),
                 ):
                     if d.get(k) is None:
                         d[k] = dv
@@ -842,8 +845,8 @@ class AsyncDatabaseManager:
                     trend_pyramid_decay, trend_use_bb_breakout, bbw_timeframe,
                     bbw_squeeze_percentile, rev_l_pcts, rev_s_pcts, rev_c_pct,
                     rev_tp_cooldown_min, rev_sl_cooldown_min, rev_trail_start_level,
-                    rev_trail_retracement_pct, rev_max_level_mode, is_running, auto_disabled_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    rev_trail_retracement_pct, rev_max_level_mode, rev_breakeven_start_level, is_running, auto_disabled_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id, symbol) DO UPDATE SET
                     exchange_id=excluded.exchange_id,
                     strategy_type=excluded.strategy_type,
@@ -893,6 +896,7 @@ class AsyncDatabaseManager:
                     rev_trail_start_level=excluded.rev_trail_start_level,
                     rev_trail_retracement_pct=excluded.rev_trail_retracement_pct,
                     rev_max_level_mode=excluded.rev_max_level_mode,
+                    rev_breakeven_start_level=excluded.rev_breakeven_start_level,
                     is_running=excluded.is_running,
                     auto_disabled_reason=excluded.auto_disabled_reason
                 """,
@@ -947,6 +951,7 @@ class AsyncDatabaseManager:
                     int(getattr(cfg, "rev_trail_start_level", 2)),
                     float(getattr(cfg, "rev_trail_retracement_pct", 0.0080)),
                     str(getattr(cfg, "rev_max_level_mode", "CAP_TP") or "CAP_TP"),
+                    int(getattr(cfg, "rev_breakeven_start_level", 2) if getattr(cfg, "rev_breakeven_start_level", None) is not None else 2),
                     1 if cfg.is_running else 0,
                     cfg.auto_disabled_reason,
                 ),

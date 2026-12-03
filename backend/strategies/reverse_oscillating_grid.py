@@ -122,12 +122,14 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
     strategy_type = "REVERSE_GRID"
     default_grid_mode = "REVERSE_OSCILLATING"
     default_regime_reason = "多空震荡（待锁定方向 · 涨破L1做多 / 跌破S1做空）"
+    _supports_exit_ref_on_fill = True
 
     def __init__(self, symbol: str):
         super().__init__(symbol)
         self.locked_mode: str = "NONE"  # "NONE" | "LONG" | "SHORT"
         self.group_trail_active: bool = False
         self.deep_dip_breakeven_active: bool = False
+        self.breakeven_trigger_level: int = DEEP_DIP_BREAKEVEN_LEVEL
         self.breakeven_tp_price: float = 0.0
         self._last_round_trip_fee: float = 0.0010
         self.breakeven_buffer_pct: float = DEEP_DIP_BREAKEVEN_MIN_BUFFER_PCT
@@ -152,6 +154,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         self._last_use_post_only_tp: bool = True
         self._last_step_pct: float = 0.0080
         self._last_trail_retracement_pct: float = 0.0080
+        self._last_breakeven_trigger_level: int = DEEP_DIP_BREAKEVEN_LEVEL
         self._trail_retracement_changed: bool = False
 
     # ---------------- Strategy capability & formatting hooks ----------------
@@ -259,6 +262,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         self.locked_mode = "NONE"
         self.group_trail_active = False
         self.deep_dip_breakeven_active = False
+        self.breakeven_trigger_level = DEEP_DIP_BREAKEVEN_LEVEL
         self.breakeven_tp_price = 0.0
         self.group_vwap = 0.0
         self.group_floor_price = 0.0
@@ -300,6 +304,15 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             return False
         return True
 
+    @staticmethod
+    def _effective_breakeven_trigger_level(cfg: SymbolStrategy) -> int:
+        n = max(1, int(cfg.grid_levels))
+        raw_val = getattr(cfg, "rev_breakeven_start_level", None)
+        raw_k = int(raw_val if raw_val is not None else DEEP_DIP_BREAKEVEN_LEVEL)
+        if raw_k <= 0:
+            return 0
+        return min(raw_k, n)
+
     def _sync_cfg_scalars(self, cfg: SymbolStrategy):
         self._last_cfg = cfg
         tp_min = max(0.0, float(getattr(cfg, "rev_tp_cooldown_min", 30.0) if getattr(cfg, "rev_tp_cooldown_min", None) is not None else 30.0))
@@ -307,6 +320,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         self._tp_cooldown_ms = tp_min * 60_000.0
         self._sl_cooldown_ms = sl_min * 60_000.0
         self.trail_trigger_level = self._effective_trail_trigger_level(cfg)
+        self.breakeven_trigger_level = self._effective_breakeven_trigger_level(cfg)
         self.max_level_mode = "CAP_TP" if self._effective_cap_at_max(cfg) else "TRAIL_ONLY"
         self.trail_retracement_pct = self._trail_retracement(cfg)
 
@@ -340,6 +354,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             int(getattr(cfg, "rev_trail_start_level", 2)),
             round(float(getattr(cfg, "rev_trail_retracement_pct", 0.0080)), 6),
             str(getattr(cfg, "rev_max_level_mode", "CAP_TP") or "CAP_TP"),
+            int(getattr(cfg, "rev_breakeven_start_level", DEEP_DIP_BREAKEVEN_LEVEL) if getattr(cfg, "rev_breakeven_start_level", None) is not None else DEEP_DIP_BREAKEVEN_LEVEL),
             bool(getattr(cfg, "use_post_only_tp", True)),
         )
 
@@ -366,8 +381,9 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                     )
             elif self.deep_dip_breakeven_active:
                 buf_str = f"{float(self.breakeven_buffer_pct or DEEP_DIP_BREAKEVEN_MIN_BUFFER_PCT) * 100:.2f}%"
+                be_tag = f"S{self.breakeven_trigger_level}" if self.breakeven_trigger_level > 0 else "深跌档"
                 self.last_regime_reason = (
-                    f"多头模式(锁定) · 已触及S2激活全局保本 · 回升至 {self.full_tp_price:g} (持仓均价+{buf_str}) 全平止盈，下方震荡照常高抛低吸"
+                    f"多头模式(锁定) · 已触及{be_tag}激活全局保本 · 回升至 {self.full_tp_price:g} (持仓均价+{buf_str}) 全平止盈，下方震荡照常高抛低吸"
                 )
             else:
                 self.last_regime_reason = (
@@ -385,8 +401,9 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                     )
             elif self.deep_dip_breakeven_active:
                 buf_str = f"{float(self.breakeven_buffer_pct or DEEP_DIP_BREAKEVEN_MIN_BUFFER_PCT) * 100:.2f}%"
+                be_tag = f"L{self.breakeven_trigger_level}" if self.breakeven_trigger_level > 0 else "深涨档"
                 self.last_regime_reason = (
-                    f"空头模式(锁定) · 已触及L2激活全局保本 · 回落至 {self.full_tp_price:g} (持仓均价-{buf_str}) 全平止盈，上方震荡照常高空低平"
+                    f"空头模式(锁定) · 已触及{be_tag}激活全局保本 · 回落至 {self.full_tp_price:g} (持仓均价-{buf_str}) 全平止盈，上方震荡照常高空低平"
                 )
             else:
                 self.last_regime_reason = (
@@ -972,7 +989,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                     lv["maker_tp_touched_mono"] = 0.0
 
     def _activate_deep_dip_breakeven(self, cfg: SymbolStrategy, round_trip_fee: Optional[float] = None):
-        """Latches deep-dip global breakeven mode when price reaches S2 (LONG) or L2 (SHORT) and syncs Maker TPs."""
+        """Latches deep-dip global breakeven mode when price reaches configured S_k (LONG) or L_k (SHORT) and syncs Maker TPs."""
         if self.deep_dip_breakeven_active or self.group_trail_active or self.locked_mode not in ("LONG", "SHORT"):
             return
         self.deep_dip_breakeven_active = True
@@ -980,16 +997,43 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         self._sync_breakeven_slot_tps(cfg)
         prec = self._calc_prec(cfg)
         buf_str = f"{self.breakeven_buffer_pct * 100:.2f}%"
+        be_lvl = self.breakeven_trigger_level or DEEP_DIP_BREAKEVEN_LEVEL
         if self.locked_mode == "LONG":
             self._pending_regime_log = (
-                f"[多空震荡全局保本激活] {self.symbol} 多头模式触及S2，已激活全局保本止盈目标 → "
+                f"[多空震荡全局保本激活] {self.symbol} 多头模式触及S{be_lvl}，已激活全局保本止盈目标 → "
                 f"{self.full_tp_price:.{prec}f} (在途持仓均价+{buf_str})，下方震荡槽逐格平仓后回升至综合成本线即全平冷却"
             )
         else:
             self._pending_regime_log = (
-                f"[多空震荡全局保本激活] {self.symbol} 空头模式触及L2，已激活全局保本止盈目标 → "
+                f"[多空震荡全局保本激活] {self.symbol} 空头模式触及L{be_lvl}，已激活全局保本止盈目标 → "
                 f"{self.full_tp_price:.{prec}f} (在途持仓均价-{buf_str})，上方震荡槽逐格平仓后回落至综合成本线即全平冷却"
             )
+        self._update_regime_reason()
+
+    def _deactivate_deep_dip_breakeven(self, cfg: SymbolStrategy):
+        """Reverts global breakeven TP back to normal step-by-step oscillation TPs and base-slot global SL."""
+        if not self.deep_dip_breakeven_active:
+            return
+        self.deep_dip_breakeven_active = False
+        self.breakeven_tp_price = 0.0
+        for lv in self.levels.values():
+            if lv.get("side") != self.locked_mode or lv.get("legacy_closing_only"):
+                continue
+            role = str(lv.get("role") or "")
+            if role == "BASE":
+                lv["tp_price"] = 0.0
+                lv.pop("tp_needs_place", None)
+                lv.pop("tp_needs_replace", None)
+                if lv.get("status") == "OPEN" and lv.get("maker_tp_live"):
+                    lv["tp_needs_cancel_to_sl"] = True
+            elif role == "OSC":
+                base_tp = float(lv.get("base_tp_price") or lv.get("tp_price") or 0.0)
+                if base_tp > 0:
+                    prev_tp = float(lv.get("maker_tp_placed_price") or lv.get("tp_price") or 0.0)
+                    lv["tp_price"] = base_tp
+                    if lv.get("status") == "OPEN" and lv.get("maker_tp_live") and abs(prev_tp - base_tp) > 1e-9:
+                        lv["tp_needs_replace"] = True
+        self.full_tp_price = self._calc_effective_full_tp_price(cfg, self._last_round_trip_fee)
         self._update_regime_reason()
 
     def _group_open_slots(self) -> List[dict]:
@@ -1043,7 +1087,10 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             headroom_pct = max(0.0, (max_entry - vwap) / max(1e-12, vwap))
             slip_buf = min(0.0010, max(0.0005, headroom_pct * 0.35)) if headroom_pct > rt_fee + 0.0006 else 0.0004
             raw_floor = round(vwap * (1.0 + rt_fee + slip_buf), prec)
-            self.long_peak_price = max(self.long_peak_price, max_entry, ref_price)
+            # Use exitable market price (bid via ref_price) when available so wide-spread ask fills
+            # (e.g. stock perps) never prematurely lock floor above the live bid & trigger instant SL breach!
+            peak_ref = ref_price if ref_price > 0 else max_entry
+            self.long_peak_price = max(self.long_peak_price, peak_ref)
             # Anti-suicide guard: under inverted/custom weights, L1 trigger, or tight multi-slot fills,
             # only lock raw_floor once peak has genuinely cleared raw_floor with a breathing buffer.
             min_clear = raw_floor * (1.0 + min(0.0015, retr * 0.25))
@@ -1091,7 +1138,10 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             headroom_pct = max(0.0, (vwap - min_entry) / max(1e-12, vwap))
             slip_buf = min(0.0010, max(0.0005, headroom_pct * 0.35)) if headroom_pct > rt_fee + 0.0006 else 0.0004
             raw_floor = round(vwap * max(0.05, 1.0 - rt_fee - slip_buf), prec)
-            trough_cands = [p for p in (self.short_trough_price, min_entry, ref_price) if p > 0]
+            # Use exitable market price (ask via ref_price) when available so wide-spread bid fills
+            # (e.g. PYPL/NET stock perps) never prematurely lock floor below live ask & trigger 118ms breach!
+            trough_ref = ref_price if ref_price > 0 else min_entry
+            trough_cands = [p for p in (self.short_trough_price, trough_ref) if p > 0]
             self.short_trough_price = min(trough_cands) if trough_cands else 0.0
             max_clear = raw_floor * max(0.05, 1.0 - min(0.0015, retr * 0.25))
             if 0 < self.short_trough_price <= max_clear:
@@ -1240,6 +1290,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             self._last_use_post_only_tp = cur_po_tp
             self._last_step_pct = cur_step
             self._last_trail_retracement_pct = cur_retr
+            self._last_breakeven_trigger_level = self.breakeven_trigger_level
             self._last_user_sig_params = sig_params
             self._last_sig_params = sig_params
             return
@@ -1258,6 +1309,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             self._last_use_post_only_tp = cur_po_tp
             self._last_step_pct = cur_step
             self._last_trail_retracement_pct = cur_retr
+            self._last_breakeven_trigger_level = self.breakeven_trigger_level
             self._last_user_sig_params = sig_params
             self._last_sig_params = sig_params
             self.clear_cooldowns()
@@ -1276,6 +1328,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             self._last_use_post_only_tp = cur_po_tp
             self._last_step_pct = cur_step
             self._last_trail_retracement_pct = cur_retr
+            self._last_breakeven_trigger_level = self.breakeven_trigger_level
             self._last_user_sig_params = sig_params
             self._last_sig_params = sig_params
             self._update_regime_reason()
@@ -1284,12 +1337,27 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                 sl_trig_changed = bool(self._last_sl_trigger_px_type and cur_sl_trig != self._last_sl_trigger_px_type)
                 step_changed = abs(cur_step - float(self._last_step_pct or 0.0)) > 1e-9
                 po_tp_changed = (cur_po_tp != bool(self._last_use_post_only_tp))
+                be_lvl = self.breakeven_trigger_level
+                be_lvl_changed = (be_lvl != self._last_breakeven_trigger_level)
                 if self.group_trail_active and abs(cur_retr - float(self._last_trail_retracement_pct or 0.0)) > 1e-7:
                     if cur_retr > float(self._last_trail_retracement_pct or 0.0) + 1e-7:
                         self._trail_retracement_widened = True
                     self._trail_retracement_changed = True
                 # Refresh still-IDLE slots with new sizing/step/levels/mode while keeping all OPEN slots intact
                 self._refresh_idle_levels_in_locked_mode(cfg, step_changed=step_changed)
+                if not self.group_trail_active:
+                    has_open_osc_at_or_beyond_be = be_lvl > 0 and any(
+                        lv.get("status") == "OPEN"
+                        and lv.get("role") == "OSC"
+                        and int(lv.get("level_idx") or 0) >= be_lvl
+                        for lv in self.levels.values()
+                    )
+                    if self.deep_dip_breakeven_active and (
+                        be_lvl <= 0 or (be_lvl_changed and not has_open_osc_at_or_beyond_be)
+                    ):
+                        self._deactivate_deep_dip_breakeven(cfg)
+                    elif not self.deep_dip_breakeven_active and has_open_osc_at_or_beyond_be:
+                        self._activate_deep_dip_breakeven(cfg, self._last_round_trip_fee)
                 if sl_trig_changed:
                     for lv in self.levels.values():
                         if lv.get("status") == "OPEN" and lv.get("cond_sl_live"):
@@ -1313,6 +1381,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                 self._last_use_post_only_tp = cur_po_tp
                 self._last_step_pct = cur_step
                 self._last_trail_retracement_pct = cur_retr
+                self._last_breakeven_trigger_level = be_lvl
                 self._last_user_sig_params = sig_params
                 self._last_sig_params = sig_params
             else:
@@ -1405,15 +1474,17 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         # Keep global_sl_price, trail_trigger_price & full_tp_price responsive to live user parameter edits
         if self.locked_mode == "LONG":
             s_n = round(self.center_price * max(0.05, 1.0 - n * step), prec)
+            be_lvl = self.breakeven_trigger_level
             if (
-                not self.deep_dip_breakeven_active
+                be_lvl > 0
+                and not self.deep_dip_breakeven_active
                 and not self.group_trail_active
                 and self.cycle_phase == "ACTIVE"
                 and self._has_active_slots()
-                and n >= DEEP_DIP_BREAKEVEN_LEVEL
+                and n >= be_lvl
             ):
-                s2_px = round(self.center_price * max(0.05, 1.0 - DEEP_DIP_BREAKEVEN_LEVEL * step), prec)
-                if s2_px > 0 and ask <= s2_px:
+                be_trig_px = round(self.center_price * max(0.05, 1.0 - be_lvl * step), prec)
+                if be_trig_px > 0 and ask <= be_trig_px:
                     self._activate_deep_dip_breakeven(cfg, round_trip_fee)
             self.full_tp_price = self._calc_effective_full_tp_price(cfg, round_trip_fee)
             if self.deep_dip_breakeven_active and self.full_tp_price > 0:
@@ -1453,15 +1524,17 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                         lv["sl_needs_amend"] = True
         elif self.locked_mode == "SHORT":
             l_n = round(self.center_price * (1.0 + n * step), prec)
+            be_lvl = self.breakeven_trigger_level
             if (
-                not self.deep_dip_breakeven_active
+                be_lvl > 0
+                and not self.deep_dip_breakeven_active
                 and not self.group_trail_active
                 and self.cycle_phase == "ACTIVE"
                 and self._has_active_slots()
-                and n >= DEEP_DIP_BREAKEVEN_LEVEL
+                and n >= be_lvl
             ):
-                l2_px = round(self.center_price * (1.0 + DEEP_DIP_BREAKEVEN_LEVEL * step), prec)
-                if l2_px > 0 and bid >= l2_px:
+                be_trig_px = round(self.center_price * (1.0 + be_lvl * step), prec)
+                if be_trig_px > 0 and bid >= be_trig_px:
                     self._activate_deep_dip_breakeven(cfg, round_trip_fee)
             self.full_tp_price = self._calc_effective_full_tp_price(cfg, round_trip_fee)
             if self.deep_dip_breakeven_active and self.full_tp_price > 0:
@@ -2060,6 +2133,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         ct_val: float,
         cfg: SymbolStrategy,
         round_trip_fee: float,
+        exit_ref_price: float = 0.0,
     ):
         lv = self.levels.get(slot_id)
         if not lv:
@@ -2067,6 +2141,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         now_m = mono_ms()
         if round_trip_fee > 0:
             self._last_round_trip_fee = float(round_trip_fee)
+        trail_ref_px = float(exit_ref_price) if float(exit_ref_price or 0.0) > 0 else float(entry_price)
         lv["status"] = "OPEN"
         lv["armed"] = False
         lv["entry_price"] = entry_price
@@ -2085,12 +2160,12 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             if self.trail_trigger_level <= 1:
                 self.group_trail_active = True
                 if target_mode == "LONG":
-                    self.long_peak_price = max(self.long_peak_price, entry_price)
+                    self.long_peak_price = max(self.long_peak_price, trail_ref_px)
                 else:
                     self.short_trough_price = (
-                        min(self.short_trough_price, entry_price) if self.short_trough_price > 0 else entry_price
+                        min(self.short_trough_price, trail_ref_px) if self.short_trough_price > 0 else trail_ref_px
                     )
-                self._recompute_group_trailing(cfg, round_trip_fee, ref_price=entry_price)
+                self._recompute_group_trailing(cfg, round_trip_fee, ref_price=trail_ref_px)
                 locked_lv = self.levels.get(slot_id)
                 if locked_lv:
                     trail_px = self.long_trail_stop_price if target_mode == "LONG" else self.short_trail_stop_price
@@ -2112,12 +2187,12 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             if not self.group_trail_active and lvl_idx >= self.trail_trigger_level:
                 self.group_trail_active = True
                 if self.locked_mode == "LONG":
-                    self.long_peak_price = max(self.long_peak_price, entry_price)
+                    self.long_peak_price = max(self.long_peak_price, trail_ref_px)
                 else:
                     self.short_trough_price = (
-                        min(self.short_trough_price, entry_price) if self.short_trough_price > 0 else entry_price
+                        min(self.short_trough_price, trail_ref_px) if self.short_trough_price > 0 else trail_ref_px
                     )
-            self._recompute_group_trailing(cfg, round_trip_fee, ref_price=entry_price)
+            self._recompute_group_trailing(cfg, round_trip_fee, ref_price=trail_ref_px)
             # Keep newly filled pyramid slot aligned to the exact same trailing SL as its group siblings
             # (never tighter than siblings if can_place prevented sibling amend).
             if self.group_trail_active:
@@ -2147,13 +2222,13 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             if not self.group_trail_active and not self.deep_dip_breakeven_active and self.trail_trigger_level <= 1:
                 self.group_trail_active = True
                 if self.locked_mode == "LONG":
-                    self.long_peak_price = max(self.long_peak_price, entry_price)
+                    self.long_peak_price = max(self.long_peak_price, trail_ref_px)
                 else:
                     self.short_trough_price = (
-                        min(self.short_trough_price, entry_price) if self.short_trough_price > 0 else entry_price
+                        min(self.short_trough_price, trail_ref_px) if self.short_trough_price > 0 else trail_ref_px
                     )
             if self.group_trail_active:
-                self._recompute_group_trailing(cfg, round_trip_fee, ref_price=entry_price)
+                self._recompute_group_trailing(cfg, round_trip_fee, ref_price=trail_ref_px)
                 trail_px = self.long_trail_stop_price if self.locked_mode == "LONG" else self.short_trail_stop_price
                 if self.group_floor_price > 0 and trail_px > 0:
                     peer_sls = [
@@ -2171,8 +2246,9 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         elif role == "OSC":
             # Oscillation scalp slot keeps its adjacent grid-line TP (or breakeven cap) and global SL
             lv["sl_price"] = self.global_sl_price
-            # Reaching/filling S2+ (LONG) or L2+ (SHORT) activates deep-dip global breakeven exit & Maker TPs!
-            if int(lv.get("level_idx") or 0) >= DEEP_DIP_BREAKEVEN_LEVEL and not self.group_trail_active:
+            # Reaching/filling configured S_k+ (LONG) or L_k+ (SHORT) activates deep-dip global breakeven exit & Maker TPs!
+            be_lvl = self.breakeven_trigger_level
+            if be_lvl > 0 and int(lv.get("level_idx") or 0) >= be_lvl and not self.group_trail_active:
                 if not self.deep_dip_breakeven_active:
                     self._activate_deep_dip_breakeven(cfg, round_trip_fee)
                 else:
@@ -2426,6 +2502,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             "locked_mode": self.locked_mode,
             "group_trail_active": bool(self.group_trail_active),
             "deep_dip_breakeven_active": bool(self.deep_dip_breakeven_active),
+            "breakeven_trigger_level": int(self.breakeven_trigger_level),
             "breakeven_tp_price": float(self.breakeven_tp_price or 0.0),
             "last_round_trip_fee": float(self._last_round_trip_fee or 0.0010),
             "breakeven_buffer_pct": round(float(self.breakeven_buffer_pct or DEEP_DIP_BREAKEVEN_MIN_BUFFER_PCT), 6),
@@ -2506,6 +2583,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
         self._last_step_pct = round(float(cfg.grid_step_pct), 6)
         self._last_trail_retracement_pct = self._trail_retracement(cfg)
         self._sync_cfg_scalars(cfg)
+        self._last_breakeven_trigger_level = self.breakeven_trigger_level
         cd_rem = float(data.get("restart_cooldown_rem_ms") or 0.0)
         if cd_rem > 0:
             now_r = mono_ms()
@@ -2541,12 +2619,15 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
                 lv["role"] = "LEGACY"
             elif not lv.get("role"):
                 lv["role"] = str(slot.get("role") or ("BASE" if sid in ("Q", "QS") else ("OSC" if sid in ("C", "CS") else "PYRAMID")))
-        # Auto-infer deep-dip breakeven if an S2+ (LONG) / L2+ (SHORT) oscillation slot is already OPEN on restart
+        # Auto-infer deep-dip breakeven if an S_k+ (LONG) / L_k+ (SHORT) oscillation slot is already OPEN on restart
         if not self.group_trail_active and self.locked_mode in ("LONG", "SHORT"):
-            if any(
+            be_lvl = self.breakeven_trigger_level
+            if be_lvl <= 0 and self.deep_dip_breakeven_active:
+                self._deactivate_deep_dip_breakeven(cfg)
+            elif be_lvl > 0 and any(
                 lv.get("status") == "OPEN"
                 and lv.get("role") == "OSC"
-                and int(lv.get("level_idx") or 0) >= DEEP_DIP_BREAKEVEN_LEVEL
+                and int(lv.get("level_idx") or 0) >= be_lvl
                 for lv in self.levels.values()
             ):
                 self.deep_dip_breakeven_active = True
@@ -2570,6 +2651,7 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             "locked_mode": self.locked_mode,
             "group_trail_active": bool(self.group_trail_active),
             "deep_dip_breakeven_active": bool(self.deep_dip_breakeven_active),
+            "breakeven_trigger_level": int(self.breakeven_trigger_level),
             "breakeven_tp_price": float(self.breakeven_tp_price or 0.0),
             "last_round_trip_fee": float(self._last_round_trip_fee or 0.0010),
             "breakeven_buffer_pct": round(float(self.breakeven_buffer_pct or DEEP_DIP_BREAKEVEN_MIN_BUFFER_PCT), 6),

@@ -832,6 +832,7 @@ async def verify_symbol(
             "rev_trail_start_level": 2,
             "rev_trail_retracement_pct": 0.008,
             "rev_max_level_mode": "CAP_TP",
+            "rev_breakeven_start_level": 2,
             "rev_c_pct": 100.0,
             "rev_tp_cooldown_min": 30.0,
             "rev_sl_cooldown_min": 120.0,
