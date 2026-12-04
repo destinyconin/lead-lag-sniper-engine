@@ -2928,10 +2928,20 @@ export default function App() {
                 <span>{navTabs.find((t) => t.id === activeTab)?.shortLabel || '观察'}</span>
                 <span>·</span>
                 <span className="font-mono">{snapshot.last_order_rtt_ms}ms</span>
-                {isLiveMode && Number(liveStatus.usdt_avail_usdt || 0) > 0 && (
+                {isLiveMode && liveStatus.follower_auth_status === 'VERIFIED' && (
                   <>
                     <span>·</span>
-                    <span className="font-mono text-main">{Number(liveStatus.usdt_avail_usdt).toFixed(0)}U</span>
+                    <span
+                      className={`font-mono ${
+                        Number(liveStatus.usdt_avail_usdt || 0) < 10
+                          ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                          : 'text-main'
+                      }`}
+                    >
+                      可用 {Number(liveStatus.usdt_avail_usdt || 0) < 10
+                        ? Number(liveStatus.usdt_avail_usdt || 0).toFixed(1)
+                        : Number(liveStatus.usdt_avail_usdt || 0).toFixed(0)}U
+                    </span>
                   </>
                 )}
               </div>

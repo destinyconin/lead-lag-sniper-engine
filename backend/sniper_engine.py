@@ -7,11 +7,12 @@ Includes:
 """
 import asyncio
 import math
+import re
 import time
 from collections import deque
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from backend.database import AsyncDatabaseManager
 from backend.executor import ExecutionAdapter, OkxPrivateWsClient, quantize_decimal_step, resolve_okx_spec
 from backend.grid_engine import LongShortGridTracker, calc_pyramid_weights
@@ -1087,6 +1088,7 @@ class BidirectionalSniperEngine:
                         await self.poll_grid_protective_orders()
                         sync_mod = 4 if ws_ok else 5
                         if tick_idx % sync_mod == 0:
+                            await self.refresh_live_account_balance()
                             await self.sync_live_exchange_positions(trigger="periodic")
             except asyncio.CancelledError:
                 break
@@ -1587,6 +1589,7 @@ class BidirectionalSniperEngine:
             pass
 
         async with self._get_pos_sync_lock():
+            fetch_started_mono = mono_ms()
             res = await self.executor.fetch_live_positions(follower_ex)
             if not res.get("ok"):
                 return {"ok": False, "error": res.get("error", "OKX持仓同步失败")}
@@ -1677,6 +1680,14 @@ class BidirectionalSniperEngine:
                             if lv.get("side") == side and lv.get("status") in ("ENTERING", "OPEN", "EXITING")
                         ]
                         if not matching_slots:
+                            last_exit_m = float(getattr(self, "_last_symbol_exit_mono", {}).get((sym, side), 0.0) or 0.0)
+                            if tracker.needs_post_cycle_flat_reconcile() or (
+                                last_exit_m > 0.0
+                                and (last_exit_m >= fetch_started_mono - 1500.0 or (mono_ms() - last_exit_m) < 6000.0)
+                            ):
+                                # Skip stale bulk-snapshot position right after a local close (prevents phantom re-adoption & double-loss!)
+                                next_ex_map.pop(key, None)
+                                continue
                             slot_id = tracker.recover_open_position(
                                 side=side,
                                 entry_price=entry_px,
@@ -1978,6 +1989,7 @@ class BidirectionalSniperEngine:
 
             # Reconcile & clear stale local LIVE slots whose OKX position no longer exists (lock-protected!)
             now_m = mono_ms()
+            uncertain_fill_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
             for gk, gpos in list(self.active_grid_positions.items()):
                 if gpos.get("mode") != "LIVE":
                     continue
@@ -1993,7 +2005,10 @@ class BidirectionalSniperEngine:
                         lv = tracker.levels.get(slot_id)
                         age_ms = now_m - float(gpos.get("opened_mono_ms") or 0.0)
                         if lv and lv.get("status") == "OPEN" and (
-                            gpos.get("recovered") or gpos.get("restored_from_state") or age_ms > 8000.0
+                            gpos.get("recovered")
+                            or gpos.get("restored_from_state")
+                            or bool(lv.get("uncertain_exit_reason"))
+                            or age_ms > 8000.0
                         ):
                             # Synchronously check protective orders BEFORE wiping so filled TP/SL books PnL & updates risk breakers!
                             c_info = await self.executor.cancel_slot_protective_orders(
@@ -2042,6 +2057,46 @@ class BidirectionalSniperEngine:
                                     f"[持仓对账延后] {sym} [{slot_id}] 保护单终态查询未决，保留槽位待下轮对账重试",
                                     mode="LIVE",
                                 )
+                            elif cfg and lv.get("uncertain_exit_reason"):
+                                u_side = str(lv.get("side") or gpos.get("side") or "LONG")
+                                u_reason = str(lv.get("uncertain_exit_reason") or "GRID_SL")
+                                u_cache_key = (sym, u_side)
+                                if u_cache_key not in uncertain_fill_cache:
+                                    peer_u_qty = sum(
+                                        max(0.0, float(slv.get("filled_qty") or 0.0))
+                                        for slv in tracker.levels.values()
+                                        if slv.get("side") == u_side
+                                        and slv.get("status") == "OPEN"
+                                        and bool(slv.get("uncertain_exit_reason"))
+                                    )
+                                    fq_u = await self.executor.fetch_recent_close_fill(sym, u_side, follower_ex)
+                                    fq_u["_peer_qty_sum"] = max(1e-12, peer_u_qty)
+                                    uncertain_fill_cache[u_cache_key] = fq_u
+                                fq_info = uncertain_fill_cache[u_cache_key]
+                                exit_px_u = float(
+                                    fq_info.get("avg_px")
+                                    or lv.get("uncertain_exit_px")
+                                    or gpos.get("mark_price")
+                                    or lv.get("entry_price")
+                                    or 0.0
+                                )
+                                ord_id_u = str(fq_info.get("ord_id") or f"uncertain-settled-{wall_ms()}")
+                                tot_fee_u = float(fq_info.get("fee_usdt") or 0.0)
+                                slot_q_u = max(0.0, float(lv.get("filled_qty") or 0.0))
+                                share_u = min(1.0, slot_q_u / max(1e-12, float(fq_info.get("_peer_qty_sum") or slot_q_u or 1.0)))
+                                self._finalize_grid_slot_trade(
+                                    cfg=cfg,
+                                    tracker=tracker,
+                                    lv=dict(lv),
+                                    exit_avg=exit_px_u,
+                                    is_maker=bool(fq_info.get("is_maker", False)),
+                                    exit_reason=u_reason,
+                                    order_id=ord_id_u,
+                                    latency_ms=0.0,
+                                    exec_mode="LIVE",
+                                    actual_exit_fee_usdt=(tot_fee_u * share_u) if tot_fee_u > 0 else 0.0,
+                                )
+                                state_changed = True
                             else:
                                 tracker.clear_external_exit(slot_id)
                                 self.active_grid_positions.pop(gk, None)
@@ -2447,6 +2502,9 @@ class BidirectionalSniperEngine:
                     self._accumulate_trade_into_stats(tr_rec, is_historical=False, mode_override=cur_mode)
 
                 self.exchange_live_positions.pop(f"{symbol}:{side}", None)
+                if not hasattr(self, "_last_symbol_exit_mono"):
+                    self._last_symbol_exit_mono: Dict[Tuple[str, str], float] = {}
+                self._last_symbol_exit_mono[(symbol, side)] = mono_ms()
                 if ap and ap.get("side") == side:
                     self.active_positions.pop(symbol, None)
                     self.symbol_states[symbol] = SniperState.IDLE
@@ -3380,6 +3438,28 @@ class BidirectionalSniperEngine:
             self.append_log("WARN", "AUTH", f"[API配置异常] {disp}: {res['auth_message']}", mode="LIVE")
             self.append_log("WARN", "AUTH", f"[API配置异常] {disp}: {res['auth_message']}", mode="SHADOW")
         return res
+
+    async def refresh_live_account_balance(self) -> Dict[str, Any]:
+        """Periodically refreshes real OKX `availEq` & `totalEq` in LIVE mode without noisy log spam."""
+        if self.is_guest_preview or self.risk_config.trading_mode != "LIVE":
+            return {"ok": False}
+        _, follower_ex = self.get_leader_And_follower_cfg()
+        ex_id = str(follower_ex.get("exchange_id", "okx") or "okx").lower()
+        if ex_id != "okx" or follower_ex.get("auth_status") != "VERIFIED":
+            return {"ok": False}
+        bal = await self.executor.refresh_okx_account_balance(follower_ex)
+        if bal.get("ok"):
+            eq_val = float(bal.get("account_equity_usdt") or 0.0)
+            if eq_val > 0:
+                follower_ex["account_equity_usdt"] = eq_val
+                if "okx" in self.exchanges:
+                    self.exchanges["okx"]["account_equity_usdt"] = eq_val
+                    old_msg = str(self.exchanges["okx"].get("auth_message") or "")
+                    if "权益:" in old_msg:
+                        new_msg = re.sub(r"权益:\s*[\d.]+\s*USDT", f"权益: {eq_val:.2f} USDT", old_msg)
+                        self.exchanges["okx"]["auth_message"] = new_msg
+                        follower_ex["auth_message"] = new_msg
+        return bal
 
     async def switch_okx_account_mode(self, exchange_id: str = "okx", target_level: str = "2") -> Dict[str, Any]:
         if self.is_guest_preview:
@@ -5398,6 +5478,13 @@ class BidirectionalSniperEngine:
         side = lv["side"]
         full_order_id = f"grid-{slot_id}-{order_id}"
         is_sl_exit = ("SL" in str(exit_reason)) and str(exit_reason) != "TREND_BE_SL"
+        if not hasattr(self, "_last_symbol_exit_mono"):
+            self._last_symbol_exit_mono = {}
+        self._last_symbol_exit_mono[(sym, side)] = mono_ms()
+        cur_lv_live = tracker.levels.get(slot_id)
+        if cur_lv_live:
+            cur_lv_live.pop("uncertain_exit_reason", None)
+            cur_lv_live.pop("uncertain_exit_px", None)
         if order_id and full_order_id in self._finalized_grid_order_ids:
             cur_lv_ref = tracker.levels.get(slot_id)
             if cur_lv_ref and cur_lv_ref.get("status") != "IDLE":
@@ -5409,7 +5496,11 @@ class BidirectionalSniperEngine:
             self._finalized_grid_order_ids.append(full_order_id)
         qty = float(lv.get("filled_qty") or 0.0)
         entry_avg = float(lv.get("entry_price") or 0.0)
-        slot_tp = float(lv.get("tp_price") or lv.get("target_price") or entry_avg)
+        is_tp_like = str(exit_reason) in ("GRID_TP", "GRID_BREAKEVEN_TP", "GRID_GROUP_TP", "TAKE_PROFIT")
+        if is_tp_like:
+            slot_tp = float(lv.get("tp_price") or lv.get("target_price") or exit_avg or entry_avg)
+        else:
+            slot_tp = float(lv.get("target_price") or lv.get("sl_price") or exit_avg or entry_avg)
         gk = f"{sym}:{slot_id}"
 
         leader_ex, _ = self.get_leader_And_follower_cfg()
@@ -5490,6 +5581,12 @@ class BidirectionalSniperEngine:
         tracker.mark_exited(slot_id, net_pnl, is_sl=is_sl_exit)
         self.active_grid_positions.pop(gk, None)
         self._uncertain_grid_notional.pop(gk, None)
+        if exec_mode == "LIVE" and not self.is_guest_preview and self._has_running_loop():
+            last_bal_m = float(getattr(self, "_last_exit_bal_refresh_mono", 0.0) or 0.0)
+            now_bal_m = mono_ms()
+            if (now_bal_m - last_bal_m) >= 3000.0:
+                self._last_exit_bal_refresh_mono = now_bal_m
+                self._spawn_task(self.refresh_live_account_balance())
         if tracker.deep_dip_breakeven_active:
             self._sync_open_grid_slot_orders(cfg, tracker, exec_mode)
         if tracker.needs_post_cycle_flat_reconcile():
@@ -5696,13 +5793,22 @@ class BidirectionalSniperEngine:
                 )
                 ct_val = float(remaining_items[0].get("ct_val") or 1.0)
                 eff_mgn = str(remaining_items[0].get("mgn_mode") or "cross")
-                ref_tp = float(
-                    remaining_items[0].get("tp_price")
-                    or remaining_items[0].get("target_price")
-                    or remaining_items[0].get("entry_price")
-                    or 0.0
-                )
                 primary_reason = str(remaining_items[0].get("exit_reason") or "GRID_TP")
+                is_tp_batch = primary_reason in ("GRID_TP", "GRID_BREAKEVEN_TP", "GRID_GROUP_TP", "TAKE_PROFIT")
+                if is_tp_batch:
+                    ref_tp = float(
+                        remaining_items[0].get("tp_price")
+                        or remaining_items[0].get("target_price")
+                        or remaining_items[0].get("entry_price")
+                        or 0.0
+                    )
+                else:
+                    ref_tp = float(
+                        remaining_items[0].get("target_price")
+                        or remaining_items[0].get("sl_price")
+                        or remaining_items[0].get("entry_price")
+                        or 0.0
+                    )
 
                 # Only allow full `close-position` fallback when NO other same-side slots remain OPEN/ENTERING/EXITING!
                 other_open_same_side = sum(
@@ -5781,6 +5887,9 @@ class BidirectionalSniperEngine:
                             if gk in self.active_grid_positions:
                                 self.active_grid_positions[gk]["contracts"] = rem_ct_after
                                 self.active_grid_positions[gk]["qty"] = rem_ct_after * slot_cv
+                        if lv_ref:
+                            lv_ref["uncertain_exit_reason"] = str(it.get("exit_reason") or primary_reason)
+                            lv_ref["uncertain_exit_px"] = float(exit_res.avg_price or it.get("target_price") or ref_tp or 0.0)
                         tracker.revert_exit_failed(sid, backoff_ms=5000.0)
                         still_open_sids.append(sid)
                     if not self.is_guest_preview:
@@ -5796,6 +5905,26 @@ class BidirectionalSniperEngine:
                     self._spawn_task(self.sync_live_exchange_positions(trigger="exit_uncertain"))
                     if any_settled or float(exit_res.contracts or 0.0) > 0:
                         self._save_open_strategy_state()
+                    return
+
+                if (
+                    exec_mode == "LIVE"
+                    and getattr(exit_res, "exec_type", "") == "ALREADY_FLAT_NO_FILL"
+                    and all(bool(it.get("recovered")) for it in remaining_items)
+                ):
+                    for it in remaining_items:
+                        sid_f = str(it["slot_id"])
+                        tracker.clear_external_exit(sid_f)
+                        self.active_grid_positions.pop(f"{sym}:{sid_f}", None)
+                        self._uncertain_grid_notional.pop(f"{sym}:{sid_f}", None)
+                    self.exchange_live_positions.pop(f"{sym}:{side}", None)
+                    self.append_log(
+                        "WARN",
+                        sym,
+                        f"[快照残影清理] {sym} ({side}) 交易所已确认零持仓且无未结成交，已清理快照竞态恢复槽位（拦截重复计损）",
+                        mode=exec_mode,
+                    )
+                    self._save_open_strategy_state()
                     return
 
                 exit_avg = exit_res.avg_price

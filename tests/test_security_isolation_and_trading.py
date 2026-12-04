@@ -8805,6 +8805,246 @@ def test_custom_breakeven_level_batch_max_mode_and_pypl_wide_spread_sl_breach_gu
     assert trk_pypl.short_trail_stop_price == trk_pypl.strategy.group_floor_price
 
 
+def test_live_avail_refresh_phantom_recovery_uncertain_exit_and_equal_pyramid_floor():
+    """
+    Covers the full BE/OKB/JUP/BTC/ALGO live production audit fixes:
+    1) `_parse_okx_usdt_balance` never treats `availEq=="0"` as `cashBal`, and stale `_usdt_avail_by_key`
+       (e.g. 0.34U blocking BE S1..S5) auto-refreshes live `/api/v5/account/balance` on the spot.
+    2) `sync_symbol_leverage` reads camelCase `posMode` from `ensure_okx_account_meta`.
+    3) Post-exit stale bulk snapshot in `sync_live_exchange_positions` & `ALREADY_FLAT_NO_FILL` never
+       re-adopt already-closed positions or fabricate duplicate `GRID_SL_BREACHED_Q` losses.
+    4) Fast archived market closes (`51603`) reconcile via `orders-history`, and `UNCERTAIN` exits
+       subsequently confirmed flat on OKX book real fill PnL instead of vanishing silently.
+    5) Equal-weight pyramid fills (`rev_l_pcts='100'`) disarm stale subset `group_floor_price` when
+       new `raw_floor` shifts past it, and `GRID_GLOBAL_SL` records `target_price`/`sl_price` (not `tp_price`).
+    """
+    from unittest.mock import AsyncMock, patch
+    from backend.executor import ExecutionAdapter, OrderResult
+    from backend.grid_engine import LongShortGridTracker
+    from backend.math_engine import SymbolMathState, mono_ms
+    from backend.sniper_engine import BidirectionalSniperEngine
+
+    # 1a) Exact zero availEq must NOT fall back to cashBal=333.13!
+    tot_eq, u_avail, has_avail = ExecutionAdapter._parse_okx_usdt_balance(
+        [{"totalEq": "369.62", "details": [{"ccy": "USDT", "availEq": "0", "availBal": "0", "cashBal": "333.13"}]}]
+    )
+    assert tot_eq == 369.62 and u_avail == 0.0 and has_avail is True
+    sz0, ct0, _, _, err0 = ExecutionAdapter._calc_okx_entry_sz("SOL/USDT:USDT", 70.0, 10.0, 0.0, 5.0, avail_known=True)
+    assert ct0 == 0.0 and "账户可用保证金(0.00U)" in err0
+
+    # 5a) Equal-weight LONG & SHORT multi-leg pyramid floor invariant
+    eq_cfg = SymbolStrategy(
+        symbol="SOL/USDT:USDT",
+        strategy_type="REVERSE_GRID",
+        grid_side_mode="LONG_SHORT",
+        order_usdt=10.0,
+        leverage=5,
+        grid_levels=5,
+        grid_step_pct=0.006,
+        grid_stop_loss_pct=0.038,
+        rev_l_pcts="100",
+        rev_s_pcts="40,40,40,40,40",
+        rev_trail_start_level=1,
+        rev_trail_retracement_pct=0.008,
+        rev_max_level_mode="TRAIL_ONLY",
+        price_precision=4,
+        qty_precision=2,
+    )
+    trk_eq = LongShortGridTracker("SOL/USDT:USDT", strategy_type="REVERSE_GRID")
+    trk_eq.sync_config(eq_cfg, current_mid=100.0)
+    trk_eq.levels["Q"]["status"] = "ENTERING"
+    trk_eq.mark_entry_filled("Q", 100.60, 0.10, 10.0, 0.01, eq_cfg, round_trip_fee=0.0010, exit_ref_price=100.60)
+    trk_eq.levels["Q"]["cond_sl_live"] = True
+    # Price rallies to 101.18 -> Q alone locks floor around ~100.74
+    trk_eq.evaluate_tick(101.18, 101.20, 101.19, eq_cfg, is_net_mode=False, round_trip_fee=0.0010)
+    assert trk_eq.strategy.group_floor_price > 100.60
+    # Equal-weight L2 (100% = 0.10) fills at 101.22 while bid is 101.18 -> 2-leg VWAP=100.91, raw_floor ~101.11 > old floor!
+    # Peak (101.18) has NOT cleared new min_clear (~101.26) -> stale floor MUST disarm to 0.0!
+    trk_eq.levels["L2"]["status"] = "ENTERING"
+    trk_eq.mark_entry_filled("L2", 101.22, 0.10, 10.0, 0.01, eq_cfg, round_trip_fee=0.0010, exit_ref_price=101.18)
+    assert trk_eq.strategy.group_floor_price == 0.0
+    assert trk_eq.long_trail_stop_price == 0.0
+    assert trk_eq.levels["Q"]["sl_price"] == trk_eq.strategy.global_sl_price
+    assert trk_eq.levels["Q"].get("sl_needs_amend") is True
+    # Slight dip to 100.85 MUST NOT fire an underwater GRID_TRAIL_TP!
+    _, ex_underwater = trk_eq.evaluate_tick(100.85, 100.87, 100.86, eq_cfg, is_net_mode=False, round_trip_fee=0.0010)
+    assert ex_underwater == []
+
+    async def _run_async_checks():
+        m_states = {"SOL/USDT:USDT": SymbolMathState("SOL/USDT:USDT")}
+        m_states["SOL/USDT:USDT"].on_follower_tick(69.98, 70.00, 50.0, 50.0)
+        ex = ExecutionAdapter(
+            get_math_state=lambda s: m_states.get(s),
+            get_risk_cfg=lambda: GlobalRiskConfig(trading_mode="LIVE", feed_source="REAL_WS"),
+        )
+        ex_cfg = {
+            "exchange_id": "okx",
+            "api_key": "k_live",
+            "_decrypted_secret": "s_live",
+            "_decrypted_passphrase": "p_live",
+            "account_equity_usdt": 358.64,
+            "auth_status": "VERIFIED",
+        }
+        sol_cfg = SymbolStrategy(symbol="SOL/USDT:USDT", strategy_type="REVERSE_GRID", order_usdt=10.0, leverage=5, price_precision=2, qty_precision=2)
+
+        # 1b) Stale 0.34U cache (>5s old) auto-refreshes live 156.80U balance and places full 10U IOC!
+        ex._store_okx_usdt_avail("k_live", 0.34, known=True)
+        ex._usdt_avail_ts_by_key["k_live"] = mono_ms() - 10_000.0
+        submitted_sz = []
+
+        async def mock_okx_entry_heal(client, creds, method, path, payload=None):
+            if path == "/api/v5/account/config":
+                return {"code": "0", "data": [{"acctLv": "2", "posMode": "long_short_mode", "perm": "read_only,trade"}]}
+            if path == "/api/v5/account/balance":
+                return {"code": "0", "data": [{"totalEq": "369.62", "details": [{"ccy": "USDT", "availEq": "156.80", "cashBal": "333.13"}]}]}
+            if path == "/api/v5/account/set-leverage":
+                return {"code": "0", "data": [{"lever": "5"}]}
+            if path == "/api/v5/trade/order" and method == "POST":
+                submitted_sz.append(payload["sz"])
+                return {"code": "0", "data": [{"ordId": "ord-sol-10u", "sCode": "0"}]}
+            if path.startswith("/api/v5/trade/order?"):
+                return {"code": "0", "data": [{"ordId": "ord-sol-10u", "state": "filled", "accFillSz": submitted_sz[-1], "avgPx": "70.00", "fee": "-0.005"}]}
+            return {"code": "0", "data": []}
+
+        with patch.object(ex, "_okx_request", side_effect=mock_okx_entry_heal):
+            res_heal = await ex.place_entry_ioc(sol_cfg, "LONG", 0.14, 70.00, 70.00, ex_cfg)
+            assert res_heal.status == "FILLED"
+            assert ex.get_usdt_avail("k_live") == 156.80
+            assert float(submitted_sz[0]) >= 0.14  # Full 10U (~0.14 SOL), NOT blocked or clamped to 0.01!
+
+            # 2) sync_symbol_leverage reads camelCase posMode="long_short_mode"
+            ex._leverage_configured.clear()
+            ok_lev, _ = await ex.sync_symbol_leverage(sol_cfg, ex_cfg)
+            assert ok_lev is True
+            assert any(k[2] == "long_short_mode" for k in ex._leverage_configured.keys())
+
+        # 4a) Fast archived market close (51603 on direct order GET -> resolved via orders-history)
+        async def mock_archived_close(client, creds, method, path, payload=None):
+            if path == "/api/v5/account/config":
+                return {"code": "0", "data": [{"acctLv": "2", "posMode": "long_short_mode", "perm": "read_only,trade"}]}
+            if path == "/api/v5/trade/order" and method == "POST":
+                return {"code": "0", "data": [{"ordId": "arch-close-1", "sCode": "0"}]}
+            if path.startswith("/api/v5/trade/order?"):
+                return {"code": "51603", "msg": "Order does not exist", "data": []}
+            if path.startswith("/api/v5/trade/orders-history?"):
+                return {"code": "0", "data": [{"ordId": "arch-close-1", "state": "filled", "accFillSz": "0.14", "avgPx": "68.50", "fee": "-0.0048"}]}
+            return {"code": "0", "data": []}
+
+        with patch.object(ex, "_okx_request", side_effect=mock_archived_close):
+            res_arch = await ex.execute_exit_with_retry(
+                cfg=sol_cfg, side="LONG", qty=0.14, exit_reason="GRID_GLOBAL_SL", tp_price=68.50,
+                exchange_cfg=ex_cfg, contracts=0.14, ct_val=1.0,
+            )
+            assert res_arch.status == "FILLED"
+            assert res_arch.order_id == "arch-close-1"
+            assert res_arch.avg_price == 68.50
+
+        # 3 & 4b & 5b) Engine-level stale snapshot skip, ALREADY_FLAT_NO_FILL cleanup, UNCERTAIN flat settlement & SL reservation_price
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = AsyncDatabaseManager(db_path=os.path.join(tmpdir, "live_audit.db"))
+            adb.init_sync()
+            await adb.start_worker()
+            adb.ensure_user_workspace_sync(77)
+            adb.upsert_symbol_sync(sol_cfg, user_id=77)
+            eng = BidirectionalSniperEngine(adb, user_id=77)
+            eng.risk_config = GlobalRiskConfig(trading_mode="LIVE", feed_source="REAL_WS")
+            eng.exchanges["okx"] = {**ex_cfg, "role": "follower", "is_active": True, "taker_fee": 0.0005, "maker_fee": 0.0002}
+            eng.refresh_live_account_balance = AsyncMock(return_value={"ok": True})
+            eng._run_symbol_flat_reconcile = AsyncMock()
+            eng._register_symbol_internal(sol_cfg)
+            trk = eng.grid_trackers["SOL/USDT:USDT"]
+            trk.sync_config(sol_cfg, current_mid=70.00)
+
+            # Open Q & C with breakeven TP=70.20 and SL=65.00, then finalize GRID_GLOBAL_SL @ 64.90
+            trk.levels["Q"]["status"] = "ENTERING"
+            trk.mark_entry_filled("Q", 70.42, 0.14, 0.14, 1.0, sol_cfg, round_trip_fee=0.0010)
+            trk.levels["C"]["status"] = "ENTERING"
+            trk.mark_entry_filled("C", 70.00, 0.14, 0.14, 1.0, sol_cfg, round_trip_fee=0.0010)
+            trk.levels["Q"]["tp_price"] = 70.35
+            trk.levels["C"]["tp_price"] = 70.35
+            q_snap = {**trk.levels["Q"], "target_price": 64.90}
+            c_snap = {**trk.levels["C"], "target_price": 64.90}
+            eng._finalize_grid_slot_trade(sol_cfg, trk, q_snap, 64.90, False, "GRID_GLOBAL_SL", "gsl-ord-1", 50.0, "LIVE")
+            eng._finalize_grid_slot_trade(sol_cfg, trk, c_snap, 64.90, False, "GRID_GLOBAL_SL", "gsl-ord-1", 50.0, "LIVE")
+            # Verify SL exit recorded target_price (64.90) as reservation_price instead of breakeven tp_price (70.35)!
+            await asyncio.sleep(0.05)
+            t_logs = adb.load_recent_trades_sync(limit=10, user_id=77)
+            assert len(t_logs) == 2
+            assert all(abs(float(r["reservation_price"]) - 64.90) < 1e-6 for r in t_logs)
+
+            # Immediately (<6s after exit), sync_live_exchange_positions receives a STALE pre-exit OKX position snapshot:
+            # MUST skip phantom recovery and keep active_grid_positions empty!
+            stale_pos_resp = {
+                "ok": True,
+                "pos_mode": "long_short_mode",
+                "positions": [{
+                    "inst_id": "SOL-USDT-SWAP", "symbol": "SOL/USDT:USDT", "side": "LONG", "pos_side": "long",
+                    "contracts": 0.28, "avail_contracts": 0.28, "ct_val": 1.0, "qty": 0.28,
+                    "entry_price": 70.21, "mark_price": 64.88, "notional_usdt": 18.17, "margin_usdt": 3.63,
+                    "leverage": 5, "upl_usdt": -1.49, "upl_ratio": -0.41, "mgn_mode": "cross", "c_time_ms": 1,
+                }],
+            }
+            with patch.object(eng.executor, "fetch_live_positions", new=AsyncMock(return_value=stale_pos_resp)):
+                sync_r = await eng.sync_live_exchange_positions(trigger="periodic")
+                assert sync_r["recovered_count"] == 0
+                assert eng.active_grid_positions == {}
+
+            # Now test UNCERTAIN batch exit that subsequently settles flat on OKX -> books real PnL!
+            trk.mark_reconcile_verified_clean()
+            trk.clear_cooldowns()
+            trk.recenter(70.00, sol_cfg)
+            trk.levels["Q"]["status"] = "ENTERING"
+            trk.mark_entry_filled("Q", 70.42, 0.14, 0.14, 1.0, sol_cfg, round_trip_fee=0.0010)
+            trk.levels["Q"]["status"] = "EXITING"
+            eng.active_grid_positions["SOL/USDT:USDT:Q"] = {
+                "symbol": "SOL/USDT:USDT", "strategy_type": "REVERSE_GRID", "grid_mode": "REVERSE_OSCILLATING",
+                "grid_slot_id": "Q", "mode": "LIVE", "side": "LONG", "qty": 0.14, "contracts": 0.14, "ct_val": 1.0,
+                "notional_usdt": 9.86, "entry_price": 70.42, "mark_price": 65.00, "tp_price": 0.0, "sl_price": 65.00,
+                "opened_mono_ms": mono_ms(), "recovered": False, "managed_by_strategy": True,
+            }
+            with (
+                patch.object(
+                    eng.executor, "execute_exit_with_retry",
+                    new=AsyncMock(return_value=OrderResult("exit-unc-1", "UNCERTAIN", 0.0, 65.00, 120.0, False, raw_msg="timeout")),
+                ),
+                patch.object(eng, "sync_live_exchange_positions", new=AsyncMock(return_value={"ok": True})),
+            ):
+                await eng._run_grid_exits_batch(sol_cfg, trk, [{**trk.levels["Q"], "exit_reason": "GRID_GLOBAL_SL", "target_price": 65.00}], "LIVE")
+            assert trk.levels["Q"]["status"] == "OPEN"
+            assert trk.levels["Q"].get("uncertain_exit_reason") == "GRID_GLOBAL_SL"
+
+            # Next sync sees OKX flat & fetches real close fill @ 64.95 -> finalizes trade_logs cleanly!
+            with (
+                patch.object(eng.executor, "fetch_live_positions", new=AsyncMock(return_value={"ok": True, "pos_mode": "long_short_mode", "positions": []})),
+                patch.object(eng.executor, "fetch_recent_close_fill", new=AsyncMock(return_value={"ok": True, "ord_id": "real-btc-sl-99", "avg_px": 64.95, "fee_usdt": 0.0045, "is_maker": False})),
+            ):
+                await eng.sync_live_exchange_positions(trigger="exit_uncertain")
+            await asyncio.sleep(0.05)
+            t_logs_after = adb.load_recent_trades_sync(limit=10, user_id=77)
+            assert any(r["order_id"] == "grid-Q-real-btc-sl-99" and abs(float(r["exit_price"]) - 64.95) < 1e-6 for r in t_logs_after)
+            assert "SOL/USDT:USDT:Q" not in eng.active_grid_positions
+
+            # Finally test ALREADY_FLAT_NO_FILL on a phantom recovered slot -> clears without fake trade_logs!
+            before_cnt = len(t_logs_after)
+            trk.levels["Q"].update({"status": "EXITING", "entry_price": 70.42, "filled_qty": 0.14, "contracts": 0.14, "ct_val": 1.0, "recovered": True})
+            eng.active_grid_positions["SOL/USDT:USDT:Q"] = {"symbol": "SOL/USDT:USDT", "grid_slot_id": "Q", "mode": "LIVE", "side": "LONG", "qty": 0.14, "recovered": True}
+            with patch.object(
+                eng.executor, "execute_exit_with_retry",
+                new=AsyncMock(return_value=OrderResult("exit-verified-flat-phantom", "FILLED", 0.14, 65.00, 50.0, False, contracts=0.14, ct_val=1.0, exec_type="ALREADY_FLAT_NO_FILL")),
+            ):
+                await eng._run_grid_exits_batch(sol_cfg, trk, [{**trk.levels["Q"], "exit_reason": "GRID_SL_BREACHED", "target_price": 65.00}], "LIVE")
+            await asyncio.sleep(0.05)
+            assert len(adb.load_recent_trades_sync(limit=20, user_id=77)) == before_cnt
+            assert "SOL/USDT:USDT:Q" not in eng.active_grid_positions
+
+            await eng.executor.aclose()
+            await adb.stop_worker()
+        await ex.aclose()
+
+    asyncio.run(_run_async_checks())
+
+
+
 
 
 

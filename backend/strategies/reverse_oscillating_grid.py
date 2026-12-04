@@ -1096,11 +1096,22 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             min_clear = raw_floor * (1.0 + min(0.0015, retr * 0.25))
             if self.long_peak_price >= min_clear:
                 self.group_floor_price = max(self.group_floor_price, raw_floor) if self.group_floor_price > 0 else raw_floor
+            elif self.group_floor_price > 0 and self.group_floor_price < raw_floor - 1e-9:
+                # Equal/heavy pyramid leg raised combined raw_floor above earlier subset's locked floor before
+                # peak cleared min_clear -> disarm stale underwater floor & revert sibling SLs to global_sl_price!
+                self.group_floor_price = 0.0
             # HARD INVARIANT: Never arm a trailing TP stop until group_floor_price (> VWAP) is locked;
             # otherwise peak*(1-retr) can lie BELOW VWAP/entry, turning trailing TP into a tight losing SL!
             if self.group_floor_price <= 0:
                 self.long_trail_stop_price = 0.0
                 self._trail_retracement_widened = False
+                if self.global_sl_price > 0:
+                    for lv in group_slots:
+                        cur_sl = float(lv.get("sl_price") or 0.0)
+                        if cur_sl > 0 and abs(cur_sl - self.global_sl_price) > 1e-9:
+                            lv["sl_price"] = self.global_sl_price
+                            if lv.get("cond_sl_live"):
+                                lv["sl_needs_amend"] = True
                 self._update_regime_reason()
                 return
             raw_trail = round(self.long_peak_price * (1.0 - retr), prec)
@@ -1146,11 +1157,22 @@ class ReverseOscillatingGridStrategy(BaseGridStrategy):
             max_clear = raw_floor * max(0.05, 1.0 - min(0.0015, retr * 0.25))
             if 0 < self.short_trough_price <= max_clear:
                 self.group_floor_price = min(self.group_floor_price, raw_floor) if self.group_floor_price > 0 else raw_floor
+            elif self.group_floor_price > 0 and self.group_floor_price > raw_floor + 1e-9:
+                # Equal/heavy pyramid leg lowered combined raw_floor below earlier subset's locked floor before
+                # trough cleared max_clear -> disarm stale underwater floor & revert sibling SLs to global_sl_price!
+                self.group_floor_price = 0.0
             # HARD INVARIANT: Never arm a trailing TP stop until group_floor_price (< VWAP) is locked;
             # otherwise trough*(1+retr) can lie ABOVE VWAP/entry, turning trailing TP into a tight losing SL!
             if self.group_floor_price <= 0:
                 self.short_trail_stop_price = 0.0
                 self._trail_retracement_widened = False
+                if self.global_sl_price > 0:
+                    for lv in group_slots:
+                        cur_sl = float(lv.get("sl_price") or 0.0)
+                        if cur_sl > 0 and abs(cur_sl - self.global_sl_price) > 1e-9:
+                            lv["sl_price"] = self.global_sl_price
+                            if lv.get("cond_sl_live"):
+                                lv["sl_needs_amend"] = True
                 self._update_regime_reason()
                 return
             raw_trail = round(self.short_trough_price * (1.0 + retr), prec)

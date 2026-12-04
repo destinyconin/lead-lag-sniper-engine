@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from backend.crypto_utils import vault
 from backend.database import AsyncDatabaseManager
 from backend.engine_manager import EngineManager
+from backend.math_engine import mono_ms
 from backend.market_gateway import (
     BASE_PRICES,
     BINANCE_1000X_BASES,
@@ -1016,6 +1017,14 @@ async def enter_live_mode(authorization: str = Header(default="")):
         await eng.enforce_vip_expired_stop()
     if eng.risk_config.trading_mode != "LIVE":
         await eng.switch_trading_mode("LIVE", preserve_user_started=True)
+    elif user and user.get("can_use_live"):
+        _, follower_ex = eng.get_leader_And_follower_cfg()
+        f_key = (follower_ex.get("api_key") or "").strip()
+        if f_key and (mono_ms() - eng.executor.get_usdt_avail_ts(f_key)) >= 15_000.0:
+            try:
+                await eng.refresh_live_account_balance()
+            except Exception:
+                pass
     if user and user.get("can_use_live") and not eng.exchange_live_positions:
         try:
             await eng.sync_live_exchange_positions(trigger="enter_live")

@@ -403,6 +403,8 @@ class ExecutionAdapter:
         self._okx_account_meta: Dict[str, dict] = {}
         self._meta_locks: Dict[str, asyncio.Lock] = {}
         self._usdt_avail_by_key: Dict[str, float] = {}
+        self._usdt_avail_known_by_key: Dict[str, bool] = {}
+        self._usdt_avail_ts_by_key: Dict[str, float] = {}
         self._leverage_configured: Dict[Tuple[str, ...], Any] = {}
         self._http_clients: Dict[Tuple[int, Optional[str]], httpx.AsyncClient] = {}
         self._retired_http_clients: List[Tuple[int, httpx.AsyncClient]] = []
@@ -450,6 +452,107 @@ class ExecutionAdapter:
 
     def get_usdt_avail(self, api_key: str) -> float:
         return float(self._usdt_avail_by_key.get(api_key) or 0.0)
+
+    def is_usdt_avail_known(self, api_key: str) -> bool:
+        return bool(self._usdt_avail_known_by_key.get(api_key, False))
+
+    def get_usdt_avail_ts(self, api_key: str) -> float:
+        return float(self._usdt_avail_ts_by_key.get(api_key) or 0.0)
+
+    def _store_okx_usdt_avail(self, api_key: str, usdt_avail: float, known: bool = True):
+        if not api_key:
+            return
+        val = round(max(0.0, float(usdt_avail or 0.0)), 2)
+        self._usdt_avail_by_key[api_key] = val
+        self._usdt_avail_known_by_key[api_key] = bool(known)
+        self._usdt_avail_ts_by_key[api_key] = mono_ms()
+        meta = self._okx_account_meta.get(api_key)
+        if isinstance(meta, dict):
+            meta["usdt_avail_usdt"] = val
+
+    @staticmethod
+    def _parse_okx_usdt_balance(data_list: List[dict]) -> Tuple[float, float, bool]:
+        """
+        Extracts `(total_eq, usdt_avail, has_usdt_avail)` from OKX `/api/v5/account/balance` `data`.
+        Never uses Python truthiness `or` across `availEq` -> `cashBal`, which would falsely treat
+        `availEq == "0"` (100% margin frozen) as `cashBal`!
+        """
+        total_eq = 0.0
+        usdt_avail = 0.0
+        has_usdt_avail = False
+        if data_list and isinstance(data_list[0], dict):
+            d0 = data_list[0]
+            raw_eq = d0.get("totalEq")
+            if raw_eq not in (None, ""):
+                try:
+                    total_eq = max(0.0, float(raw_eq))
+                except (TypeError, ValueError):
+                    total_eq = 0.0
+            for det in d0.get("details", []) or []:
+                if not isinstance(det, dict) or det.get("ccy") != "USDT":
+                    continue
+                for field_name in ("availEq", "availBal", "cashBal"):
+                    raw_v = det.get(field_name)
+                    if raw_v not in (None, ""):
+                        try:
+                            usdt_avail = max(0.0, float(raw_v))
+                            has_usdt_avail = True
+                            break
+                        except (TypeError, ValueError):
+                            continue
+                if total_eq <= 0.0:
+                    raw_det_eq = det.get("eq") if det.get("eq") not in (None, "") else det.get("cashBal")
+                    if raw_det_eq not in (None, ""):
+                        try:
+                            total_eq = max(0.0, float(raw_det_eq))
+                        except (TypeError, ValueError):
+                            pass
+                break
+        return total_eq, usdt_avail, has_usdt_avail
+
+    async def refresh_okx_account_balance(
+        self,
+        exchange_cfg: Optional[dict],
+        client: Optional[httpx.AsyncClient] = None,
+    ) -> Dict[str, Any]:
+        """
+        Lightweight live OKX `/api/v5/account/balance` refresh so headless 24/7 trading
+        always sees real-time `availEq` / `totalEq` as positions open, close, or transfer margin.
+        """
+        creds = self._extract_okx_creds(exchange_cfg)
+        if not creds:
+            return {"ok": False, "account_equity_usdt": 0.0, "usdt_avail_usdt": 0.0}
+        api_key = creds[0]
+
+        async def _do_fetch(http_client: httpx.AsyncClient) -> Dict[str, Any]:
+            await self.ensure_okx_account_meta(http_client, creds)
+            bal_res = await self._okx_request(http_client, creds, "GET", "/api/v5/account/balance")
+            if str(bal_res.get("code", "")) != "0":
+                return {"ok": False, "account_equity_usdt": 0.0, "usdt_avail_usdt": self.get_usdt_avail(api_key)}
+            data_list = bal_res.get("data") or []
+            total_eq, usdt_avail, has_avail = self._parse_okx_usdt_balance(data_list)
+            eq_val = round(total_eq if total_eq > 0 else usdt_avail, 2)
+            if has_avail:
+                self._store_okx_usdt_avail(api_key, usdt_avail, known=True)
+            elif api_key in self._usdt_avail_by_key and eq_val > 0 and not self._usdt_avail_known_by_key.get(api_key):
+                self._usdt_avail_ts_by_key[api_key] = mono_ms()
+            if isinstance(exchange_cfg, dict) and eq_val > 0:
+                exchange_cfg["account_equity_usdt"] = eq_val
+            return {
+                "ok": True,
+                "account_equity_usdt": eq_val,
+                "usdt_avail_usdt": round(usdt_avail, 2) if has_avail else self.get_usdt_avail(api_key),
+                "has_usdt_avail": has_avail,
+            }
+
+        try:
+            if client is not None:
+                return await _do_fetch(client)
+            proxy = get_system_proxy()
+            async with self._borrow_http_client(proxy, timeout=5.0) as borrowed_client:
+                return await _do_fetch(borrowed_client)
+        except Exception:
+            return {"ok": False, "account_equity_usdt": 0.0, "usdt_avail_usdt": self.get_usdt_avail(api_key)}
 
     def invalidate_okx_meta(self, api_key: str):
         cached = self._okx_account_meta.get(api_key)
@@ -627,19 +730,14 @@ class ExecutionAdapter:
                         if code == "0":
                             self._okx_demo_flag[api_key] = is_demo
                             data_list = body.get("data", [])
-                            total_eq = 0.0
-                            usdt_avail = 0.0
-                            if data_list:
-                                raw_eq = data_list[0].get("totalEq")
-                                if raw_eq:
-                                    total_eq = float(raw_eq)
-                                for det in data_list[0].get("details", []):
-                                    if det.get("ccy") == "USDT":
-                                        usdt_avail = float(det.get("availEq") or det.get("cashBal") or 0.0)
-                                        if total_eq <= 0:
-                                            total_eq = usdt_avail
+                            total_eq, usdt_avail, has_usdt_avail = self._parse_okx_usdt_balance(data_list)
                             eq_val = round(total_eq if total_eq > 0 else usdt_avail, 2)
-                            self._usdt_avail_by_key[api_key] = round(usdt_avail, 2)
+                            if has_usdt_avail:
+                                self._store_okx_usdt_avail(api_key, usdt_avail, known=True)
+                            else:
+                                self._usdt_avail_by_key.pop(api_key, None)
+                                self._usdt_avail_known_by_key[api_key] = False
+                                self._usdt_avail_ts_by_key[api_key] = mono_ms()
 
                             acct_lv = "2"
                             pos_mode = "net_mode"
@@ -1609,7 +1707,7 @@ class ExecutionAdapter:
         try:
             async with self._borrow_http_client(proxy, timeout=4.0) as client:
                 meta = await self.ensure_okx_account_meta(client, creds)
-                pos_mode = str(meta.get("pos_mode") or "net_mode")
+                pos_mode = str(meta.get("posMode") or meta.get("pos_mode") or "net_mode")
                 return await self.ensure_leverage(
                     client=client,
                     creds=creds,
@@ -1628,6 +1726,7 @@ class ExecutionAdapter:
         order_usdt: float,
         equity_usdt: float,
         leverage: float,
+        avail_known: bool = False,
     ) -> Tuple[str, float, float, float, str]:
         """Returns (sz_str, contracts, base_qty, ct_val, err_msg)."""
         spec = resolve_okx_spec(symbol)
@@ -1645,24 +1744,25 @@ class ExecutionAdapter:
 
         target_notional = float(order_usdt)
         max_safe_notional = target_notional
-        if equity_usdt > 0:
-            max_safe_notional = max(0.0, equity_usdt * eff_leverage * 0.85)
+        enforce_margin = (equity_usdt > 0) or bool(avail_known)
+        if enforce_margin:
+            max_safe_notional = max(0.0, max(0.0, float(equity_usdt)) * eff_leverage * 0.85)
             target_notional = min(target_notional, max_safe_notional)
 
         min_notional = min_sz * ct_val * price
-        if equity_usdt > 0 and max_safe_notional < min_notional * 0.98:
+        if enforce_margin and max_safe_notional < min_notional * 0.98:
             return (
                 "",
                 0.0,
                 0.0,
                 ct_val,
-                f"账户可用保证金({equity_usdt:.2f}U)×杠杆({eff_leverage:.0f}x)={max_safe_notional:.2f}U，低于最小名义下单额 {min_notional:.2f}U",
+                f"账户可用保证金({max(0.0, float(equity_usdt)):.2f}U)×杠杆({eff_leverage:.0f}x)={max_safe_notional:.2f}U，低于最小名义下单额 {min_notional:.2f}U",
             )
 
         raw_contracts = target_notional / max(1e-12, price * ct_val)
         if raw_contracts < min_sz:
             # Allow snapping up to minSz only if it doesn't blow past configured order_usdt by >35% or safe margin
-            if min_notional <= order_usdt * 1.35 and (equity_usdt <= 0 or min_notional <= max_safe_notional):
+            if min_notional <= order_usdt * 1.35 and (not enforce_margin or min_notional <= max_safe_notional):
                 raw_contracts = min_sz
             else:
                 return (
@@ -1680,7 +1780,7 @@ class ExecutionAdapter:
         if contracts < min_sz:
             sz_str, contracts = quantize_decimal_step(min_sz, lot_sz_str, rounding="up")
             snapped_notional = contracts * ct_val * price
-            if snapped_notional > order_usdt * 1.35 or (equity_usdt > 0 and snapped_notional > max_safe_notional * 1.02):
+            if snapped_notional > order_usdt * 1.35 or (enforce_margin and snapped_notional > max_safe_notional * 1.02):
                 return (
                     "",
                     0.0,
@@ -2535,6 +2635,59 @@ class ExecutionAdapter:
         except Exception:
             return {"ok": False, "pending_ord_ids": set(), "pending_algo_ids": set()}
 
+    async def fetch_recent_close_fill(
+        self,
+        symbol: str,
+        side: str,
+        exchange_cfg: Optional[dict] = None,
+        max_age_ms: int = 300_000,
+    ) -> Dict[str, Any]:
+        """
+        Queries OKX `/api/v5/trade/fills` for the most recent closing fill of `(symbol, side)` within `max_age_ms`.
+        Used when an `UNCERTAIN` close order subsequently settles on OKX so `sync_live_exchange_positions`
+        books the real `fillPx`, `ordId`, and `fee_usdt` into `trade_logs` instead of silently wiping the slot.
+        """
+        creds = self._extract_okx_creds(exchange_cfg)
+        if not creds:
+            return {"ok": False}
+        inst_id = to_okx_inst_id(symbol)
+        close_side = "sell" if side == "LONG" else "buy"
+        target_ps = "long" if side == "LONG" else "short"
+        proxy = get_system_proxy()
+        try:
+            async with self._borrow_http_client(proxy, timeout=4.0) as client:
+                meta = await self.ensure_okx_account_meta(client, creds)
+                pos_mode = meta.get("posMode", "net_mode")
+                fq = await self._okx_request(
+                    client, creds, "GET", f"/api/v5/trade/fills?instType=SWAP&instId={inst_id}&limit=15"
+                )
+                if str(fq.get("code", "")) != "0":
+                    return {"ok": False}
+                now_wall_ms = int(time.time() * 1000)
+                for fr in fq.get("data", []) or []:
+                    if str(fr.get("side") or "").lower() != close_side:
+                        continue
+                    fr_ps = str(fr.get("posSide") or "").lower()
+                    if pos_mode == "long_short_mode" and fr_ps in ("long", "short") and fr_ps != target_ps:
+                        continue
+                    fr_ts = int(float(fr.get("ts") or fr.get("fillTime") or 0))
+                    if fr_ts > 0 and max_age_ms > 0 and (now_wall_ms - fr_ts) > max_age_ms:
+                        continue
+                    fill_px = float(fr.get("fillPx") or 0.0)
+                    if fill_px <= 0:
+                        continue
+                    fee_u, _ = self._parse_okx_fee_usdt(fr)
+                    return {
+                        "ok": True,
+                        "ord_id": str(fr.get("ordId") or ""),
+                        "avg_px": fill_px,
+                        "fee_usdt": fee_u,
+                        "is_maker": str(fr.get("execType") or "").upper() == "M",
+                    }
+        except Exception:
+            pass
+        return {"ok": False}
+
     async def cancel_slot_protective_orders(
         self,
         symbol: str,
@@ -2906,6 +3059,8 @@ class ExecutionAdapter:
 
                     is_urgent_sl = any(tok in exit_reason for tok in ("SL", "EMERGENCY", "KILL_SWITCH"))
                     ambiguous_in_flight = False
+                    submitted_any_close = False
+                    saw_no_pos_reject = False
                     for attempt in range(1, max_retries + 1):
                         if q_rem_contracts <= 0:
                             break
@@ -2944,6 +3099,7 @@ class ExecutionAdapter:
                         c_code = str(c_res.get("code", ""))
                         c_data = c_res.get("data", [])
                         if c_code in _AMBIGUOUS_OKX_CODES:
+                            submitted_any_close = True
                             # Never blind-retry an ambiguous POST (50004/502/504)! Reconcile by clOrdId first.
                             rec_ex = await self.reconcile_order(
                                 cfg, "", q_rem_contracts * eff_ct_val, tp_price, eff_ex_cfg, ct_val=eff_ct_val, cl_ord_id=exit_cl_id
@@ -2974,6 +3130,7 @@ class ExecutionAdapter:
                             break
 
                         if c_code == "0" and c_data and str(c_data[0].get("sCode", "0")) == "0":
+                            submitted_any_close = True
                             okx_close_id = str(c_data[0].get("ordId", f"close-{attempt}"))
                             q_row = None
                             for p_i in range(3):
@@ -3022,8 +3179,50 @@ class ExecutionAdapter:
                                 if 0.0 < rem_contracts and q_rem_contracts < float(spec["minSz"]):
                                     break
                             else:
-                                # Query lag after successful close POST: verify position BEFORE close-position!
+                                # Fast market close may already be archived (51603) or rate-delayed -> reconcile via orders-history!
+                                rec_fast = await self.reconcile_order(
+                                    cfg,
+                                    okx_close_id,
+                                    q_rem_contracts * eff_ct_val,
+                                    tp_price,
+                                    eff_ex_cfg,
+                                    ct_val=eff_ct_val,
+                                    cl_ord_id=exit_cl_id,
+                                )
+                                if rec_fast.status in ("FILLED", "PARTIAL") and rec_fast.contracts > 0:
+                                    total_filled_ct += rec_fast.contracts
+                                    weighted_px_sum += rec_fast.contracts * rec_fast.avg_price
+                                    total_fee_usdt += rec_fast.fee_usdt
+                                    rem_dec = max(Decimal("0"), Decimal(str(q_rem_contracts)) - Decimal(str(rec_fast.contracts)))
+                                    if rem_dec < lot_step_dec:
+                                        final_avg_px = (weighted_px_sum / total_filled_ct) if total_filled_ct > 0 else rec_fast.avg_price
+                                        return OrderResult(
+                                            order_id=rec_fast.order_id,
+                                            status="FILLED",
+                                            filled_qty=total_filled_ct * eff_ct_val,
+                                            avg_price=final_avg_px,
+                                            latency_ms=round(mono_ms() - t0, 2),
+                                            is_maker=False,
+                                            raw_msg=f"OKX 实盘平仓归档对账确认 #{attempt} ({exit_reason})",
+                                            contracts=total_filled_ct,
+                                            ct_val=eff_ct_val,
+                                            fee_usdt=round(total_fee_usdt, 6),
+                                        )
+                                    rem_contracts = float(rem_dec)
+                                    sz_str, q_rem_contracts = quantize_decimal_step(
+                                        rem_contracts, str(spec["lotSz_str"]), rounding="down"
+                                    )
+                                    continue
+                                if rec_fast.status == "MISSED":
+                                    await asyncio.sleep(0.05 * attempt)
+                                    continue
                                 ambiguous_in_flight = True
+                                break
+                        else:
+                            err_s = str(c_data[0].get("sCode", "")) if c_data and isinstance(c_data[0], dict) else c_code
+                            if err_s in ("51169", "51170", "51023"):
+                                saw_no_pos_reject = True
+                                # Position may already be 0 on OKX -> break early and verify via _query_open_sz!
                                 break
 
                         await asyncio.sleep(0.05 * attempt)
@@ -3057,8 +3256,42 @@ class ExecutionAdapter:
                     if pos_ok and open_sz == 0.0:
                         final_ct = total_filled_ct if total_filled_ct > 0 else eff_contracts
                         final_px = (weighted_px_sum / total_filled_ct) if total_filled_ct > 0 else round(fallback_px, cfg.price_precision)
+                        matched_ord_id = ""
+                        exec_tag = ""
+                        if total_filled_ct <= 0.0:
+                            # Look up recent close fill on OKX so real ordId/fillPx/fee are used (and already-finalized
+                            # ordIds deduplicate cleanly instead of fabricating phantom `exit-verified-flat` losses!)
+                            try:
+                                fq_v = await self._okx_request(
+                                    client,
+                                    creds,
+                                    "GET",
+                                    f"/api/v5/trade/fills?instType=SWAP&instId={inst_id}&limit=10",
+                                )
+                                frows_v = fq_v.get("data", []) if str(fq_v.get("code", "")) == "0" else []
+                                now_wall_ms = int(time.time() * 1000)
+                                target_ps_v = "long" if side == "LONG" else "short"
+                                for fr_v in frows_v:
+                                    if str(fr_v.get("side") or "").lower() != close_side:
+                                        continue
+                                    fr_ps = str(fr_v.get("posSide") or "").lower()
+                                    if pos_mode == "long_short_mode" and fr_ps in ("long", "short") and fr_ps != target_ps_v:
+                                        continue
+                                    fr_ts = int(float(fr_v.get("ts") or fr_v.get("fillTime") or 0))
+                                    if fr_ts > 0 and (now_wall_ms - fr_ts) > 120_000:
+                                        continue
+                                    matched_ord_id = str(fr_v.get("ordId") or "")
+                                    if float(fr_v.get("fillPx") or 0.0) > 0:
+                                        final_px = float(fr_v["fillPx"])
+                                    fu_v, _ = self._parse_okx_fee_usdt(fr_v)
+                                    total_fee_usdt += fu_v
+                                    break
+                            except Exception:
+                                pass
+                            if not matched_ord_id and not submitted_any_close and saw_no_pos_reject:
+                                exec_tag = "ALREADY_FLAT_NO_FILL"
                         return OrderResult(
-                            order_id=f"exit-verified-flat-{uuid.uuid4().hex[:8]}",
+                            order_id=matched_ord_id or f"exit-verified-flat-{uuid.uuid4().hex[:8]}",
                             status="FILLED",
                             filled_qty=final_ct * eff_ct_val,
                             avg_price=final_px,
@@ -3068,6 +3301,7 @@ class ExecutionAdapter:
                             contracts=final_ct,
                             ct_val=eff_ct_val,
                             fee_usdt=round(total_fee_usdt, 6),
+                            exec_type=exec_tag,
                         )
 
                     # 4. Final fallback: ONLY invoke full-contract `close-position` when explicitly allowed & still open!
@@ -3734,18 +3968,44 @@ class ExecutionAdapter:
             api_key = creds[0]
             inst_id = to_okx_inst_id(cfg.symbol)
             spec = resolve_okx_spec(cfg.symbol)
-            # Prefer real USDT availEq when known (acctLv=2 single-currency margin), else account_equity_usdt
-            usdt_avail = self.get_usdt_avail(api_key)
-            acct_eq = usdt_avail if usdt_avail > 0 else float(exchange_cfg.get("account_equity_usdt") or 0.0)
-
             # Honor depth-aware `qty` cap for LEAD_LAG while keeping Grid order_usdt exact
             eff_order_usdt = float(cfg.order_usdt)
             if cfg.strategy_type == "LEAD_LAG" and qty > 0 and reservation_price > 0:
                 eff_order_usdt = min(eff_order_usdt, qty * reservation_price)
 
-            sz_str, contracts, _, ct_val, size_err = self._calc_okx_entry_sz(
-                cfg.symbol, reservation_price, eff_order_usdt, acct_eq, cfg.leverage
+            avail_known = self.is_usdt_avail_known(api_key)
+            usdt_avail = self.get_usdt_avail(api_key)
+            acct_eq = (
+                usdt_avail
+                if (avail_known or usdt_avail > 0)
+                else float(exchange_cfg.get("account_equity_usdt") or 0.0)
             )
+
+            sz_str, contracts, _, ct_val, size_err = self._calc_okx_entry_sz(
+                cfg.symbol, reservation_price, eff_order_usdt, acct_eq, cfg.leverage, avail_known=avail_known
+            )
+            # Auto-heal stale cached `usdt_avail`: if cached margin blocks or clamps the order down and
+            # balance hasn't been refreshed in >= 5s, fetch live `/api/v5/account/balance` on the spot!
+            avail_age_ms = mono_ms() - self.get_usdt_avail_ts(api_key)
+            clamped_by_margin = (
+                not size_err
+                and (avail_known or usdt_avail > 0)
+                and contracts > 0
+                and (contracts * ct_val * reservation_price) < eff_order_usdt * 0.75
+            )
+            if ((size_err and "账户可用保证金" in size_err) or clamped_by_margin) and avail_age_ms >= 5000.0:
+                bal_ref = await self.refresh_okx_account_balance(exchange_cfg)
+                if bal_ref.get("ok"):
+                    avail_known = self.is_usdt_avail_known(api_key)
+                    usdt_avail = self.get_usdt_avail(api_key)
+                    acct_eq = (
+                        usdt_avail
+                        if (avail_known or usdt_avail > 0)
+                        else float(exchange_cfg.get("account_equity_usdt") or 0.0)
+                    )
+                    sz_str, contracts, _, ct_val, size_err = self._calc_okx_entry_sz(
+                        cfg.symbol, reservation_price, eff_order_usdt, acct_eq, cfg.leverage, avail_known=avail_known
+                    )
             if size_err:
                 return OrderResult(
                     order_id=order_id,
@@ -3841,6 +4101,8 @@ class ExecutionAdapter:
                             else res_json.get("msg", "拒单")
                         )
                         cn_err = OKX_ERROR_MAP.get(s_code, s_msg)
+                        if s_code == "51008":
+                            await self.refresh_okx_account_balance(exchange_cfg, client=client)
                         return OrderResult(
                             order_id=order_id,
                             status="MISSED",
