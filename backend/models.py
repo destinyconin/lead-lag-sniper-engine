@@ -7,7 +7,7 @@ Resolves all Section 1.3 naming and default parameter inconsistencies:
   Trailing stop-loss, Beta convergence factor, and Signal/Book staleness thresholds.
 """
 from enum import Enum
-from typing import Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -74,7 +74,7 @@ class ExchangeConfigModel(BaseModel):
     is_active: bool = True
 
 
-GRID_STRATEGY_TYPES = ("LONG_SHORT_GRID", "REVERSE_GRID", "TREND_GRID", "ADAPTIVE_GRID")
+GRID_STRATEGY_TYPES = ("LONG_SHORT_GRID", "REVERSE_GRID", "TREND_GRID", "MANUAL_DIR_GRID")
 
 
 def is_grid_strategy(strategy_type: Optional[str]) -> bool:
@@ -87,9 +87,9 @@ class SymbolStrategy(BaseModel):
         default="okx",
         description="Target execution exchange or traditional broker ID (okx, binanceusdm, bybit, gate, bitget, krakenfutures, futu, moomoo, ibkr, schwab)",
     )
-    strategy_type: Literal["LEAD_LAG", "LONG_SHORT_GRID", "REVERSE_GRID", "TREND_GRID", "ADAPTIVE_GRID"] = Field(
+    strategy_type: Literal["LEAD_LAG", "LONG_SHORT_GRID", "REVERSE_GRID", "TREND_GRID", "MANUAL_DIR_GRID"] = Field(
         default="LEAD_LAG",
-        description="Per-symbol running strategy: LEAD_LAG, LONG_SHORT_GRID, REVERSE_GRID, TREND_GRID, or ADAPTIVE_GRID",
+        description="Per-symbol running strategy: LEAD_LAG, LONG_SHORT_GRID, REVERSE_GRID, TREND_GRID, or MANUAL_DIR_GRID",
     )
     direction: Literal["BOTH", "LONG_ONLY", "SHORT_ONLY"] = "BOTH"
     order_usdt: float = Field(default=10.0, gt=0, le=1_000_000.0, allow_inf_nan=False, description="Notional order size in USDT")
@@ -213,7 +213,7 @@ class GlobalRiskConfig(BaseModel):
 
 class BatchSymbolUpdateRequest(BaseModel):
     action: Literal["validate", "apply"] = "validate"
-    strategy_filter: Literal["ALL_GRID", "ADAPTIVE_GRID", "TREND_GRID", "LONG_SHORT_GRID", "REVERSE_GRID", "ALL"] = "ALL_GRID"
+    strategy_filter: Literal["ALL_GRID", "MANUAL_DIR_GRID", "TREND_GRID", "LONG_SHORT_GRID", "REVERSE_GRID", "ALL"] = "ALL_GRID"
     only_running: bool = False
     order_usdt: Optional[float] = Field(default=None, ge=5.0, le=500_000.0, allow_inf_nan=False)
     grid_levels: Optional[int] = Field(default=None, ge=1, le=30)
@@ -235,6 +235,25 @@ class BatchSymbolUpdateRequest(BaseModel):
     rev_max_level_mode: Optional[Literal["CAP_TP", "TRAIL_ONLY"]] = None
     rev_breakeven_start_level: Optional[int] = Field(default=None, ge=0, le=30)
     auto_fix_anomalies: bool = True
+
+
+class ManualDirPoolUpdateRequest(BaseModel):
+    action: Literal["add", "remove", "replace", "reset_default", "update_template"] = "add"
+    symbols: List[str] = Field(default_factory=list)
+    template: Optional[Dict[str, Any]] = None
+    apply_template_to_existing: bool = False
+
+
+class ManualDirLaunchRequest(BaseModel):
+    side: Literal["LONG", "SHORT"] = "LONG"
+    symbols: Optional[List[str]] = None
+    template: Optional[Dict[str, Any]] = None
+    auto_snap_min_notional: bool = False
+    dry_run: bool = False
+
+
+class ManualDirCloseRequest(BaseModel):
+    symbols: Optional[List[str]] = None
 
 
 class PulseInjectionRequest(BaseModel):

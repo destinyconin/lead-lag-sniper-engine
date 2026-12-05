@@ -1427,7 +1427,7 @@ def test_zero_latency_db_persistence_http_pool_and_ws_radar_filter():
         asyncio.run(run_perf_checks())
 
 
-def test_trend_breakout_grid_and_adaptive_vcp_dual_mode_switching():
+def test_trend_breakout_grid_and_manual_dir_persistence():
     from backend.grid_engine import LongShortGridTracker, calc_pyramid_weights
     from backend.market_gateway import MarketDataGateway
     import math
@@ -1436,7 +1436,7 @@ def test_trend_breakout_grid_and_adaptive_vcp_dual_mode_switching():
     assert calc_pyramid_weights(3, decay_enabled=True) == [0.50, 0.30, 0.20]
     assert abs(sum(calc_pyramid_weights(5, decay_enabled=True)) - 1.0) < 1e-9
 
-    # 2. Verify SQLite migration & round-trip persistence for TREND_GRID and ADAPTIVE_GRID
+    # 2. Verify SQLite migration & round-trip persistence for TREND_GRID and MANUAL_DIR_GRID
     with tempfile.TemporaryDirectory() as tmpdir:
         db_file = os.path.join(tmpdir, "trend_grid_test.db")
         adb = AsyncDatabaseManager(db_path=db_file)
@@ -1463,18 +1463,18 @@ def test_trend_breakout_grid_and_adaptive_vcp_dual_mode_switching():
             bbw_timeframe="15m",
             bbw_squeeze_percentile=20.0,
         )
-        adaptive_cfg = trend_cfg.model_copy(
-            update={"symbol": "BTC/USDT:USDT", "strategy_type": "ADAPTIVE_GRID", "bbw_timeframe": "1H"}
+        manual_cfg = trend_cfg.model_copy(
+            update={"symbol": "BTC/USDT:USDT", "strategy_type": "MANUAL_DIR_GRID", "bbw_timeframe": "1H"}
         )
         adb.upsert_symbol_sync(trend_cfg, user_id=99)
-        adb.upsert_symbol_sync(adaptive_cfg, user_id=99)
+        adb.upsert_symbol_sync(manual_cfg, user_id=99)
 
         loaded = {s.symbol: s for s in adb.load_symbols_sync(user_id=99)}
         assert loaded["SOL/USDT:USDT"].strategy_type == "TREND_GRID"
         assert loaded["SOL/USDT:USDT"].trend_dead_zone_mult == 2.0
         assert loaded["SOL/USDT:USDT"].trend_trailing_mult == 1.5
         assert loaded["SOL/USDT:USDT"].trend_pyramid_decay is True
-        assert loaded["BTC/USDT:USDT"].strategy_type == "ADAPTIVE_GRID"
+        assert loaded["BTC/USDT:USDT"].strategy_type == "MANUAL_DIR_GRID"
         assert loaded["BTC/USDT:USDT"].bbw_timeframe == "1H"
 
     # 3. Verify TREND_GRID: Dead Zone + BB Upper + 50/30/20 Pyramid + Livermore SL + Batch Trailing Stop
@@ -1551,38 +1551,13 @@ def test_trend_breakout_grid_and_adaptive_vcp_dual_mode_switching():
     assert bbw_res["bbw_percentile"] <= 15.0
     assert bbw_res["vcp_contraction"] is True
 
-    # 5. Verify ADAPTIVE_GRID dual-mode switching + mid-position lock + hysteresis
-    adp_tracker = LongShortGridTracker("BTC/USDT:USDT")
-    normal_bbw = {"timeframe": "1H", "bbw_pct": 3.5, "bbw_percentile": 62.0, "bb_upper": 103.0, "bb_lower": 97.0}
-    squeeze_bbw = {"timeframe": "1H", "bbw_pct": 0.9, "bbw_percentile": 8.0, "bb_upper": 101.2, "bb_lower": 98.8}
-    hyst_bbw = {"timeframe": "1H", "bbw_pct": 1.6, "bbw_percentile": 26.0, "bb_upper": 101.8, "bb_lower": 98.2}
-
-    adp_tracker.sync_config(adaptive_cfg, current_mid=100.0, bbw_info=normal_bbw)
-    assert adp_tracker.active_grid_mode == "MEAN_REVERSION"
-    assert adp_tracker.levels["L1"]["trigger_price"] == 99.0  # Traditional buy-dip below center
-
-    # Open L1 in MEAN_REVERSION -> squeeze arrives mid-position -> MUST NOT switch while holding!
-    en_mr, _ = adp_tracker.evaluate_tick(98.90, 98.95, 98.92, adaptive_cfg, is_net_mode=True, bbw_info=normal_bbw)
-    assert [e["slot_id"] for e in en_mr] == ["L1"]
-    adp_tracker.mark_entry_filled("L1", 98.95, 1.0, 1.0, 1.0, adaptive_cfg, 0.0007)
-    adp_tracker.evaluate_tick(99.20, 99.25, 99.22, adaptive_cfg, is_net_mode=True, bbw_info=squeeze_bbw)
-    assert adp_tracker.active_grid_mode == "MEAN_REVERSION"  # Locked during open position!
-
-    # Close L1 -> flat -> next tick under squeeze_bbw auto-recenters & switches to TREND_BREAKOUT!
-    adp_tracker.mark_exited("L1", 0.5)
-    adp_tracker.evaluate_tick(100.0, 100.05, 100.02, adaptive_cfg, is_net_mode=True, bbw_info=squeeze_bbw)
-    assert adp_tracker.active_grid_mode == "TREND_BREAKOUT"
-    assert adp_tracker.levels["L1"]["trigger_price"] > 100.02  # Breakout LONG now ABOVE center!
-    assert adp_tracker.consume_regime_log() is not None
-
-    # Hysteresis check: bbw_percentile=26% (< 20+15=35%) stays TREND_BREAKOUT
-    adp_tracker.evaluate_tick(100.0, 100.05, 100.02, adaptive_cfg, is_net_mode=True, bbw_info=hyst_bbw)
-    assert adp_tracker.active_grid_mode == "TREND_BREAKOUT"
-
-    # Volatility expands back to 62% (>= 35%) while flat -> cleanly returns to MEAN_REVERSION!
-    adp_tracker.evaluate_tick(100.0, 100.05, 100.02, adaptive_cfg, is_net_mode=True, bbw_info=normal_bbw)
-    assert adp_tracker.active_grid_mode == "MEAN_REVERSION"
-    assert adp_tracker.levels["L1"]["trigger_price"] < 100.02
+    # 5. Verify MANUAL_DIR_GRID defaults cleanly to STANDBY and never auto-opens on ticks
+    md_tracker = LongShortGridTracker("BTC/USDT:USDT")
+    md_tracker.sync_config(manual_cfg, current_mid=100.0)
+    assert md_tracker.active_grid_mode == "REVERSE_OSCILLATING"
+    assert md_tracker.get_snapshot()["cycle_phase"] == "STANDBY"
+    en_idle, ex_idle = md_tracker.evaluate_tick(105.0, 105.1, 105.05, manual_cfg, is_net_mode=True)
+    assert en_idle == [] and ex_idle == []
 
 
 def test_stats_reset_clears_kpis_preserves_positions_and_persists_across_restart():
@@ -2071,7 +2046,7 @@ def test_batch_symbol_validate_and_apply_preserves_open_positions():
         # Coin 1: narrow 0.40% step (has open position!)
         eth_narrow = SymbolStrategy(
             symbol="ETH/USDT:USDT",
-            strategy_type="ADAPTIVE_GRID",
+            strategy_type="LONG_SHORT_GRID",
             grid_levels=3,
             grid_step_pct=0.004,
             grid_take_profit_pct=0.005,
@@ -2085,7 +2060,7 @@ def test_batch_symbol_validate_and_apply_preserves_open_positions():
         # Coin 2: inverted TP < step (SOL case: step 0.60%, tp 0.45%)
         sol_inverted = SymbolStrategy(
             symbol="SOL/USDT:USDT",
-            strategy_type="ADAPTIVE_GRID",
+            strategy_type="LONG_SHORT_GRID",
             grid_levels=3,
             grid_step_pct=0.006,
             grid_take_profit_pct=0.0045,
@@ -2479,7 +2454,7 @@ def test_batch_update_order_usdt_stop_loss_and_maker_tp_honors_user_sl():
 
         ada = SymbolStrategy(
             symbol="ADA/USDT:USDT",
-            strategy_type="ADAPTIVE_GRID",
+            strategy_type="LONG_SHORT_GRID",
             grid_levels=5,
             grid_step_pct=0.006,
             grid_take_profit_pct=0.0065,
@@ -2545,8 +2520,7 @@ def test_ema_trend_filter_breakout_switch_and_okx_long_short_mode():
     assert bull_bbw["ema_gap_pct"] > 0.22
     assert bull_bbw["breakout_expansion"] == "UP_BREAKOUT"
 
-    # 3. ADAPTIVE_GRID MEAN_REVERSION pauses counter-trend LONG dip-buys in BEAR trend (no catching falling knives),
-    #    while manual LONG_SHORT_GRID runs bidirectionally unrestricted by lagging EMA trend_bias.
+    # 3. Manual LONG_SHORT_GRID runs bidirectionally unrestricted by lagging EMA trend_bias.
     mr_cfg = SymbolStrategy(
         symbol="ETH/USDT:USDT",
         strategy_type="LONG_SHORT_GRID",
@@ -2561,7 +2535,6 @@ def test_ema_trend_filter_breakout_switch_and_okx_long_short_mode():
         price_precision=2,
         qty_precision=3,
     )
-    adp_mr_cfg = mr_cfg.model_copy(update={"strategy_type": "ADAPTIVE_GRID"})
     bear_info = {
         "timeframe": "15m",
         "bbw_pct": 2.4,
@@ -2575,17 +2548,6 @@ def test_ema_trend_filter_breakout_switch_and_okx_long_short_mode():
         "trend_bias": "BEAR",
         "breakout_expansion": "NONE",
     }
-    adp_mr_tracker = LongShortGridTracker("ETH/USDT:USDT")
-    adp_mr_tracker.sync_config(adp_mr_cfg, current_mid=100.0, bbw_info=bear_info)
-    assert adp_mr_tracker.active_grid_mode == "MEAN_REVERSION"
-    # ADAPTIVE_GRID dip to 99.30 (below L1=99.40) -> MUST NOT open counter-trend LONG in BEAR market!
-    en_dip, _ = adp_mr_tracker.evaluate_tick(99.25, 99.30, 99.28, adp_mr_cfg, is_net_mode=False, bbw_info=bear_info)
-    assert en_dip == []
-    # Bounce to 100.70 (above S1=100.60) -> MUST allow trend-aligned SHORT!
-    en_short, _ = adp_mr_tracker.evaluate_tick(100.68, 100.72, 100.70, adp_mr_cfg, is_net_mode=False, bbw_info=bear_info)
-    assert [e["slot_id"] for e in en_short] == ["S1"]
-
-    # Manual LONG_SHORT_GRID under the same BEAR bias triggers BOTH LONG dips and SHORT rallies freely!
     mr_tracker = LongShortGridTracker("ETH/USDT:USDT")
     mr_tracker.sync_config(mr_cfg, current_mid=100.0, bbw_info=bear_info)
     en_mr_dip, _ = mr_tracker.evaluate_tick(99.25, 99.30, 99.28, mr_cfg, is_net_mode=False, bbw_info=bear_info)
@@ -2603,40 +2565,6 @@ def test_ema_trend_filter_breakout_switch_and_okx_long_short_mode():
     # Price rallies to 100.70 while L1 is open -> in long_short_mode (is_net_mode=False), S1 ALSO opens!
     en_s, _ = mr_tracker2.evaluate_tick(100.68, 100.72, 100.70, mr_cfg, is_net_mode=False, bbw_info=range_info)
     assert [e["slot_id"] for e in en_s] == ["S1"]
-
-    # 5. ADAPTIVE_GRID switches to TREND_BREAKOUT on DOWN_BREAKOUT even when bbw_percentile=62% (expansion!)
-    adp_cfg = mr_cfg.model_copy(
-        update={
-            "strategy_type": "ADAPTIVE_GRID",
-            "trend_dead_zone_mult": 2.0,
-            "trend_trailing_mult": 2.2,
-            "trend_use_bb_breakout": True,
-        }
-    )
-    adp_tracker = LongShortGridTracker("ETH/USDT:USDT")
-    down_break_info = {
-        "timeframe": "15m",
-        "bbw_pct": 3.8,
-        "bbw_percentile": 62.0,
-        "bb_upper": 102.0,
-        "bb_middle": 100.0,
-        "bb_lower": 98.5,
-        "ema_fast": 99.0,
-        "ema_slow": 100.5,
-        "ema_gap_pct": -1.49,
-        "trend_bias": "BEAR",
-        "breakout_expansion": "DOWN_BREAKOUT",
-    }
-    adp_tracker.sync_config(adp_cfg, current_mid=100.0, bbw_info=down_break_info)
-    assert adp_tracker.active_grid_mode == "TREND_BREAKOUT"
-    snap = adp_tracker.get_snapshot()
-    assert snap["trend_bias"] == "BEAR"
-    assert snap["breakout_expansion"] == "DOWN_BREAKOUT"
-    # In BEAR breakout mode: upside fakeout above L1 (102.0) is blocked, downside breakdown below S1 (98.5) fires SHORT!
-    en_up, _ = adp_tracker.evaluate_tick(102.5, 102.6, 102.55, adp_cfg, is_net_mode=False, bbw_info=down_break_info)
-    assert en_up == []
-    en_dn, _ = adp_tracker.evaluate_tick(98.40, 98.45, 98.42, adp_cfg, is_net_mode=False, bbw_info=down_break_info)
-    assert [e["slot_id"] for e in en_dn] == ["S1"]
 
 
 def test_audit_option_a_long_short_mode_atomic_amend_and_order_audit():
@@ -2838,7 +2766,7 @@ def test_audit_p0_grid_safety_all_or_nothing_trail_and_monotone_pyramid():
 
     cfg = SymbolStrategy(
         symbol="ZEC/USDT:USDT",
-        strategy_type="ADAPTIVE_GRID",
+        strategy_type="TREND_GRID",
         grid_side_mode="LONG_SHORT",
         grid_levels=3,
         grid_step_pct=0.008,
@@ -3169,19 +3097,17 @@ def test_audit_p0_engine_recovered_ll_vanished_slot_settlement_and_math_models()
     asyncio.run(run_engine_audit())
 
 
-def test_audit_trend_anchor_stability_vcp_release_and_bb_cap():
+def test_audit_trend_anchor_stability_and_bb_cap():
     """
-    Verifies the 3 live trigger-starvation fixes:
+    Verifies live trigger-starvation fixes for TREND_GRID:
     1) Routine BB refreshes (bb_only_update) NEVER chase center_price to current_mid so L1/S1 stay reachable.
-    2) ADAPTIVE_GRID exits TREND_BREAKOUT back to MEAN_REVERSION once bbw_percentile >= release_thresh and
-       breakout_expansion == 'NONE' even if lagging EMA still reports BEAR (where MR EMA filter still blocks LONG).
-    3) Wide historical Bollinger Bands are capped at max(1.6*dz, 2.2%) so L1/S1 never drift 3%-4% away.
+    2) Wide historical Bollinger Bands are capped at max(1.6*dz, 2.2%) so L1/S1 never drift 3%-4% away.
     """
     from backend.grid_engine import LongShortGridTracker
 
     cfg = SymbolStrategy(
         symbol="ARB/USDT:USDT",
-        strategy_type="ADAPTIVE_GRID",
+        strategy_type="TREND_GRID",
         grid_side_mode="LONG_SHORT",
         grid_levels=5,
         grid_step_pct=0.006,
@@ -3200,7 +3126,7 @@ def test_audit_trend_anchor_stability_vcp_release_and_bb_cap():
     )
     trk = LongShortGridTracker("ARB/USDT:USDT")
 
-    # 1) Enter TREND_BREAKOUT on squeeze with wide historical BB -> L1/S1 capped at <= 2.2% (NOT 4%!)
+    # 1) TREND_GRID with wide historical BB -> L1/S1 capped at <= 2.2% (NOT 4.5%!)
     sq_bb = {
         "timeframe": "15m", "bbw_pct": 1.1, "bbw_percentile": 12.0,
         "bb_upper": 1.045, "bb_middle": 1.000, "bb_lower": 0.955,
@@ -3211,31 +3137,12 @@ def test_audit_trend_anchor_stability_vcp_release_and_bb_cap():
     assert trk.center_price == 1.0000
     assert trk.levels["L1"]["trigger_price"] == 1.0220  # Capped at +2.2%, not +4.5%!
     assert trk.levels["S1"]["trigger_price"] == 0.9780  # Capped at -2.2%, not -4.5%!
-    assert trk.get_snapshot()["trend_bias"] == "BEAR"
 
     # 2) Price slowly declines to 0.9850 and BB ticks slightly -> bb_only_update MUST keep center_price at 1.0000!
     sq_bb2 = {**sq_bb, "bb_lower": 0.954, "bb_upper": 1.044}
     trk.sync_config(cfg, current_mid=0.9850, bbw_info=sq_bb2)
     assert trk.center_price == 1.0000  # Anchor held firm! Did NOT run away to 0.9850!
     assert trk.levels["S1"]["trigger_price"] == 0.9780
-
-    # 3) BBW expands to 75% (>= 35%) with breakout_expansion='NONE' while lagging EMA is still BEAR (-0.45z):
-    #    MUST switch back to MEAN_REVERSION AND keep get_snapshot()['trend_bias'] == 'BEAR'!
-    exp_bear_bb = {
-        "timeframe": "15m", "bbw_pct": 3.5, "bbw_percentile": 75.0,
-        "bb_upper": 1.020, "bb_middle": 1.000, "bb_lower": 0.980,
-        "ema_gap_z": -0.45, "trend_bias": "RANGE", "breakout_expansion": "NONE",
-    }
-    trk.sync_config(cfg, current_mid=0.9850, bbw_info=exp_bear_bb)
-    assert trk.active_grid_mode == "MEAN_REVERSION"
-    assert trk.get_snapshot()["trend_bias"] == "BEAR"
-    # In MEAN_REVERSION with BEAR bias: S1 sits at +0.60% (not +1.2%~3.9%) and triggers on bounce while LONG dips stay blocked!
-    s1_px = trk.levels["S1"]["trigger_price"]
-    assert abs((s1_px - 0.9850) / 0.9850 - 0.006) < 0.0005
-    en_dip, _ = trk.evaluate_tick(0.9780, 0.9785, 0.9782, cfg, is_net_mode=False, bbw_info=exp_bear_bb)
-    assert en_dip == []  # Falling-knife LONG still safely paused by BEAR bias!
-    en_bounce, _ = trk.evaluate_tick(s1_px + 0.0002, s1_px + 0.0004, s1_px + 0.0003, cfg, is_net_mode=False, bbw_info=exp_bear_bb)
-    assert [e["slot_id"] for e in en_bounce] == ["S1"]
 
 
 def test_batch_grid_levels_range_auto_linkage_and_thinnest_leg_audit():
@@ -3258,11 +3165,11 @@ def test_batch_grid_levels_range_auto_linkage_and_thinnest_leg_audit():
         adb.ensure_user_workspace_sync(96)
         zec = SymbolStrategy(
             symbol="ZEC/USDT:USDT",
-            strategy_type="ADAPTIVE_GRID",
+            strategy_type="TREND_GRID",
             grid_levels=5,
             grid_step_pct=0.006,
             grid_take_profit_pct=0.0065,
-            grid_range_pct=0.02,   # Too narrow for 5 * 0.6% = 3.0% -> should flag clipping!
+            grid_range_pct=0.02,
             grid_stop_loss_pct=0.035,
             order_usdt=12.0,       # 5-level decay thinnest L5 = 12*5*0.12 = 7.2U < OKX min 8.5U!
             leverage=5,
@@ -3270,25 +3177,41 @@ def test_batch_grid_levels_range_auto_linkage_and_thinnest_leg_audit():
             qty_precision=2,
             trend_pyramid_decay=True,
         )
+        mr_clip = SymbolStrategy(
+            symbol="DOT/USDT:USDT",
+            strategy_type="LONG_SHORT_GRID",
+            grid_levels=5,
+            grid_step_pct=0.006,
+            grid_take_profit_pct=0.0065,
+            grid_range_pct=0.02,   # Too narrow for 5 * 0.6% = 3.0% -> should flag clipping!
+            grid_stop_loss_pct=0.035,
+            order_usdt=20.0,
+            leverage=5,
+            price_precision=3,
+            qty_precision=1,
+        )
         adb.upsert_symbol_sync(zec, user_id=96)
+        adb.upsert_symbol_sync(mr_clip, user_id=96)
         eng = BidirectionalSniperEngine(adb, user_id=96)
         eng._register_symbol_internal(zec)
+        eng._register_symbol_internal(mr_clip)
         eng.math_states["ZEC/USDT:USDT"].on_follower_tick(850.0, 850.2, 10.0, 10.0)
 
         # 1) Telemetry exposes real-time okx_min_notional_usdt (1 * 0.01 * 850.1 = 8.50U)
         snap = eng.build_dashboard_snapshot(radar_symbol="ZEC/USDT:USDT")
         assert abs(snap["telemetry"]["ZEC/USDT:USDT"]["okx_min_notional_usdt"] - 8.50) <= 0.05
 
-        # 2) Validate flags BOTH level clipping (5*0.6%=3.0% > 2.0%) AND thinnest L5 (7.2U < 8.5U)!
+        # 2) Validate flags BOTH level clipping (DOT LONG_SHORT_GRID) AND thinnest L5 (ZEC TREND_GRID 7.2U < 8.5U)!
         v_res = eng.validate_and_batch_update_symbols(
             BatchSymbolUpdateRequest(action="validate", strategy_filter="ALL_GRID")
         )
-        assert v_res["anomaly_count"] == 1
-        it = v_res["items"][0]
+        assert v_res["anomaly_count"] == 2
+        by_s = {x["symbol"]: x for x in v_res["items"]}
+        it = by_s["ZEC/USDT:USDT"]
         assert it["grid_levels"] == 5
         assert abs(it["thinnest_leg_usdt"] - 7.2) < 0.05
-        assert any("裁层" in x for x in it["issues"])
         assert any("最薄层L5" in x for x in it["issues"])
+        assert any("裁层" in x for x in by_s["DOT/USDT:USDT"]["issues"])
 
         # 3) Apply batch grid_levels=4 + grid_step_pct=0.008 with auto_fix_anomalies=True -> auto-expands range >= 3.2% and lifts SL > range!
         a_res = eng.validate_and_batch_update_symbols(
@@ -3301,14 +3224,16 @@ def test_batch_grid_levels_range_auto_linkage_and_thinnest_leg_audit():
                 auto_fix_anomalies=True,
             )
         )
-        assert a_res["updated_count"] == 1
+        assert a_res["updated_count"] == 2
         updated_zec = eng.strategies["ZEC/USDT:USDT"]
+        updated_dot = eng.strategies["DOT/USDT:USDT"]
         assert updated_zec.grid_levels == 4
         assert updated_zec.grid_step_pct == 0.008
-        assert updated_zec.grid_range_pct >= 0.036  # 4 * 0.8% = 3.2% + buffer!
-        assert updated_zec.grid_stop_loss_pct > updated_zec.grid_range_pct
-        assert updated_zec.grid_take_profit_pct >= 0.008
-        assert a_res["items"][0]["thinnest_leg_usdt"] == 12.0  # 20 * 4 * 0.15 = 12U > 8.5U!
+        assert updated_dot.grid_range_pct >= 0.036  # 4 * 0.8% = 3.2% + buffer!
+        assert updated_dot.grid_stop_loss_pct > updated_dot.grid_range_pct
+        assert updated_dot.grid_take_profit_pct >= 0.008
+        by_s_after = {x["symbol"]: x for x in a_res["items"]}
+        assert by_s_after["ZEC/USDT:USDT"]["thinnest_leg_usdt"] == 12.0  # 20 * 4 * 0.15 = 12U > 8.5U!
 
 
 def test_trend_solo_profit_lock_pyramid_sl_buffer_and_post_sl_cooldown():
@@ -3998,23 +3923,7 @@ def test_five_strategy_audit_payoff_asymmetry_fixes_and_idempotency():
     _, ex_breathe = trk.evaluate_tick(101.49, 101.51, 101.50, cfg, is_net_mode=True, round_trip_fee=0.0010)
     assert ex_breathe == []
 
-    # 3) ADAPTIVE_GRID climax exhaustion guard (pct_rank=92% > 85% stays in MEAN_REVERSION instead of buying the top)
-    adp_cfg = cfg.model_copy(update={"strategy_type": "ADAPTIVE_GRID"})
-    adp_trk = LongShortGridTracker("SNDK/USDT:USDT")
-    climax_bbw = {
-        "timeframe": "15m",
-        "bbw_pct": 6.5,
-        "bbw_percentile": 92.0,
-        "bb_upper": 105.0,
-        "bb_middle": 100.0,
-        "bb_lower": 95.0,
-        "trend_bias": "BULL",
-        "breakout_expansion": "UP_BREAKOUT",
-    }
-    adp_trk.sync_config(adp_cfg, current_mid=100.0, bbw_info=climax_bbw)
-    assert adp_trk.active_grid_mode == "MEAN_REVERSION"
-
-    # 4) _finalize_grid_slot_trade idempotency guard against duplicate order_id
+    # 3) _finalize_grid_slot_trade idempotency guard against duplicate order_id
     with tempfile.TemporaryDirectory() as tmpdir:
         adb = AsyncDatabaseManager(db_path=os.path.join(tmpdir, "idem.db"))
         adb.init_sync()
@@ -4737,26 +4646,28 @@ def test_isolated_grid_strategy_modules_and_zero_cross_impact():
     4) Polymorphic strategy hooks (maker TP, Livermore SL, log tags, SL exit reason, reset_runtime_state) work per strategy.
     """
     from backend.grid_engine import (
-        AdaptiveVcpGridStrategy,
         BaseGridStrategy,
         LongShortGridTracker,
+        ManualDirectionalGridStrategy,
         MeanReversionGridStrategy,
         ReverseOscillatingGridStrategy,
         TrendBreakoutGridStrategy,
     )
     from backend.models import SymbolStrategy
 
-    # 1) Distinct isolated modules & classes (zero subclass coupling between concrete strategies)
+    # 1) Distinct isolated modules & classes (ManualDirectionalGridStrategy inherits ReverseOscillatingGridStrategy by design)
     concrete = [
         MeanReversionGridStrategy,
         ReverseOscillatingGridStrategy,
         TrendBreakoutGridStrategy,
-        AdaptiveVcpGridStrategy,
+        ManualDirectionalGridStrategy,
     ]
     assert len({cls.__module__ for cls in concrete}) == 4
     for cls in concrete:
         assert issubclass(cls, BaseGridStrategy)
-        for other in concrete:
+    assert issubclass(ManualDirectionalGridStrategy, ReverseOscillatingGridStrategy)
+    for cls in (MeanReversionGridStrategy, ReverseOscillatingGridStrategy, TrendBreakoutGridStrategy):
+        for other in (MeanReversionGridStrategy, ReverseOscillatingGridStrategy, TrendBreakoutGridStrategy):
             if cls is not other:
                 assert not issubclass(cls, other)
 
@@ -4776,14 +4687,14 @@ def test_isolated_grid_strategy_modules_and_zero_cross_impact():
     mr_cfg = SymbolStrategy(strategy_type="LONG_SHORT_GRID", **base_kwargs)
     rev_cfg = SymbolStrategy(strategy_type="REVERSE_GRID", **base_kwargs)
     tr_cfg = SymbolStrategy(strategy_type="TREND_GRID", trend_dead_zone_mult=1.5, **base_kwargs)
-    adp_cfg = SymbolStrategy(strategy_type="ADAPTIVE_GRID", trend_dead_zone_mult=1.5, **base_kwargs)
+    md_cfg = SymbolStrategy(strategy_type="MANUAL_DIR_GRID", **base_kwargs)
 
     # Verify router dispatches each strategy_type to its exact isolated implementation
     for cfg_i, expected_cls in (
         (mr_cfg, MeanReversionGridStrategy),
         (rev_cfg, ReverseOscillatingGridStrategy),
         (tr_cfg, TrendBreakoutGridStrategy),
-        (adp_cfg, AdaptiveVcpGridStrategy),
+        (md_cfg, ManualDirectionalGridStrategy),
     ):
         t_i = LongShortGridTracker("SOL/USDT:USDT")
         t_i.sync_config(cfg_i, current_mid=100.0)
@@ -4899,8 +4810,8 @@ def test_audit_p0_p1_trading_and_execution_fixes(tmp_path):
     from backend.models import GlobalRiskConfig, SniperState, SymbolStrategy
     from backend.sniper_engine import BidirectionalSniperEngine
 
-    # 1) & 2) TREND_GRID & ADAPTIVE_GRID L1/S1 sl_buf floor + relaxed solo half-lock + upgraded be_slip_buf
-    for stype in ("TREND_GRID", "ADAPTIVE_GRID"):
+    # 1) & 2) TREND_GRID L1/S1 sl_buf floor + relaxed solo half-lock + upgraded be_slip_buf
+    for stype in ("TREND_GRID",):
         cfg = SymbolStrategy(
             symbol="NVDA/USDT:USDT",
             strategy_type=stype,
@@ -5337,7 +5248,6 @@ def test_audit_p0_p1_trading_and_execution_fixes(tmp_path):
         assert "state_machine_error" in sync_triggers
 
     asyncio.run(_run_async_checks())
-
 
 def test_user_feedback_24h_limit_reply_and_independent_soft_delete():
     """
@@ -8038,30 +7948,28 @@ def test_all_sibling_strategies_mid_position_sync_and_engine_guards():
     assert tr_trk.levels["L1"]["sl_price"] == round(20.40 * (1.0 - 0.04), 3)
     assert tr_trk.levels["L1"].pop("sl_needs_amend", False) is True
 
-    # 3) ADAPTIVE_GRID mid-position edit keeps active_grid_mode locked while updating IDLE + OPEN slots
-    ad_cfg = SymbolStrategy(
+    # 3) MANUAL_DIR_GRID mid-position edit keeps locked_mode locked while updating IDLE + OPEN slots
+    md_cfg = SymbolStrategy(
         symbol="ADA/USDT:USDT",
-        strategy_type="ADAPTIVE_GRID",
+        strategy_type="MANUAL_DIR_GRID",
         order_usdt=15.0,
         grid_levels=3,
         grid_step_pct=0.01,
-        grid_take_profit_pct=0.01,
         grid_range_pct=0.05,
         grid_stop_loss_pct=0.04,
         price_precision=4,
     )
-    ad_trk = LongShortGridTracker("ADA/USDT:USDT", strategy_type="ADAPTIVE_GRID")
-    ad_trk.sync_config(ad_cfg, current_mid=1.0, bbw_info={"timeframe": "15m", "bbw_pct": 4.0, "bbw_percentile": 65.0})
-    assert ad_trk.active_grid_mode == "MEAN_REVERSION"
-    ad_trk.levels["L1"]["status"] = "ENTERING"
-    ad_trk.mark_entry_filled("L1", 0.99, 15.0, 1.0, 15.0, ad_cfg, round_trip_fee=0.0007)
-    ad_trk.levels["L1"]["maker_tp_live"] = True
-    ad_cfg2 = ad_cfg.model_copy(update={"order_usdt": 25.0, "grid_take_profit_pct": 0.018})
-    # Pass squeeze BBW while holding -> mode MUST stay MEAN_REVERSION while L2 & L1 TP update!
-    ad_trk.sync_config(ad_cfg2, current_mid=0.992, bbw_info={"timeframe": "15m", "bbw_pct": 0.8, "bbw_percentile": 5.0})
-    assert ad_trk.active_grid_mode == "MEAN_REVERSION"
-    assert ad_trk.levels["L2"]["order_usdt"] == 25.0
-    assert ad_trk.levels["L1"].pop("tp_needs_replace", False) is True
+    md_trk = LongShortGridTracker("ADA/USDT:USDT", strategy_type="MANUAL_DIR_GRID")
+    md_trk.sync_config(md_cfg, current_mid=1.0)
+    assert md_trk.get_snapshot()["cycle_phase"] == "STANDBY"
+    launch_en, err = md_trk.prepare_manual_launch("LONG", 0.9995, 1.0005, 1.0, md_cfg)
+    assert launch_en is not None and err == ""
+    md_trk.mark_entry_filled("Q", 1.0005, 15.0, 1.0, 15.0, md_cfg, round_trip_fee=0.0007)
+    assert md_trk.locked_mode == "LONG"
+    md_cfg2 = md_cfg.model_copy(update={"order_usdt": 25.0, "rev_trail_retracement_pct": 0.015})
+    md_trk.sync_config(md_cfg2, current_mid=1.005)
+    assert md_trk.locked_mode == "LONG"
+    assert md_trk.levels["L2"]["order_usdt"] == round(25.0 * 0.70, 2)
 
     # 4) Cross-grid-subtype switch blocked while holding + pause->resume re-anchors drifted flat grid + 5x->10x->5x leverage cache
     async def _run_guards():
@@ -9042,6 +8950,273 @@ def test_live_avail_refresh_phantom_recovery_uncertain_exit_and_equal_pyramid_fl
         await ex.aclose()
 
     asyncio.run(_run_async_checks())
+
+
+def test_manual_directional_grid_full_lifecycle_pool_launch_pause_and_migration():
+    """
+    End-to-end verification of the new MANUAL_DIR_GRID ("多空方向选择") strategy:
+    1) Legacy SQLite ADAPTIVE_GRID rows migrate cleanly to REVERSE_GRID on startup & load.
+    2) Default symbol pool contains exactly 100 unique OKX contracts (50 crypto + 50 US stock/commodity).
+    3) Strict manual-only entry: STANDBY never auto-opens on large upward/downward price swings.
+    4) Manual LONG launch opens Q immediately -> runs full REVERSE_GRID oscillation/pyramid/trailing TP ->
+       after TP flat reconcile, pauses indefinitely in STANDBY (TP_STANDBY) with zero auto-restart.
+    5) Manual SHORT launch -> Global SL breach -> after flat reconcile, pauses indefinitely in STANDBY (SL_STANDBY).
+    6) Engine symbol pool persistence (add/remove/reset/template sync), conflict protection for existing
+       REVERSE_GRID symbols, dry_run margin/exposure preview, simultaneous multi-symbol LONG/SHORT launch,
+       and one-click close back to STANDBY.
+    """
+    import asyncio
+    import sqlite3
+    from backend.grid_engine import LongShortGridTracker
+    from backend.models import ManualDirCloseRequest, ManualDirLaunchRequest, ManualDirPoolUpdateRequest
+    from backend.sniper_engine import BidirectionalSniperEngine
+    from backend.strategies import (
+        DEFAULT_MANUAL_DIR_CRYPTO_50,
+        DEFAULT_MANUAL_DIR_POOL_100,
+        DEFAULT_MANUAL_DIR_US_STOCK_50,
+    )
+
+    # 1) Default pool invariants (100 unique OKX swaps: 50 crypto + 50 US stock/ETF/commodity)
+    assert len(DEFAULT_MANUAL_DIR_CRYPTO_50) == 50
+    assert len(DEFAULT_MANUAL_DIR_US_STOCK_50) == 50
+    assert len(DEFAULT_MANUAL_DIR_POOL_100) == 100
+    assert len(set(DEFAULT_MANUAL_DIR_POOL_100)) == 100
+    assert "BTC/USDT:USDT" in DEFAULT_MANUAL_DIR_POOL_100
+    assert "NVDA/USDT:USDT" in DEFAULT_MANUAL_DIR_POOL_100
+    assert "TSLA/USDT:USDT" in DEFAULT_MANUAL_DIR_POOL_100
+
+    # 2) Legacy ADAPTIVE_GRID SQLite migration -> cleanly migrated to REVERSE_GRID
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_file = os.path.join(tmpdir, "legacy_vcp_migrate.db")
+        adb = AsyncDatabaseManager(db_path=db_file)
+        adb.init_sync()
+        adb.ensure_user_workspace_sync(42)
+        con = sqlite3.connect(db_file)
+        con.execute(
+            "INSERT OR REPLACE INTO symbol_configs (user_id, symbol, strategy_type, is_running) VALUES (42, 'GOOGL/USDT:USDT', 'ADAPTIVE_GRID', 1)"
+        )
+        con.commit()
+        con.close()
+        adb.init_sync()
+        loaded = {s.symbol: s for s in adb.load_symbols_sync(user_id=42)}
+        assert loaded["GOOGL/USDT:USDT"].strategy_type == "REVERSE_GRID"
+
+    # 3) Core tracker lifecycle: STANDBY zero-auto-entry -> Manual LONG -> oscillation & trail TP -> TP_STANDBY pause
+    cfg = SymbolStrategy(
+        symbol="NVDA/USDT:USDT",
+        strategy_type="MANUAL_DIR_GRID",
+        grid_levels=4,
+        grid_step_pct=0.01,
+        grid_range_pct=0.06,
+        grid_stop_loss_pct=0.04,
+        order_usdt=20.0,
+        leverage=5,
+        price_precision=2,
+        qty_precision=2,
+        rev_l_pcts="100,70,40,0",
+        rev_s_pcts="40,40,40,40",
+        rev_c_pct=100.0,
+        rev_trail_start_level=2,
+        rev_trail_retracement_pct=0.008,
+        rev_max_level_mode="CAP_TP",
+        rev_breakeven_start_level=2,
+    )
+    trk = LongShortGridTracker("NVDA/USDT:USDT", strategy_type="MANUAL_DIR_GRID")
+    trk.sync_config(cfg, current_mid=100.00)
+    assert trk.get_snapshot()["cycle_phase"] == "STANDBY"
+    assert trk.locked_mode == "NONE"
+
+    # Huge moves up (+6%) and down (-6%) while STANDBY MUST NEVER open anything!
+    for px in (101.5, 106.0, 99.0, 94.0, 100.0):
+        en, ex = trk.evaluate_tick(px - 0.05, px + 0.05, px, cfg, is_net_mode=True, round_trip_fee=0.0007)
+        assert en == [] and ex == []
+
+    # Manual click LONG at 101.00 -> anchors center_price = 101.00 / 1.01 = 100.00 and returns Q immediately
+    en_q, err_q = trk.prepare_manual_launch("LONG", bid=100.98, ask=101.00, mid=100.99, cfg=cfg)
+    assert err_q == "" and en_q is not None and en_q["slot_id"] == "Q" and en_q["side"] == "LONG"
+    assert trk.center_price == 100.00
+    assert trk.get_snapshot()["cycle_phase"] == "LAUNCHING"
+    trk.mark_entry_filled("Q", 101.00, 0.20, 2.0, 0.1, cfg, round_trip_fee=0.0007)
+    assert trk.locked_mode == "LONG"
+    assert trk.get_snapshot()["cycle_phase"] == "ACTIVE"
+
+    # Dip to center (100.00) -> buys oscillation slot C (identical to REVERSE_GRID!)
+    en_c, _ = trk.evaluate_tick(99.95, 99.99, 99.97, cfg, is_net_mode=True, round_trip_fee=0.0007)
+    assert [e["slot_id"] for e in en_c] == ["C"]
+    trk.mark_entry_filled("C", 99.99, 0.20, 2.0, 0.1, cfg, round_trip_fee=0.0007)
+    assert trk.levels["C"]["tp_price"] == 101.00  # Maker TP at L1!
+
+    # Bounce back to L1 (101.05) -> closes C at Maker TP, Q stays open
+    _, ex_c = trk.evaluate_tick(101.05, 101.08, 101.06, cfg, is_net_mode=True, round_trip_fee=0.0007)
+    assert [e["slot_id"] for e in ex_c] == ["C"]
+    trk.mark_exited("C", net_pnl=0.20, is_sl=False)
+
+    # Rally to L2 (102.05) -> opens L2 and activates group trailing TP
+    en_l2, _ = trk.evaluate_tick(102.02, 102.06, 102.04, cfg, is_net_mode=True, round_trip_fee=0.0007)
+    assert [e["slot_id"] for e in en_l2] == ["L2"]
+    trk.mark_entry_filled("L2", 102.06, 0.14, 1.4, 0.1, cfg, round_trip_fee=0.0007)
+    assert trk.get_snapshot()["group_trail_active"] is True
+
+    # Rally to 102.95 (below L3=103.00) then pull back >0.8% to 102.00 -> triggers GRID_TRAIL_TP on Q + L2!
+    en_peak, _ = trk.evaluate_tick(102.94, 102.96, 102.95, cfg, is_net_mode=True, round_trip_fee=0.0007)
+    assert en_peak == []
+    _, ex_tr = trk.evaluate_tick(102.00, 102.04, 102.02, cfg, is_net_mode=True, round_trip_fee=0.0007)
+    assert {e["slot_id"] for e in ex_tr} == {"Q", "L2"}
+    assert all(e["exit_reason"] == "GRID_TRAIL_TP" for e in ex_tr)
+    for sid in ("Q", "L2"):
+        trk.mark_exited(sid, net_pnl=0.35, is_sl=False)
+
+    # Post-TP flat reconcile transitions STRAIGHT to STANDBY (TP_STANDBY), NOT COOLDOWN, and never auto-restarts!
+    assert trk.needs_post_cycle_flat_reconcile() is True
+    trk.mark_reconcile_verified_clean()
+    snap_tp = trk.get_snapshot()
+    assert snap_tp["cycle_phase"] == "STANDBY"
+    assert snap_tp["locked_mode"] == "NONE"
+    assert snap_tp["last_cycle_outcome"] == "TP_STANDBY"
+    assert snap_tp["restart_cooldown_rem_sec"] == 0.0
+    for px in (110.0, 90.0, 105.0):
+        en_p, ex_p = trk.evaluate_tick(px - 0.05, px + 0.05, px, cfg, is_net_mode=True, round_trip_fee=0.0007)
+        assert en_p == [] and ex_p == []
+
+    # Export / restore across restart preserves STANDBY + TP_STANDBY!
+    exported = trk.export_state()
+    trk_restored = LongShortGridTracker("NVDA/USDT:USDT", strategy_type="MANUAL_DIR_GRID")
+    trk_restored.restore_state(exported, cfg)
+    assert trk_restored.get_snapshot()["cycle_phase"] == "STANDBY"
+    assert trk_restored.get_snapshot()["last_cycle_outcome"] == "TP_STANDBY"
+
+    # 4) Manual SHORT launch -> Global SL breach -> SL_STANDBY pause (zero auto-reopen)
+    en_qs, err_qs = trk_restored.prepare_manual_launch("SHORT", bid=99.00, ask=99.02, mid=99.01, cfg=cfg)
+    assert err_qs == "" and en_qs is not None and en_qs["slot_id"] == "QS" and en_qs["side"] == "SHORT"
+    trk_restored.mark_entry_filled("QS", 99.00, 0.20, 2.0, 0.1, cfg, round_trip_fee=0.0007)
+    assert trk_restored.locked_mode == "SHORT"
+    gsl_s = trk_restored.get_snapshot()["global_sl_price"]
+    assert gsl_s > 104.0
+    _, ex_sl = trk_restored.evaluate_tick(gsl_s + 0.5, gsl_s + 0.6, gsl_s + 0.55, cfg, is_net_mode=True, round_trip_fee=0.0007)
+    assert [e["slot_id"] for e in ex_sl] == ["QS"]
+    assert ex_sl[0]["exit_reason"] == "GRID_GLOBAL_SL"
+    trk_restored.mark_exited("QS", net_pnl=-1.20, is_sl=True)
+    trk_restored.mark_reconcile_verified_clean()
+    snap_sl = trk_restored.get_snapshot()
+    assert snap_sl["cycle_phase"] == "STANDBY"
+    assert snap_sl["last_cycle_outcome"] == "SL_STANDBY"
+    en_after_sl, _ = trk_restored.evaluate_tick(85.0, 85.1, 85.05, cfg, is_net_mode=True, round_trip_fee=0.0007)
+    assert en_after_sl == []
+
+    # 5) Full Engine async integration: Pool CRUD, conflict protection, dry_run, simultaneous launch & close
+    async def _run_engine_e2e():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = AsyncDatabaseManager(db_path=os.path.join(tmpdir, "manual_dir_e2e.db"))
+            adb.init_sync()
+            adb.ensure_user_workspace_sync(55)
+            eng = BidirectionalSniperEngine(adb, user_id=55, is_guest_preview=False)
+            eng.risk_config.trading_mode = "SHADOW"
+            eng.risk_config.max_exposure_usdt = 5000.0
+            eng.risk_config.shadow_adverse_selection_prob = 0.0
+            eng.trading_active_by_mode["SHADOW"] = False
+            eng._owner_is_admin = True
+
+            # Pre-existing active REVERSE_GRID on BTC/USDT:USDT MUST be protected & skipped by MANUAL_DIR_GRID!
+            btc_rev = SymbolStrategy(symbol="BTC/USDT:USDT", strategy_type="REVERSE_GRID", is_running=True, order_usdt=25.0)
+            eng.add_or_update_symbol(btc_rev)
+
+            # Pool status defaults to 100 symbols with BTC flagged CONFLICT_OTHER
+            st0 = eng.get_manual_dir_pool_status()
+            assert st0["summary"]["total"] == 100
+            btc_row = next(r for r in st0["pool"] if r["symbol"] == "BTC/USDT:USDT")
+            assert btc_row["status"] == "CONFLICT_OTHER"
+            assert btc_row["conflict_strategy"] == "REVERSE_GRID"
+
+            # Pool remove + add + template update persist cleanly in SQLite
+            rm_res = await eng.update_manual_dir_pool(
+                ManualDirPoolUpdateRequest(action="remove", symbols=["DOGE/USDT:USDT"])
+            )
+            assert rm_res["summary"]["total"] == 99
+            add_res = await eng.update_manual_dir_pool(
+                ManualDirPoolUpdateRequest(action="add", symbols=["DOGE"])
+            )
+            assert add_res["summary"]["total"] == 100
+            assert "DOGE/USDT:USDT" in add_res["added"]
+
+            tpl_res = await eng.update_manual_dir_pool(
+                ManualDirPoolUpdateRequest(
+                    action="update_template",
+                    template={"order_usdt": 18.0, "leverage": 6, "grid_step_pct": 0.012},
+                    apply_template_to_existing=True,
+                )
+            )
+            assert tpl_res["template"]["order_usdt"] == 18.0
+            assert tpl_res["template"]["leverage"] == 6
+
+            # Reload into a second engine instance -> persisted pool & template survive restart!
+            eng2 = BidirectionalSniperEngine(adb, user_id=55, is_guest_preview=False)
+            eng2._load_manual_dir_pool_sync()
+            assert len(eng2.manual_dir_pool) == 100
+            assert eng2.manual_dir_template["order_usdt"] == 18.0
+
+            # Master switch OFF -> dry_run reports blocker, live launch refuses cleanly
+            prev_off = await eng.launch_manual_directional(
+                ManualDirLaunchRequest(side="LONG", symbols=["BTC/USDT:USDT", "NVDA/USDT:USDT", "ETH/USDT:USDT"], dry_run=True)
+            )
+            assert prev_off["ok"] is True
+            assert prev_off["eligible_count"] == 2
+            assert prev_off["skipped_count"] == 1
+            assert prev_off["skipped"][0]["symbol"] == "BTC/USDT:USDT"
+            assert len(prev_off["blockers"]) >= 1
+            blocked_res = await eng.launch_manual_directional(
+                ManualDirLaunchRequest(side="LONG", symbols=["NVDA/USDT:USDT", "ETH/USDT:USDT"], dry_run=False)
+            )
+            assert blocked_res["ok"] is False
+
+            # Enable master switch -> simultaneous ONE-CLICK LONG on 3 symbols (+ BTC skipped safely!)
+            eng.trading_active_by_mode["SHADOW"] = True
+            launch_long = await eng.launch_manual_directional(
+                ManualDirLaunchRequest(
+                    side="LONG",
+                    symbols=["BTC/USDT:USDT", "NVDA/USDT:USDT", "TSLA/USDT:USDT", "SOL/USDT:USDT"],
+                    dry_run=False,
+                )
+            )
+            assert launch_long["ok"] is True
+            assert launch_long["filled_count"] == 3
+            assert launch_long["skipped_count"] == 1
+            # Existing REVERSE_GRID BTC untouched!
+            assert eng.strategies["BTC/USDT:USDT"].strategy_type == "REVERSE_GRID"
+            # All 3 launched symbols are now RUNNING_LONG with Q OPEN
+            for sym in ("NVDA/USDT:USDT", "TSLA/USDT:USDT", "SOL/USDT:USDT"):
+                assert eng.strategies[sym].strategy_type == "MANUAL_DIR_GRID"
+                assert eng.grid_trackers[sym].locked_mode == "LONG"
+                assert eng.grid_trackers[sym].levels["Q"]["status"] == "OPEN"
+
+            # Re-clicking launch on already-open NVDA skips it cleanly without duplicate entry
+            dup_res = await eng.launch_manual_directional(
+                ManualDirLaunchRequest(side="LONG", symbols=["NVDA/USDT:USDT"], dry_run=True)
+            )
+            assert dup_res["eligible_count"] == 0 and dup_res["skipped_count"] == 1
+
+            # One-click Close & Standby closes all 3 back to STANDBY (MANUAL_STANDBY)
+            close_res = await eng.close_manual_directional(ManualDirCloseRequest(symbols=[]))
+            assert close_res["ok"] is True
+            assert close_res["closed_count"] == 3
+            for sym in ("NVDA/USDT:USDT", "TSLA/USDT:USDT", "SOL/USDT:USDT"):
+                snap_c = eng.grid_trackers[sym].get_snapshot()
+                assert snap_c["cycle_phase"] == "STANDBY"
+                assert snap_c["last_cycle_outcome"] == "MANUAL_STANDBY"
+
+            # Immediately launch SHORT on NVDA right after close (no 3-min cooldown block!)
+            launch_short = await eng.launch_manual_directional(
+                ManualDirLaunchRequest(side="SHORT", symbols=["NVDA/USDT:USDT"], dry_run=False)
+            )
+            assert launch_short["ok"] is True
+            assert launch_short["filled_count"] == 1
+            assert eng.grid_trackers["NVDA/USDT:USDT"].locked_mode == "SHORT"
+            assert eng.grid_trackers["NVDA/USDT:USDT"].levels["QS"]["status"] == "OPEN"
+
+            await eng.executor.aclose()
+            await eng2.executor.aclose()
+
+    asyncio.run(_run_engine_e2e())
+
 
 
 

@@ -19,22 +19,37 @@ from backend.grid_engine import LongShortGridTracker, calc_pyramid_weights
 from backend.market_gateway import (
     MarketDataGateway,
     SP500_SYMBOL_NAMES,
+    _OKX_INSTRUMENT_CACHE,
     canonicalize_unified_symbol,
     get_default_base_price,
     get_okx_instrument_spec,
     okx_inst_id_to_unified,
     to_broker_native_symbol,
+    to_okx_inst_id,
 )
 from backend.math_engine import SignalCandidate, SymbolMathState, mono_ms, wall_ms
 from backend.models import (
     BatchSymbolUpdateRequest,
     GlobalRiskConfig,
+    ManualDirCloseRequest,
+    ManualDirLaunchRequest,
+    ManualDirPoolUpdateRequest,
     PulseInjectionRequest,
     SniperState,
     SymbolStrategy,
     is_grid_strategy,
     is_traditional_broker,
     is_usd_equity_symbol,
+)
+from backend.strategies import (
+    DEFAULT_MANUAL_DIR_META_MAP,
+    DEFAULT_MANUAL_DIR_POOL_100,
+)
+from backend.strategies.reverse_oscillating_grid import (
+    DEFAULT_OSC_PCT_LIST,
+    DEFAULT_TREND_PCT_LIST,
+    ReverseOscillatingGridStrategy,
+    parse_level_pct_ratios,
 )
 from backend.time_utils import (
     TZ_LABEL,
@@ -47,6 +62,28 @@ from backend.time_utils import (
 
 def _utc_today_str() -> str:
     return today_utc_str()
+
+
+DEFAULT_MANUAL_DIR_TEMPLATE: Dict[str, Any] = {
+    "order_usdt": 10.0,
+    "leverage": 5,
+    "grid_levels": 5,
+    "grid_step_pct": 0.008,
+    "grid_take_profit_pct": 0.0085,
+    "grid_range_pct": 0.046,
+    "grid_stop_loss_pct": 0.038,
+    "sl_trigger_px_type": "mark",
+    "slippage_pct": 0.0005,
+    "grid_recenter_enabled": True,
+    "use_post_only_tp": True,
+    "rev_l_pcts": "100,70,40,100,0",
+    "rev_s_pcts": "40,40,40,40,40",
+    "rev_c_pct": 100.0,
+    "rev_trail_start_level": 2,
+    "rev_trail_retracement_pct": 0.008,
+    "rev_max_level_mode": "CAP_TP",
+    "rev_breakeven_start_level": 2,
+}
 
 
 def _create_empty_stats_bucket() -> Dict[str, Any]:
@@ -81,7 +118,7 @@ def _create_empty_stats_bucket() -> Dict[str, Any]:
             "LONG_SHORT_GRID": 0,
             "REVERSE_GRID": 0,
             "TREND_GRID": 0,
-            "ADAPTIVE_GRID": 0,
+            "MANUAL_DIR_GRID": 0,
         },
         "equity_curve": [],
         "recent_trades": [],
@@ -196,6 +233,24 @@ class BidirectionalSniperEngine:
         self._active_ws_clients: int = 0
         self._last_activity_mono: float = mono_ms()
         self._active_radar_symbols: set[str] = set()
+
+        # Per-user Manual Directional Grid (`MANUAL_DIR_GRID`) symbol pool & parameter template
+        self.manual_dir_pool: List[str] = list(DEFAULT_MANUAL_DIR_POOL_100)
+        self.manual_dir_template: Dict[str, Any] = dict(DEFAULT_MANUAL_DIR_TEMPLATE)
+        self._manual_dir_batch_status: Dict[str, Any] = {
+            "running": False,
+            "batch_id": "",
+            "side": "",
+            "total": 0,
+            "done": 0,
+            "filled": 0,
+            "failed": 0,
+            "skipped": 0,
+            "uncertain": 0,
+            "started_at": 0,
+            "finished_at": 0,
+            "results": [],
+        }
 
         self.executor = ExecutionAdapter(
             get_math_state=lambda sym: self.math_states.get(sym),
@@ -389,6 +444,8 @@ class BidirectionalSniperEngine:
                         self.stats_reset_at_by_mode[mk] = int(saved_reset.get(mk) or 0)
                     except (TypeError, ValueError):
                         pass
+
+            self._load_manual_dir_pool_sync()
 
             if self.user_id > 0:
                 self.risk_config.trading_mode = "LIVE"
@@ -2412,25 +2469,41 @@ class BidirectionalSniperEngine:
                 else:
                     if tracker.active_grid_mode == "REVERSE_OSCILLATING":
                         if not tracker._has_active_slots():
-                            if not use_live_okx:
-                                tracker.mark_reconcile_verified_clean()
-                            tracker.strategy.restart_cooldown_until_mono = max(
-                                float(getattr(tracker.strategy, "restart_cooldown_until_mono", 0.0)),
-                                now_after + manual_cd_ms,
-                            )
-                            tracker.strategy.cycle_phase = "COOLDOWN" if not use_live_okx else tracker.strategy.cycle_phase
-                            tracker.strategy.restart_reason = "TP_COOLDOWN"
+                            if cfg.strategy_type == "MANUAL_DIR_GRID":
+                                if not use_live_okx:
+                                    tracker.pause_to_standby(outcome="MANUAL_STANDBY", current_mid=live_mid, cfg=cfg)
+                                else:
+                                    tracker.strategy.last_cycle_outcome = "MANUAL_STANDBY"
+                                    tracker.strategy.restart_reason = "MANUAL_STANDBY"
+                                    tracker.strategy.cycle_phase = "PENDING_RECONCILE"
+                                    tracker.strategy.needs_flat_reconcile = True
+                                    tracker.strategy.reconcile_verified = False
+                            else:
+                                if not use_live_okx:
+                                    tracker.mark_reconcile_verified_clean()
+                                tracker.strategy.restart_cooldown_until_mono = max(
+                                    float(getattr(tracker.strategy, "restart_cooldown_until_mono", 0.0)),
+                                    now_after + manual_cd_ms,
+                                )
+                                tracker.strategy.cycle_phase = "COOLDOWN" if not use_live_okx else tracker.strategy.cycle_phase
+                                tracker.strategy.restart_reason = "TP_COOLDOWN"
                     else:
                         if not tracker._has_active_slots() and live_mid > 0:
                             tracker.recenter(live_mid, cfg)
-                    tracker._post_sl_cooldown_until_mono = max(
-                        float(tracker._post_sl_cooldown_until_mono or 0.0),
-                        now_after + manual_cd_ms,
-                    )
+                    if cfg.strategy_type != "MANUAL_DIR_GRID":
+                        tracker._post_sl_cooldown_until_mono = max(
+                            float(tracker._post_sl_cooldown_until_mono or 0.0),
+                            now_after + manual_cd_ms,
+                        )
                     self.exchange_live_positions.pop(f"{symbol}:{side}", None)
+                    close_suffix = (
+                        "（已暂停待命，等待手动点击开多/开空）"
+                        if cfg.strategy_type == "MANUAL_DIR_GRID"
+                        else "（该标的暂停新开仓 3 分钟）"
+                    )
                     res = {
                         "ok": True,
-                        "message": f"{symbol} ({'多' if side == 'LONG' else '空'}) 已手动平仓并记入历史明细（该标的暂停新开仓 3 分钟）",
+                        "message": f"{symbol} ({'多' if side == 'LONG' else '空'}) 已手动平仓并记入历史明细{close_suffix}",
                     }
             elif already_settled_cnt > 0:
                 now_after = mono_ms()
@@ -2840,8 +2913,8 @@ class BidirectionalSniperEngine:
         if cfg.symbol in self.grid_trackers:
             trk_cur = self.grid_trackers[cfg.symbol]
             in_rev_post_cycle_cd = (
-                cfg.strategy_type == "REVERSE_GRID"
-                and getattr(trk_cur.strategy, "cycle_phase", "ACTIVE") in ("PENDING_RECONCILE", "COOLDOWN")
+                cfg.strategy_type in ("REVERSE_GRID", "MANUAL_DIR_GRID")
+                and getattr(trk_cur.strategy, "cycle_phase", "ACTIVE") in ("PENDING_RECONCILE", "COOLDOWN", "STANDBY")
             )
             should_clear_cd = (
                 is_new
@@ -2895,7 +2968,7 @@ class BidirectionalSniperEngine:
             "LONG_SHORT_GRID": "传统震荡网格",
             "REVERSE_GRID": "多空震荡网格",
             "TREND_GRID": "顺势突破网格",
-            "ADAPTIVE_GRID": "VCP双模式智能网格",
+            "MANUAL_DIR_GRID": "多空方向选择",
             "LEAD_LAG": "跨所脉冲狙击",
         }
         strat_label = strat_label_map.get(cfg.strategy_type, cfg.strategy_type)
@@ -2903,13 +2976,18 @@ class BidirectionalSniperEngine:
             f"切换为【{strat_label}】并更新参数" if (prev_cfg and prev_cfg.strategy_type != cfg.strategy_type) else "更新合约策略参数"
         )
         if is_grid_strategy(cfg.strategy_type):
-            if cfg.strategy_type == "REVERSE_GRID":
+            if cfg.strategy_type in ("REVERSE_GRID", "MANUAL_DIR_GRID"):
+                tail_note = (
+                    "止盈/止损后自动暂停待命（手动触发开多/开空）"
+                    if cfg.strategy_type == "MANUAL_DIR_GRID"
+                    else f"冷却={cfg.rev_tp_cooldown_min:g}m/{cfg.rev_sl_cooldown_min:g}m"
+                )
                 detail = (
                     f"单格={cfg.order_usdt:g}U×{cfg.leverage}x, 档位={cfg.grid_levels}层/侧, "
                     f"间距={cfg.grid_step_pct*100:.2f}%, 回撤={cfg.rev_trail_retracement_pct*100:.2f}%, "
                     f"全局止损={cfg.grid_stop_loss_pct*100:.2f}%({cfg.sl_trigger_px_type}), "
                     f"重锚=±{cfg.grid_range_pct*100:.2f}%, L比例={cfg.rev_l_pcts}, S比例={cfg.rev_s_pcts}, "
-                    f"C={cfg.rev_c_pct:g}%, 冷却={cfg.rev_tp_cooldown_min:g}m/{cfg.rev_sl_cooldown_min:g}m"
+                    f"C={cfg.rev_c_pct:g}%, {tail_note}"
                 )
             elif cfg.strategy_type == "LONG_SHORT_GRID":
                 detail = f"模式={cfg.grid_side_mode}, 档位={cfg.grid_levels}层/侧, 间距={cfg.grid_step_pct*100:.2f}%, 止盈={cfg.grid_take_profit_pct*100:.2f}%, 区间=±{cfg.grid_range_pct*100:.1f}%"
@@ -2998,7 +3076,7 @@ class BidirectionalSniperEngine:
                 continue
             if req.strategy_filter == "ALL_GRID" and not is_grid_strategy(cfg.strategy_type):
                 continue
-            if req.strategy_filter in ("ADAPTIVE_GRID", "TREND_GRID", "LONG_SHORT_GRID", "REVERSE_GRID") and cfg.strategy_type != req.strategy_filter:
+            if req.strategy_filter in ("MANUAL_DIR_GRID", "TREND_GRID", "LONG_SHORT_GRID", "REVERSE_GRID") and cfg.strategy_type != req.strategy_filter:
                 continue
 
             issues: List[str] = []
@@ -3019,12 +3097,13 @@ class BidirectionalSniperEngine:
 
             min_notional = 0.0
             thinnest_leg_usdt = round(float(new_cfg.order_usdt), 2)
+            is_rev_like = new_cfg.strategy_type in ("REVERSE_GRID", "MANUAL_DIR_GRID")
             if is_grid_strategy(new_cfg.strategy_type):
                 eff_rt_fee = maker_rt_fee if (new_cfg.use_post_only_tp and new_cfg.strategy_type != "TREND_GRID") else taker_rt_fee
                 # 1. Diagnose current config
                 if new_cfg.grid_step_pct < 0.0055:
                     issues.append(f"网格步长偏窄 ({new_cfg.grid_step_pct*100:.2f}% < 推荐 0.60%)")
-                if new_cfg.strategy_type != "REVERSE_GRID":
+                if not is_rev_like:
                     if new_cfg.grid_take_profit_pct < new_cfg.grid_step_pct - 1e-6:
                         issues.append(
                             f"止盈低于步长倒挂 (TP={new_cfg.grid_take_profit_pct*100:.2f}% < Step={new_cfg.grid_step_pct*100:.2f}%)"
@@ -3038,15 +3117,15 @@ class BidirectionalSniperEngine:
                         f"网格步长未覆盖双边费率 ({new_cfg.grid_step_pct*100:.2f}% ≤ {eff_rt_fee*100:.2f}%)"
                     )
                 total_span = int(new_cfg.grid_levels) * float(new_cfg.grid_step_pct)
-                if new_cfg.strategy_type not in ("TREND_GRID", "REVERSE_GRID") and total_span > new_cfg.grid_range_pct + 1e-6:
+                if new_cfg.strategy_type not in ("TREND_GRID", "REVERSE_GRID", "MANUAL_DIR_GRID") and total_span > new_cfg.grid_range_pct + 1e-6:
                     issues.append(
                         f"层数×步长超出区间会裁层 ({new_cfg.grid_levels}层×{new_cfg.grid_step_pct*100:.2f}%={total_span*100:.2f}% > 区间±{new_cfg.grid_range_pct*100:.1f}%)"
                     )
-                if new_cfg.strategy_type in ("LONG_SHORT_GRID", "ADAPTIVE_GRID") and new_cfg.grid_stop_loss_pct <= new_cfg.grid_range_pct:
+                if new_cfg.strategy_type == "LONG_SHORT_GRID" and new_cfg.grid_stop_loss_pct <= new_cfg.grid_range_pct:
                     issues.append(
                         f"止损小于等于区间 (SL={new_cfg.grid_stop_loss_pct*100:.1f}% ≤ Range={new_cfg.grid_range_pct*100:.1f}%)"
                     )
-                elif new_cfg.strategy_type == "REVERSE_GRID" and new_cfg.grid_stop_loss_pct <= new_cfg.grid_step_pct + 1e-6:
+                elif is_rev_like and new_cfg.grid_stop_loss_pct <= new_cfg.grid_step_pct + 1e-6:
                     issues.append(
                         f"全局止损距离小于等于步长 (SL={new_cfg.grid_stop_loss_pct*100:.2f}% ≤ Step={new_cfg.grid_step_pct*100:.2f}%)"
                     )
@@ -3055,13 +3134,7 @@ class BidirectionalSniperEngine:
                     issues.append(
                         f"杠杆折算保证金止损偏高 ({new_cfg.grid_stop_loss_pct*100:.1f}%×{new_cfg.leverage}x={sl_roe_pct_cur:.0f}%)"
                     )
-                if new_cfg.strategy_type == "REVERSE_GRID":
-                    from backend.strategies.reverse_oscillating_grid import (
-                        DEFAULT_OSC_PCT_LIST,
-                        DEFAULT_TREND_PCT_LIST,
-                        ReverseOscillatingGridStrategy,
-                        parse_level_pct_ratios,
-                    )
+                if is_rev_like:
                     rev_n = max(1, int(new_cfg.grid_levels))
                     rev_l_r = parse_level_pct_ratios(new_cfg.rev_l_pcts, rev_n, DEFAULT_TREND_PCT_LIST, min_first_pct=1.0)
                     rev_s_r = parse_level_pct_ratios(new_cfg.rev_s_pcts, rev_n, DEFAULT_OSC_PCT_LIST, min_first_pct=0.0)
@@ -3071,7 +3144,7 @@ class BidirectionalSniperEngine:
                         active_ratios.append(float(new_cfg.rev_c_pct) / 100.0)
                     if active_ratios:
                         thinnest_leg_usdt = round(float(new_cfg.order_usdt) * min(active_ratios), 2)
-                if new_cfg.strategy_type in ("TREND_GRID", "ADAPTIVE_GRID"):
+                if new_cfg.strategy_type == "TREND_GRID":
                     dz_span = new_cfg.trend_dead_zone_mult * new_cfg.grid_step_pct
                     if dz_span > new_cfg.grid_range_pct:
                         issues.append(
@@ -3096,16 +3169,16 @@ class BidirectionalSniperEngine:
                     elif (
                         ref_px > 0
                         and min_notional > 0
-                        and new_cfg.strategy_type == "REVERSE_GRID"
+                        and is_rev_like
                         and min_notional > thinnest_leg_usdt * 1.02
                     ):
                         issues.append(
-                            f"多空震荡最薄层({thinnest_leg_usdt:.1f}U)低于OKX最小开仓额({min_notional:.1f}U)"
+                            f"多空网格最薄层({thinnest_leg_usdt:.1f}U)低于OKX最小开仓额({min_notional:.1f}U)"
                         )
                     elif (
                         ref_px > 0
                         and min_notional > 0
-                        and new_cfg.strategy_type in ("TREND_GRID", "ADAPTIVE_GRID")
+                        and new_cfg.strategy_type == "TREND_GRID"
                         and new_cfg.trend_pyramid_decay
                         and min_notional > thinnest_leg_usdt * 1.05
                     ):
@@ -3173,7 +3246,7 @@ class BidirectionalSniperEngine:
                         changed = True
                     if (
                         req.trend_dead_zone_mult is not None
-                        and new_cfg.strategy_type in ("TREND_GRID", "ADAPTIVE_GRID")
+                        and new_cfg.strategy_type == "TREND_GRID"
                         and abs(new_cfg.trend_dead_zone_mult - req.trend_dead_zone_mult) > 1e-6
                     ):
                         new_cfg.trend_dead_zone_mult = round(float(req.trend_dead_zone_mult), 3)
@@ -3181,13 +3254,13 @@ class BidirectionalSniperEngine:
                         changed = True
                     if (
                         req.trend_trailing_mult is not None
-                        and new_cfg.strategy_type in ("TREND_GRID", "ADAPTIVE_GRID")
+                        and new_cfg.strategy_type == "TREND_GRID"
                         and abs(new_cfg.trend_trailing_mult - req.trend_trailing_mult) > 1e-6
                     ):
                         new_cfg.trend_trailing_mult = round(float(req.trend_trailing_mult), 3)
                         fixes.append(f"追踪倍率→{new_cfg.trend_trailing_mult:g}x")
                         changed = True
-                    if new_cfg.strategy_type == "REVERSE_GRID":
+                    if is_rev_like:
                         for attr_k, lbl_k in (
                             ("rev_l_pcts", "顺势L比例"),
                             ("rev_s_pcts", "逆向S比例"),
@@ -3232,7 +3305,7 @@ class BidirectionalSniperEngine:
                                 fixes.append(f"联动扩宽区间→±{new_cfg.grid_range_pct*100:.2f}%")
                                 changed = True
                         # Honor explicit user-requested stop-loss: shrink range instead of overwriting their SL!
-                        if new_cfg.strategy_type in ("LONG_SHORT_GRID", "ADAPTIVE_GRID") and new_cfg.grid_stop_loss_pct <= new_cfg.grid_range_pct:
+                        if new_cfg.strategy_type == "LONG_SHORT_GRID" and new_cfg.grid_stop_loss_pct <= new_cfg.grid_range_pct:
                             if req.grid_stop_loss_pct is not None:
                                 new_rng = round(max(0.005, new_cfg.grid_stop_loss_pct * 0.85), 4)
                                 if abs(new_cfg.grid_range_pct - new_rng) > 1e-6:
@@ -3243,11 +3316,11 @@ class BidirectionalSniperEngine:
                                 new_cfg.grid_stop_loss_pct = round(min(0.90, new_cfg.grid_range_pct + 0.015), 4)
                                 fixes.append(f"修正止损→{new_cfg.grid_stop_loss_pct*100:.1f}%")
                                 changed = True
-                        elif new_cfg.strategy_type == "REVERSE_GRID" and new_cfg.grid_stop_loss_pct <= new_cfg.grid_step_pct + 1e-6:
+                        elif is_rev_like and new_cfg.grid_stop_loss_pct <= new_cfg.grid_step_pct + 1e-6:
                             new_cfg.grid_stop_loss_pct = round(min(0.90, max(new_cfg.grid_range_pct + 0.003, new_cfg.grid_step_pct * 2.5, new_cfg.grid_step_pct + 0.005)), 4)
                             fixes.append(f"修正单格止损→{new_cfg.grid_stop_loss_pct*100:.2f}%")
                             changed = True
-                        if new_cfg.strategy_type in ("TREND_GRID", "ADAPTIVE_GRID"):
+                        if new_cfg.strategy_type == "TREND_GRID":
                             dz_span = new_cfg.trend_dead_zone_mult * new_cfg.grid_step_pct
                             if dz_span > new_cfg.grid_range_pct:
                                 new_cfg.grid_range_pct = round(min(0.80, dz_span * 1.5), 4)
@@ -3256,13 +3329,7 @@ class BidirectionalSniperEngine:
                                 if req.grid_stop_loss_pct is None and new_cfg.grid_stop_loss_pct <= new_cfg.grid_range_pct:
                                     new_cfg.grid_stop_loss_pct = round(min(0.90, new_cfg.grid_range_pct + 0.015), 4)
                     # Recompute post-apply thinnest leg for report accuracy
-                    if new_cfg.strategy_type == "REVERSE_GRID":
-                        from backend.strategies.reverse_oscillating_grid import (
-                            DEFAULT_OSC_PCT_LIST,
-                            DEFAULT_TREND_PCT_LIST,
-                            ReverseOscillatingGridStrategy,
-                            parse_level_pct_ratios,
-                        )
+                    if is_rev_like:
                         rev_n2 = max(1, int(new_cfg.grid_levels))
                         rev_l_r2 = parse_level_pct_ratios(new_cfg.rev_l_pcts, rev_n2, DEFAULT_TREND_PCT_LIST, min_first_pct=1.0)
                         rev_s_r2 = parse_level_pct_ratios(new_cfg.rev_s_pcts, rev_n2, DEFAULT_OSC_PCT_LIST, min_first_pct=0.0)
@@ -3271,7 +3338,7 @@ class BidirectionalSniperEngine:
                         if float(new_cfg.rev_c_pct or 0.0) > 0:
                             active_r2.append(float(new_cfg.rev_c_pct) / 100.0)
                         thinnest_leg_usdt = round(float(new_cfg.order_usdt) * min(active_r2), 2) if active_r2 else round(float(new_cfg.order_usdt), 2)
-                    elif new_cfg.strategy_type in ("TREND_GRID", "ADAPTIVE_GRID") and new_cfg.trend_pyramid_decay and int(new_cfg.grid_levels) > 1:
+                    elif new_cfg.strategy_type == "TREND_GRID" and new_cfg.trend_pyramid_decay and int(new_cfg.grid_levels) > 1:
                         w_list2 = calc_pyramid_weights(int(new_cfg.grid_levels), True)
                         thinnest_leg_usdt = round(float(new_cfg.order_usdt) * int(new_cfg.grid_levels) * min(w_list2), 2)
                     else:
@@ -3357,6 +3424,1177 @@ class BidirectionalSniperEngine:
             "maker_round_trip_fee_pct": round(maker_rt_fee * 100.0, 3),
             "message": msg,
             "items": items,
+        }
+
+    # ==================== Manual Directional Grid (`MANUAL_DIR_GRID`) Pool & One-Click Execution ====================
+
+    @staticmethod
+    def _normalize_okx_swap_input(raw: str) -> str:
+        s = str(raw or "").strip().upper()
+        if not s:
+            return ""
+        if s.endswith("-USDT-SWAP"):
+            return okx_inst_id_to_unified(s)
+        if "/" not in s and ":" not in s:
+            s = f"{s}/USDT:USDT"
+        elif s.endswith("/USDT"):
+            s = f"{s}:USDT"
+        return canonicalize_unified_symbol(s)
+
+    @staticmethod
+    def _sanitize_manual_dir_template(raw: Optional[Dict[str, Any]], base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        tpl = dict(base or DEFAULT_MANUAL_DIR_TEMPLATE)
+        if not isinstance(raw, dict):
+            return tpl
+        float_bounds = {
+            "order_usdt": (1.0, 500000.0, 2),
+            "grid_step_pct": (0.0005, 0.25, 6),
+            "grid_take_profit_pct": (0.0005, 0.30, 6),
+            "grid_range_pct": (0.005, 0.80, 4),
+            "grid_stop_loss_pct": (0.002, 0.90, 6),
+            "slippage_pct": (0.0, 0.05, 6),
+            "rev_c_pct": (0.0, 300.0, 2),
+            "rev_trail_retracement_pct": (0.001, 0.25, 6),
+        }
+        for k, (lo, hi, dec) in float_bounds.items():
+            if k in raw and raw[k] is not None:
+                try:
+                    v = float(raw[k])
+                    if math.isfinite(v):
+                        tpl[k] = round(max(lo, min(hi, v)), dec)
+                except (TypeError, ValueError):
+                    pass
+        int_bounds = {
+            "leverage": (1, 100),
+            "grid_levels": (1, 20),
+            "rev_trail_start_level": (1, 20),
+            "rev_breakeven_start_level": (0, 20),
+        }
+        for k, (lo, hi) in int_bounds.items():
+            if k in raw and raw[k] is not None:
+                try:
+                    tpl[k] = max(lo, min(hi, int(raw[k])))
+                except (TypeError, ValueError):
+                    pass
+        for bk in ("grid_recenter_enabled", "use_post_only_tp"):
+            if bk in raw and raw[bk] is not None:
+                tpl[bk] = bool(raw[bk])
+        if raw.get("sl_trigger_px_type") in ("mark", "last"):
+            tpl["sl_trigger_px_type"] = str(raw["sl_trigger_px_type"])
+        if raw.get("rev_max_level_mode") in ("CAP_TP", "TRAIL_ONLY"):
+            tpl["rev_max_level_mode"] = str(raw["rev_max_level_mode"])
+        for sk in ("rev_l_pcts", "rev_s_pcts"):
+            if sk in raw and isinstance(raw[sk], str) and raw[sk].strip():
+                tpl[sk] = raw[sk].strip()[:120]
+        return tpl
+
+    def _load_manual_dir_pool_sync(self):
+        if self.is_guest_preview:
+            self.manual_dir_pool = list(DEFAULT_MANUAL_DIR_POOL_100)
+            self.manual_dir_template = dict(DEFAULT_MANUAL_DIR_TEMPLATE)
+            return
+        saved = self.db.load_runtime_setting_sync("manual_dir_pool", user_id=self.user_id)
+        if isinstance(saved, dict):
+            raw_syms = saved.get("symbols")
+            if isinstance(raw_syms, list):
+                seen: set[str] = set()
+                cleaned: List[str] = []
+                for s in raw_syms:
+                    ns = self._normalize_okx_swap_input(str(s))
+                    if ns and ns not in seen:
+                        seen.add(ns)
+                        cleaned.append(ns)
+                self.manual_dir_pool = cleaned
+            else:
+                self.manual_dir_pool = list(DEFAULT_MANUAL_DIR_POOL_100)
+            self.manual_dir_template = self._sanitize_manual_dir_template(saved.get("template"))
+        else:
+            self.manual_dir_pool = list(DEFAULT_MANUAL_DIR_POOL_100)
+            self.manual_dir_template = dict(DEFAULT_MANUAL_DIR_TEMPLATE)
+
+    def _save_manual_dir_pool_sync(self):
+        if self.is_guest_preview:
+            return
+        try:
+            self.db.save_runtime_setting_sync(
+                "manual_dir_pool",
+                {
+                    "symbols": list(self.manual_dir_pool),
+                    "template": dict(self.manual_dir_template),
+                    "updated_at": wall_ms(),
+                },
+                user_id=self.user_id,
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _infer_manual_dir_category_and_name(sym: str, spec: Optional[dict] = None) -> Tuple[str, str]:
+        meta = DEFAULT_MANUAL_DIR_META_MAP.get(sym)
+        if meta:
+            return str(meta["category"]), str(meta["name"])
+        base = sym.split("/")[0] if "/" in sym else sym
+        cat_code = str((spec or {}).get("instCategory") or "").strip()
+        if cat_code == "3":
+            cat = "US_STOCK"
+        elif cat_code == "4":
+            cat = "COMMODITY"
+        else:
+            cat = "CRYPTO"
+        name = SP500_SYMBOL_NAMES.get(base, base)
+        return cat, name
+
+    @staticmethod
+    def _infer_symbol_precision_from_spec(sym: str, ref_px: float, spec: Optional[dict] = None) -> Tuple[int, int, float]:
+        if ref_px <= 0:
+            p_prec, q_prec, min_q = 4, 2, 0.01
+        elif ref_px >= 10000:
+            p_prec, q_prec, min_q = 1, 4, 0.001
+        elif ref_px >= 1000:
+            p_prec, q_prec, min_q = 2, 3, 0.001
+        elif ref_px >= 10:
+            p_prec, q_prec, min_q = 2, 2, 0.01
+        elif ref_px >= 1:
+            p_prec, q_prec, min_q = 4, 1, 0.1
+        elif ref_px >= 0.01:
+            p_prec, q_prec, min_q = 5, 0, 1.0
+        else:
+            p_prec, q_prec, min_q = 7, 0, 10.0
+
+        if spec:
+            tick_str = str(spec.get("tickSz_str") or "")
+            if "." in tick_str:
+                p_prec = min(12, max(p_prec, len(tick_str.rstrip("0").split(".")[1])))
+            lot_str = str(spec.get("lotSz_str") or spec.get("lotSz") or "1")
+            ct_str = str(spec.get("ctVal_str") or spec.get("ctVal") or "1")
+            try:
+                step_dec_str = format((Decimal(lot_str) * Decimal(ct_str)).normalize(), "f")
+                if "." in step_dec_str:
+                    q_prec = min(12, max(q_prec, len(step_dec_str.rstrip("0").split(".")[1])))
+            except Exception:
+                pass
+            min_base = float(spec.get("minSz") or 0.0) * float(spec.get("ctVal") or 1.0)
+            if min_base > 0:
+                min_q = round(min_base, 8)
+        return p_prec, q_prec, min_q
+
+    def _resolve_live_bbo_for_symbol(
+        self, sym: str, allow_default_fallback: bool = False
+    ) -> Tuple[float, float, float]:
+        f_bbo = self.gateway.real_follower_bbo.get(sym)
+        if f_bbo and float(f_bbo[0]) > 0 and float(f_bbo[1]) > 0:
+            bid, ask = float(f_bbo[0]), float(f_bbo[1])
+            return bid, ask, (bid + ask) * 0.5
+        ms = self.math_states.get(sym)
+        if ms and ms.latest_follower and ms.latest_follower.bid > 0 and ms.latest_follower.ask > 0:
+            bid = float(ms.latest_follower.bid)
+            ask = float(ms.latest_follower.ask)
+            return bid, ask, (bid + ask) * 0.5
+        if allow_default_fallback:
+            px = float(get_default_base_price(sym) or 0.0)
+            if px > 0:
+                return px * 0.9998, px * 1.0002, px
+        return 0.0, 0.0, 0.0
+
+    def _build_manual_dir_symbol_cfg(
+        self,
+        sym: str,
+        ref_px: float,
+        spec: Optional[dict] = None,
+        order_usdt_override: Optional[float] = None,
+    ) -> SymbolStrategy:
+        tpl = self._sanitize_manual_dir_template(self.manual_dir_template)
+        p_prec, q_prec, min_q = self._infer_symbol_precision_from_spec(sym, ref_px, spec)
+        eff_order = round(float(order_usdt_override if order_usdt_override is not None else tpl["order_usdt"]), 2)
+        return SymbolStrategy(
+            symbol=sym,
+            exchange_id="okx",
+            strategy_type="MANUAL_DIR_GRID",
+            is_running=True,
+            direction="BOTH",
+            order_usdt=eff_order,
+            leverage=int(tpl["leverage"]),
+            price_precision=p_prec,
+            qty_precision=q_prec,
+            min_qty=min_q,
+            grid_levels=int(tpl["grid_levels"]),
+            grid_step_pct=float(tpl["grid_step_pct"]),
+            grid_take_profit_pct=float(tpl["grid_take_profit_pct"]),
+            grid_range_pct=float(tpl["grid_range_pct"]),
+            grid_stop_loss_pct=float(tpl["grid_stop_loss_pct"]),
+            sl_trigger_px_type=str(tpl["sl_trigger_px_type"]),
+            slippage_pct=float(tpl["slippage_pct"]),
+            grid_side_mode="LONG_SHORT",
+            grid_recenter_enabled=bool(tpl["grid_recenter_enabled"]),
+            use_post_only_tp=bool(tpl["use_post_only_tp"]),
+            rev_l_pcts=str(tpl["rev_l_pcts"]),
+            rev_s_pcts=str(tpl["rev_s_pcts"]),
+            rev_c_pct=float(tpl["rev_c_pct"]),
+            rev_trail_start_level=int(tpl["rev_trail_start_level"]),
+            rev_trail_retracement_pct=float(tpl["rev_trail_retracement_pct"]),
+            rev_max_level_mode=str(tpl["rev_max_level_mode"]),
+            rev_breakeven_start_level=int(tpl["rev_breakeven_start_level"]),
+        )
+
+    def get_manual_dir_pool_status(self) -> Dict[str, Any]:
+        cur_mode = self.risk_config.trading_mode
+        tpl = self._sanitize_manual_dir_template(self.manual_dir_template)
+        items: List[Dict[str, Any]] = []
+        summary = {
+            "total": 0,
+            "crypto_count": 0,
+            "us_stock_count": 0,
+            "commodity_count": 0,
+            "running_long": 0,
+            "running_short": 0,
+            "launching": 0,
+            "pending_reconcile": 0,
+            "tp_standby": 0,
+            "sl_standby": 0,
+            "manual_standby": 0,
+            "standby": 0,
+            "conflict_other": 0,
+            "eligible_now": 0,
+            "total_unrealized_usdt": 0.0,
+            "total_notional_usdt": 0.0,
+        }
+
+        strat_labels = {
+            "REVERSE_GRID": "多空震荡网格",
+            "LONG_SHORT_GRID": "传统震荡网格",
+            "TREND_GRID": "顺势突破网格",
+            "LEAD_LAG": "跨所脉冲狙击",
+            "MANUAL_DIR_GRID": "多空方向选择",
+        }
+
+        pool_order = list(self.manual_dir_pool)
+        pool_set = set(pool_order)
+        # Also include any manually-created MANUAL_DIR_GRID strategy symbol not yet in pool
+        extra_manual = [
+            sym
+            for sym, c in self.strategies.items()
+            if c.strategy_type == "MANUAL_DIR_GRID" and sym not in pool_set
+        ]
+
+        for sym in pool_order + extra_manual:
+            in_pool = sym in pool_set
+            spec = get_okx_instrument_spec(sym)
+            cat, cn_name = self._infer_manual_dir_category_and_name(sym, spec)
+            _, _, live_mid = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=self.is_guest_preview)
+            if live_mid <= 0:
+                live_mid = float(get_default_base_price(sym) or 0.0)
+            min_notional = 0.0
+            if spec and live_mid > 0:
+                min_notional = round(float(spec.get("minSz") or 0.0) * float(spec.get("ctVal") or 1.0) * live_mid, 2)
+
+            cfg = self.strategies.get(sym)
+            tracker = self.grid_trackers.get(sym)
+            in_strategies = cfg is not None
+            eff_order_usdt = float(cfg.order_usdt) if (cfg and cfg.strategy_type == "MANUAL_DIR_GRID") else float(tpl["order_usdt"])
+            eff_leverage = int(cfg.leverage) if (cfg and cfg.strategy_type == "MANUAL_DIR_GRID") else int(tpl["leverage"])
+
+            open_slots = 0
+            unrealized_usdt = 0.0
+            notional_usdt = 0.0
+            for gk, pos in self.active_grid_positions.items():
+                if pos.get("symbol") == sym and pos.get("mode", cur_mode) == cur_mode:
+                    open_slots += 1
+                    unrealized_usdt += float(pos.get("unrealized_usdt") or 0.0)
+                    notional_usdt += float(pos.get("notional_usdt") or 0.0)
+
+            has_live_ex_pos = (
+                cur_mode == "LIVE"
+                and (f"{sym}:LONG" in self.exchange_live_positions or f"{sym}:SHORT" in self.exchange_live_positions)
+            )
+            conflict_strategy = ""
+            conflict_strategy_label = ""
+            locked_mode = "NONE"
+            cycle_phase = "STANDBY"
+            last_cycle_outcome = ""
+            last_launched_side = ""
+
+            if cfg is not None and cfg.strategy_type != "MANUAL_DIR_GRID":
+                status = "CONFLICT_OTHER"
+                conflict_strategy = cfg.strategy_type
+                conflict_strategy_label = strat_labels.get(cfg.strategy_type, cfg.strategy_type)
+            elif cfg is not None and cfg.strategy_type == "MANUAL_DIR_GRID" and tracker is not None:
+                snap = tracker.get_snapshot()
+                locked_mode = str(snap.get("locked_mode") or "NONE")
+                cycle_phase = str(snap.get("cycle_phase") or "STANDBY")
+                last_cycle_outcome = str(snap.get("last_cycle_outcome") or "")
+                last_launched_side = str(snap.get("last_launched_side") or "")
+                if locked_mode == "LONG" or (open_slots > 0 and any(p.get("side") == "LONG" for p in self.active_grid_positions.values() if p.get("symbol") == sym)):
+                    status = "RUNNING_LONG"
+                elif locked_mode == "SHORT" or (open_slots > 0 and any(p.get("side") == "SHORT" for p in self.active_grid_positions.values() if p.get("symbol") == sym)):
+                    status = "RUNNING_SHORT"
+                elif cycle_phase == "LAUNCHING":
+                    status = "LAUNCHING"
+                elif cycle_phase == "PENDING_RECONCILE" or tracker.needs_post_cycle_flat_reconcile():
+                    status = "PENDING_RECONCILE"
+                elif has_live_ex_pos:
+                    status = "RUNNING_LONG" if f"{sym}:LONG" in self.exchange_live_positions else "RUNNING_SHORT"
+                elif last_cycle_outcome == "TP_STANDBY":
+                    status = "TP_STANDBY"
+                elif last_cycle_outcome == "SL_STANDBY":
+                    status = "SL_STANDBY"
+                elif last_cycle_outcome == "MANUAL_STANDBY":
+                    status = "MANUAL_STANDBY"
+                else:
+                    status = "STANDBY"
+            elif has_live_ex_pos:
+                status = "CONFLICT_OTHER"
+                conflict_strategy = "EXCHANGE_OPEN"
+                conflict_strategy_label = "交易所已有未托管仓位"
+            else:
+                status = "STANDBY"
+
+            eligible_now = status in ("STANDBY", "TP_STANDBY", "SL_STANDBY", "MANUAL_STANDBY")
+            if in_pool:
+                summary["total"] += 1
+                if cat == "CRYPTO":
+                    summary["crypto_count"] += 1
+                elif cat == "US_STOCK":
+                    summary["us_stock_count"] += 1
+                else:
+                    summary["commodity_count"] += 1
+
+            if status == "RUNNING_LONG":
+                summary["running_long"] += 1
+            elif status == "RUNNING_SHORT":
+                summary["running_short"] += 1
+            elif status == "LAUNCHING":
+                summary["launching"] += 1
+            elif status == "PENDING_RECONCILE":
+                summary["pending_reconcile"] += 1
+            elif status == "TP_STANDBY":
+                summary["tp_standby"] += 1
+            elif status == "SL_STANDBY":
+                summary["sl_standby"] += 1
+            elif status == "MANUAL_STANDBY":
+                summary["manual_standby"] += 1
+            elif status == "CONFLICT_OTHER":
+                summary["conflict_other"] += 1
+            else:
+                summary["standby"] += 1
+
+            if eligible_now:
+                summary["eligible_now"] += 1
+            if cfg and cfg.strategy_type == "MANUAL_DIR_GRID":
+                summary["total_unrealized_usdt"] = round(summary["total_unrealized_usdt"] + unrealized_usdt, 4)
+                summary["total_notional_usdt"] = round(summary["total_notional_usdt"] + notional_usdt, 2)
+
+            items.append(
+                {
+                    "symbol": sym,
+                    "base": sym.split("/")[0],
+                    "name": cn_name,
+                    "category": cat,
+                    "in_pool": in_pool,
+                    "in_default_100": sym in DEFAULT_MANUAL_DIR_META_MAP,
+                    "in_strategies": in_strategies,
+                    "live_price": round(live_mid, 6) if live_mid < 10 else round(live_mid, 3),
+                    "min_notional_usdt": min_notional,
+                    "min_notional_warning": bool(min_notional > 0 and min_notional > eff_order_usdt * 1.02),
+                    "order_usdt": round(eff_order_usdt, 2),
+                    "leverage": eff_leverage,
+                    "status": status,
+                    "eligible_now": eligible_now,
+                    "locked_mode": locked_mode,
+                    "cycle_phase": cycle_phase,
+                    "last_cycle_outcome": last_cycle_outcome,
+                    "last_launched_side": last_launched_side,
+                    "open_slots": open_slots,
+                    "notional_usdt": round(notional_usdt, 2),
+                    "unrealized_usdt": round(unrealized_usdt, 4),
+                    "conflict_strategy": conflict_strategy,
+                    "conflict_strategy_label": conflict_strategy_label,
+                }
+            )
+
+        _, follower_ex = self.get_leader_And_follower_cfg()
+        f_api_key = (follower_ex.get("api_key") or "").strip() if not self.is_guest_preview else ""
+        okx_meta = self.executor._get_okx_meta(f_api_key) if f_api_key else {}
+        raw_avail = self.executor._usdt_avail_by_key.get(f_api_key, okx_meta.get("usdt_avail_usdt", 0.0)) if f_api_key else 0.0
+        usdt_avail = 0.0 if self.is_guest_preview else round(float(raw_avail or 0.0), 2)
+        cur_exp = round(self._compute_current_exposure(cur_mode), 2)
+        max_exp = round(float(self.risk_config.max_exposure_usdt), 2)
+
+        return {
+            "ok": True,
+            "pool": items,
+            "summary": summary,
+            "template": tpl,
+            "default_pool_size": len(DEFAULT_MANUAL_DIR_POOL_100),
+            "account_budget": {
+                "trading_mode": cur_mode,
+                "trading_active": bool(self.trading_active_by_mode.get(cur_mode, False)),
+                "kill_switch_active": bool(self.risk_config.kill_switch_active),
+                "usdt_avail_usdt": usdt_avail,
+                "max_exposure_usdt": max_exp,
+                "current_exposure_usdt": cur_exp,
+                "remaining_exposure_usdt": round(max(0.0, max_exp - cur_exp), 2),
+            },
+            "batch_status": dict(self._manual_dir_batch_status),
+        }
+
+    async def search_manual_dir_okx_catalog(
+        self, query: str = "", category: str = "ALL", limit: int = 80
+    ) -> Dict[str, Any]:
+        if not _OKX_INSTRUMENT_CACHE and self._has_running_loop():
+            try:
+                await self.gateway.fetch_exchange_instruments()
+            except Exception:
+                pass
+
+        q = str(query or "").strip().upper()
+        cat_filter = str(category or "ALL").strip().upper()
+        max_items = max(10, min(300, int(limit or 80)))
+        pool_set = set(self.manual_dir_pool)
+        results: List[Dict[str, Any]] = []
+
+        # Combine live OKX instrument cache (544 swaps) with default top-100 metadata so search works offline/in tests too
+        seen_syms: set[str] = set()
+        candidates: List[Tuple[str, Optional[dict]]] = []
+        for inst_id, spec in _OKX_INSTRUMENT_CACHE.items():
+            if not str(inst_id).endswith("-USDT-SWAP"):
+                continue
+            if spec.get("state") not in (None, "", "live", "preopen"):
+                continue
+            sym = okx_inst_id_to_unified(inst_id)
+            if sym not in seen_syms:
+                seen_syms.add(sym)
+                candidates.append((sym, spec))
+        for sym in DEFAULT_MANUAL_DIR_POOL_100:
+            if sym not in seen_syms:
+                seen_syms.add(sym)
+                candidates.append((sym, get_okx_instrument_spec(sym)))
+
+        for sym, spec in candidates:
+            cat, cn_name = self._infer_manual_dir_category_and_name(sym, spec)
+            if cat_filter in ("CRYPTO", "US_STOCK", "COMMODITY") and cat != cat_filter:
+                continue
+            base = sym.split("/")[0]
+            inst_id = to_okx_inst_id(sym)
+            if q:
+                if (
+                    q not in base.upper()
+                    and q not in sym.upper()
+                    and q not in inst_id.upper()
+                    and q not in cn_name.upper()
+                ):
+                    continue
+            _, _, live_mid = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=False)
+            min_notional = 0.0
+            if spec and live_mid > 0:
+                min_notional = round(float(spec.get("minSz") or 0.0) * float(spec.get("ctVal") or 1.0) * live_mid, 2)
+            rank = 0
+            if q and base.upper() == q:
+                rank = 0
+            elif q and base.upper().startswith(q):
+                rank = 1
+            elif sym in DEFAULT_MANUAL_DIR_META_MAP:
+                rank = 2
+            else:
+                rank = 3
+            results.append(
+                {
+                    "symbol": sym,
+                    "base": base,
+                    "inst_id": inst_id,
+                    "name": cn_name,
+                    "category": cat,
+                    "in_pool": sym in pool_set,
+                    "in_default_100": sym in DEFAULT_MANUAL_DIR_META_MAP,
+                    "live_price": round(live_mid, 6) if 0 < live_mid < 10 else round(live_mid, 3),
+                    "min_notional_usdt": min_notional,
+                    "_rank": rank,
+                }
+            )
+
+        results.sort(key=lambda r: (r["_rank"], r["base"]))
+        trimmed = [{k: v for k, v in r.items() if k != "_rank"} for r in results[:max_items]]
+        return {
+            "ok": True,
+            "total_catalog": len(candidates),
+            "matched_count": len(results),
+            "items": trimmed,
+        }
+
+    async def update_manual_dir_pool(self, req: ManualDirPoolUpdateRequest) -> Dict[str, Any]:
+        action = req.action
+        added: List[str] = []
+        removed: List[str] = []
+        rejected: List[Dict[str, str]] = []
+        updated_strategies_count = 0
+
+        if action == "reset_default":
+            self.manual_dir_pool = list(DEFAULT_MANUAL_DIR_POOL_100)
+            msg = f"已恢复 OKX 默认前 {len(self.manual_dir_pool)} 标的池（50 加密 + 50 美股/大宗永续合约）"
+        elif action == "add":
+            if not _OKX_INSTRUMENT_CACHE and self._has_running_loop() and not self.is_guest_preview:
+                try:
+                    await self.gateway.fetch_exchange_instruments()
+                except Exception:
+                    pass
+            existing_set = set(self.manual_dir_pool)
+            for raw_s in req.symbols or []:
+                sym = self._normalize_okx_swap_input(raw_s)
+                if not sym:
+                    continue
+                if sym in existing_set:
+                    continue
+                spec = get_okx_instrument_spec(sym)
+                if spec is None and _OKX_INSTRUMENT_CACHE and self._has_running_loop() and not self.is_guest_preview:
+                    try:
+                        probe = await self.gateway.probe_okx_swap_and_ticker(sym)
+                        spec = probe.get("okx_spec")
+                    except Exception:
+                        spec = None
+                if _OKX_INSTRUMENT_CACHE and spec is None and sym not in DEFAULT_MANUAL_DIR_META_MAP:
+                    rejected.append({"symbol": sym, "reason": f"OKX 未上线 {to_okx_inst_id(sym)} 永续合约"})
+                    continue
+                if spec and spec.get("state") not in (None, "", "live", "preopen"):
+                    rejected.append({"symbol": sym, "reason": f"合约状态为 {spec.get('state')}，暂不可交易"})
+                    continue
+                self.manual_dir_pool.append(sym)
+                existing_set.add(sym)
+                added.append(sym)
+            if added:
+                msg = f"已添加 {len(added)} 个标的至多空选择标的池（当前共 {len(self.manual_dir_pool)} 个）"
+            elif rejected:
+                msg = f"未添加新标的：{rejected[0]['symbol']} ({rejected[0]['reason']})"
+            else:
+                msg = "所选标的已在标的池中"
+        elif action == "remove":
+            rm_set = {self._normalize_okx_swap_input(s) for s in (req.symbols or []) if str(s).strip()}
+            before = list(self.manual_dir_pool)
+            self.manual_dir_pool = [s for s in before if s not in rm_set]
+            removed = [s for s in before if s in rm_set]
+            msg = f"已从标的池移除 {len(removed)} 个标的（剩余 {len(self.manual_dir_pool)} 个；已开仓位不受影响）"
+        elif action == "replace":
+            seen: set[str] = set()
+            new_pool: List[str] = []
+            for raw_s in req.symbols or []:
+                sym = self._normalize_okx_swap_input(raw_s)
+                if sym and sym not in seen:
+                    seen.add(sym)
+                    new_pool.append(sym)
+            self.manual_dir_pool = new_pool
+            msg = f"已更新多空选择标的池，共 {len(self.manual_dir_pool)} 个标的"
+        elif action == "update_template":
+            self.manual_dir_template = self._sanitize_manual_dir_template(req.template, base=self.manual_dir_template)
+            if req.apply_template_to_existing:
+                tpl = self.manual_dir_template
+                for sym, cfg in list(self.strategies.items()):
+                    if cfg.strategy_type != "MANUAL_DIR_GRID":
+                        continue
+                    new_cfg = cfg.model_copy(
+                        update={
+                            "order_usdt": float(tpl["order_usdt"]),
+                            "leverage": int(tpl["leverage"]),
+                            "grid_levels": int(tpl["grid_levels"]),
+                            "grid_step_pct": float(tpl["grid_step_pct"]),
+                            "grid_take_profit_pct": float(tpl["grid_take_profit_pct"]),
+                            "grid_range_pct": float(tpl["grid_range_pct"]),
+                            "grid_stop_loss_pct": float(tpl["grid_stop_loss_pct"]),
+                            "sl_trigger_px_type": str(tpl["sl_trigger_px_type"]),
+                            "slippage_pct": float(tpl["slippage_pct"]),
+                            "grid_recenter_enabled": bool(tpl["grid_recenter_enabled"]),
+                            "use_post_only_tp": bool(tpl["use_post_only_tp"]),
+                            "rev_l_pcts": str(tpl["rev_l_pcts"]),
+                            "rev_s_pcts": str(tpl["rev_s_pcts"]),
+                            "rev_c_pct": float(tpl["rev_c_pct"]),
+                            "rev_trail_start_level": int(tpl["rev_trail_start_level"]),
+                            "rev_trail_retracement_pct": float(tpl["rev_trail_retracement_pct"]),
+                            "rev_max_level_mode": str(tpl["rev_max_level_mode"]),
+                            "rev_breakeven_start_level": int(tpl["rev_breakeven_start_level"]),
+                        }
+                    )
+                    self.strategies[sym] = new_cfg
+                    trk = self.grid_trackers.get(sym)
+                    if trk is not None:
+                        _, _, r_mid = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=False)
+                        trk.sync_config(new_cfg, current_mid=r_mid)
+                    if not self.is_guest_preview:
+                        self.db.upsert_symbol_sync(new_cfg, user_id=self.user_id)
+                        if self.risk_config.trading_mode == "LIVE" and self._has_running_loop():
+                            if int(cfg.leverage) != int(new_cfg.leverage):
+                                self._spawn_task(
+                                    self.executor.sync_symbol_leverage(new_cfg, self.get_execution_exchange_cfg(new_cfg))
+                                )
+                            if trk is not None:
+                                self._sync_open_grid_slot_orders(new_cfg, trk, "LIVE")
+                    updated_strategies_count += 1
+                self._save_open_strategy_state()
+            msg = (
+                f"已保存多空方向选择默认参数模板，并同步更新 {updated_strategies_count} 个已注册多空选择标的"
+                if req.apply_template_to_existing
+                else "已保存多空方向选择默认参数模板"
+            )
+        else:
+            msg = "无变更"
+
+        self._save_manual_dir_pool_sync()
+        status_payload = self.get_manual_dir_pool_status()
+        status_payload.update(
+            {
+                "ok": True,
+                "action": action,
+                "added": added,
+                "removed": removed,
+                "rejected": rejected,
+                "updated_strategies_count": updated_strategies_count,
+                "message": msg,
+            }
+        )
+        return status_payload
+
+    async def launch_manual_directional(self, req: ManualDirLaunchRequest) -> Dict[str, Any]:
+        side = str(req.side or "").strip().upper()
+        if side not in ("LONG", "SHORT"):
+            return {"ok": False, "error": "开仓方向无效，仅支持 LONG（一键开多）或 SHORT（一键开空）"}
+        side_cn = "开多" if side == "LONG" else "开空"
+
+        # Resolve target symbols (explicit selection or full symbol pool)
+        raw_targets = req.symbols if (req.symbols and len(req.symbols) > 0) else list(self.manual_dir_pool)
+        seen: set[str] = set()
+        target_syms: List[str] = []
+        for s in raw_targets:
+            ns = self._normalize_okx_swap_input(s)
+            if ns and ns not in seen:
+                seen.add(ns)
+                target_syms.append(ns)
+
+        if not target_syms:
+            return {"ok": False, "error": "未选择标的且标的池为空，请先在标的池中添加至少 1 个合约"}
+
+        cur_mode = self.risk_config.trading_mode
+        use_live = cur_mode == "LIVE" and not self.is_guest_preview
+
+        # Warm OKX instruments + single-shot REST BBO snapshot for all targets
+        if use_live and self._has_running_loop():
+            if not _OKX_INSTRUMENT_CACHE:
+                try:
+                    await self.gateway.fetch_exchange_instruments()
+                except Exception:
+                    pass
+            missing_bbo = [s for s in target_syms if s not in self.gateway.real_follower_bbo]
+            if missing_bbo or req.dry_run:
+                try:
+                    await self.gateway.fetch_real_bbo_snapshot(target_symbols=target_syms, emit_immediately=False)
+                except Exception:
+                    pass
+
+        _, follower_ex = self.get_leader_And_follower_cfg()
+        if use_live and req.dry_run and follower_ex.get("exchange_id") == "okx" and follower_ex.get("has_credentials"):
+            f_key = (follower_ex.get("api_key") or "").strip()
+            last_bal_m = self.executor._usdt_avail_ts_by_key.get(f_key, 0.0) if f_key else 0.0
+            if (mono_ms() - last_bal_m) > 25_000.0:
+                try:
+                    await self.verify_and_update_exchange("okx", auto_upgrade_okx_mode=False, silent_if_ok=True)
+                    _, follower_ex = self.get_leader_And_follower_cfg()
+                except Exception:
+                    pass
+
+        # Global safety blockers
+        blockers: List[str] = []
+        warnings: List[str] = []
+        if self.risk_config.kill_switch_active:
+            blockers.append("全局紧急制动 (Kill Switch) 已开启，请先解除后再建仓")
+        if not self.trading_active_by_mode.get(cur_mode, False):
+            blockers.append("策略总开关尚未启动，请先点击顶部【启动策略运行】后再一键开多/开空")
+        if cur_mode == "LIVE":
+            if self.is_guest_preview:
+                blockers.append("游客体验模式仅支持模拟盘，请登录后开通 VIP 使用实盘通道")
+            elif not self.is_owner_vip_valid_realtime():
+                blockers.append("VIP 会员未开通或已到期，无法执行实盘一键开仓")
+            elif follower_ex.get("auth_status") != "VERIFIED":
+                blockers.append("OKX 实盘 API 密钥尚未验证通过，请先在交易所配置中验证")
+
+        tpl = self._sanitize_manual_dir_template(self.manual_dir_template)
+        strat_labels = {
+            "REVERSE_GRID": "多空震荡网格",
+            "LONG_SHORT_GRID": "传统震荡网格",
+            "TREND_GRID": "顺势突破网格",
+            "LEAD_LAG": "跨所脉冲狙击",
+        }
+
+        eligible: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+        est_base_notional = 0.0
+        est_base_margin = 0.0
+        est_full_grid_notional = 0.0
+        snapped_count = 0
+
+        for sym in target_syms:
+            spec = get_okx_instrument_spec(sym)
+            cat, cn_name = self._infer_manual_dir_category_and_name(sym, spec)
+            existing = self.strategies.get(sym)
+
+            if existing is not None and existing.strategy_type != "MANUAL_DIR_GRID":
+                skipped.append(
+                    {
+                        "symbol": sym,
+                        "name": cn_name,
+                        "category": cat,
+                        "reason": f"已在【{strat_labels.get(existing.strategy_type, existing.strategy_type)}】运行/配置，已自动保护跳过",
+                    }
+                )
+                continue
+
+            if existing is not None and existing.strategy_type == "MANUAL_DIR_GRID":
+                trk = self.grid_trackers.get(sym)
+                if trk and (
+                    trk._has_active_slots()
+                    or trk.locked_mode in ("LONG", "SHORT")
+                    or trk.needs_post_cycle_flat_reconcile()
+                ):
+                    cur_dir = "做多" if trk.locked_mode == "LONG" else ("做空" if trk.locked_mode == "SHORT" else "在途")
+                    skipped.append(
+                        {
+                            "symbol": sym,
+                            "name": cn_name,
+                            "category": cat,
+                            "reason": f"当前已有{cur_dir}持仓或正在平仓对账，跳过重复开仓",
+                        }
+                    )
+                    continue
+
+            if use_live and (
+                f"{sym}:LONG" in self.exchange_live_positions or f"{sym}:SHORT" in self.exchange_live_positions
+            ):
+                skipped.append(
+                    {
+                        "symbol": sym,
+                        "name": cn_name,
+                        "category": cat,
+                        "reason": "OKX 交易所当前存在该标的未平仓位，已保护跳过",
+                    }
+                )
+                continue
+
+            if use_live and _OKX_INSTRUMENT_CACHE and spec is None:
+                skipped.append(
+                    {
+                        "symbol": sym,
+                        "name": cn_name,
+                        "category": cat,
+                        "reason": f"OKX 暂未上线 {to_okx_inst_id(sym)} 永续合约",
+                    }
+                )
+                continue
+
+            bid, ask, mid = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=not use_live)
+            if mid <= 0:
+                skipped.append(
+                    {
+                        "symbol": sym,
+                        "name": cn_name,
+                        "category": cat,
+                        "reason": "暂未获取到实时盘口报价",
+                    }
+                )
+                continue
+
+            eff_order = float(existing.order_usdt) if existing else float(tpl["order_usdt"])
+            eff_lev = max(1, int(existing.leverage) if existing else int(tpl["leverage"]))
+            eff_levels = max(1, int(existing.grid_levels) if existing else int(tpl["grid_levels"]))
+            eff_l_pcts = str(existing.rev_l_pcts) if existing else str(tpl["rev_l_pcts"])
+            eff_s_pcts = str(existing.rev_s_pcts) if existing else str(tpl["rev_s_pcts"])
+            eff_c_pct = float(existing.rev_c_pct) if existing else float(tpl["rev_c_pct"])
+
+            l_ratios = parse_level_pct_ratios(eff_l_pcts, eff_levels, DEFAULT_TREND_PCT_LIST, min_first_pct=1.0)
+            s_ratios = parse_level_pct_ratios(eff_s_pcts, eff_levels, DEFAULT_OSC_PCT_LIST, min_first_pct=0.0)
+            base_ratio = max(0.01, float(l_ratios[0]))
+            min_notional = 0.0
+            if spec and mid > 0:
+                min_notional = round(float(spec.get("minSz") or 0.0) * float(spec.get("ctVal") or 1.0) * mid, 2)
+
+            snapped_from = 0.0
+            base_notional = eff_order * base_ratio
+            if use_live and min_notional > 0 and base_notional < min_notional * 1.01:
+                if req.auto_snap_min_notional:
+                    snapped_from = eff_order
+                    eff_order = round(math.ceil((min_notional * 1.06) / base_ratio * 10.0) / 10.0, 2)
+                    base_notional = eff_order * base_ratio
+                    snapped_count += 1
+                else:
+                    skipped.append(
+                        {
+                            "symbol": sym,
+                            "name": cn_name,
+                            "category": cat,
+                            "reason": f"底仓({base_notional:.1f}U)低于OKX最小开仓额({min_notional:.1f}U)，可勾选「自动按最小额补齐」",
+                        }
+                    )
+                    continue
+
+            base_margin = base_notional / eff_lev
+            full_grid_mult = sum(l_ratios) + sum(s_ratios) + max(0.0, eff_c_pct / 100.0)
+            est_base_notional += base_notional
+            est_base_margin += base_margin
+            est_full_grid_notional += eff_order * full_grid_mult
+
+            eligible.append(
+                {
+                    "symbol": sym,
+                    "name": cn_name,
+                    "category": cat,
+                    "bid": bid,
+                    "ask": ask,
+                    "mid": mid,
+                    "order_usdt": round(eff_order, 2),
+                    "base_notional_usdt": round(base_notional, 2),
+                    "base_margin_usdt": round(base_margin, 2),
+                    "leverage": eff_lev,
+                    "min_notional_usdt": min_notional,
+                    "snapped_from_usdt": round(snapped_from, 2) if snapped_from > 0 else 0.0,
+                    "is_new_strategy": existing is None,
+                    "spec": spec,
+                }
+            )
+
+        f_key = (follower_ex.get("api_key") or "").strip() if use_live else ""
+        okx_meta = self.executor._get_okx_meta(f_key) if f_key else {}
+        usdt_avail = round(float(self.executor._usdt_avail_by_key.get(f_key, okx_meta.get("usdt_avail_usdt", 0.0)) or 0.0), 2) if use_live else 0.0
+        cur_exp = round(self._compute_current_exposure(cur_mode), 2)
+        max_exp = round(float(self.risk_config.max_exposure_usdt), 2)
+        projected_exp = round(cur_exp + est_base_notional, 2)
+
+        if eligible and projected_exp > max_exp:
+            warnings.append(
+                f"本次首单名义总额 {est_base_notional:.1f}U + 当前在途敞口 {cur_exp:.1f}U = {projected_exp:.1f}U，超过全局总敞口上限 {max_exp:.1f}U（超出部分将被风控拦截，建议适当调高总敞口或减少选中标的）"
+            )
+        if use_live and eligible and usdt_avail > 0 and est_base_margin > usdt_avail * 0.92:
+            warnings.append(
+                f"预计首单需保证金约 {est_base_margin:.2f}U，接近或超过 OKX 当前可用保证金 {usdt_avail:.2f}U（后续逆势补仓还需预留额外保证金）"
+            )
+        elif use_live and eligible and usdt_avail <= 0:
+            warnings.append("未能读取到大于 0 的 OKX 可用 USDT 保证金，请先点击刷新余额确认账户可用资金")
+        if snapped_count > 0:
+            warnings.append(f"已自动按 OKX 最小开仓额向上补齐 {snapped_count} 个高价合约的单格金额")
+
+        preview_payload = {
+            "ok": True,
+            "dry_run": bool(req.dry_run),
+            "side": side,
+            "side_cn": side_cn,
+            "trading_mode": cur_mode,
+            "requested_count": len(target_syms),
+            "eligible_count": len(eligible),
+            "skipped_count": len(skipped),
+            "snapped_count": snapped_count,
+            "est_base_notional_usdt": round(est_base_notional, 2),
+            "est_base_margin_usdt": round(est_base_margin, 2),
+            "est_full_grid_notional_usdt": round(est_full_grid_notional, 2),
+            "current_exposure_usdt": cur_exp,
+            "projected_exposure_usdt": projected_exp,
+            "max_exposure_usdt": max_exp,
+            "usdt_avail_usdt": usdt_avail,
+            "blockers": blockers,
+            "warnings": warnings,
+            "eligible": [{k: v for k, v in it.items() if k != "spec"} for it in eligible],
+            "skipped": skipped,
+        }
+        if req.dry_run:
+            return preview_payload
+
+        if blockers:
+            return {
+                **preview_payload,
+                "ok": False,
+                "error": "；".join(blockers),
+            }
+        if not eligible:
+            return {
+                **preview_payload,
+                "ok": False,
+                "error": "没有可执行开仓的标的（全部已有持仓、受其他策略保护或低于 OKX 最小开仓额）",
+            }
+
+        # Register / activate all eligible MANUAL_DIR_GRID configs BEFORE firing wave entries
+        prepared_items: List[Tuple[SymbolStrategy, LongShortGridTracker, Dict[str, Any]]] = []
+        for it in eligible:
+            sym = it["symbol"]
+            existing = self.strategies.get(sym)
+            if existing is None:
+                cfg = self._build_manual_dir_symbol_cfg(
+                    sym=sym,
+                    ref_px=float(it["mid"]),
+                    spec=it.get("spec"),
+                    order_usdt_override=float(it["order_usdt"]),
+                )
+                self._register_symbol_internal(cfg)
+                if sym in self.math_states:
+                    self._seed_initial_ticks(sym, cfg, self.math_states[sym])
+            else:
+                upd: Dict[str, Any] = {"is_running": True, "auto_disabled_reason": None}
+                if abs(float(existing.order_usdt) - float(it["order_usdt"])) > 1e-4:
+                    upd["order_usdt"] = float(it["order_usdt"])
+                cfg = existing.model_copy(update=upd)
+                self.strategies[sym] = cfg
+                if sym not in self.grid_trackers:
+                    self._register_symbol_internal(cfg)
+                else:
+                    self.grid_trackers[sym].sync_config(cfg, current_mid=float(it["mid"]))
+            for mk in ("SHADOW", "LIVE"):
+                dq = self.symbol_rolling_pnls.get((mk, sym))
+                if dq is not None:
+                    dq.clear()
+            if not self.is_guest_preview:
+                self.db.upsert_symbol_sync(cfg, user_id=self.user_id)
+            prepared_items.append((cfg, self.grid_trackers[sym], it))
+
+        self._sync_gateway_subscription()
+        self.append_log(
+            "SIGNAL",
+            "SYSTEM",
+            f"[多空方向一键{side_cn}] 正在同时启动 {len(prepared_items)} 个标的建仓（预计首单名义 {est_base_notional:.1f}U，跳过 {len(skipped)} 个）",
+            mode=cur_mode,
+        )
+
+        sem = asyncio.Semaphore(6)
+        batch_id = f"mdg-{side.lower()}-{wall_ms()}"
+
+        async def _execute_one(cfg: SymbolStrategy, tracker: LongShortGridTracker, item: Dict[str, Any]) -> Dict[str, Any]:
+            sym = cfg.symbol
+            async with sem:
+                if use_live and item.get("is_new_strategy"):
+                    try:
+                        await self.executor.sync_symbol_leverage(cfg, self.get_execution_exchange_cfg(cfg))
+                    except Exception:
+                        pass
+
+                mid_now = float(item["mid"])
+                last_base_sid = "Q" if side == "LONG" else "QS"
+                for attempt in range(3):
+                    entry_item: Optional[dict] = None
+                    err_msg = ""
+                    async with self._get_symbol_exec_lock(sym):
+                        bid_n, ask_n, mid_n = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=not use_live)
+                        if mid_n <= 0:
+                            bid_n, ask_n, mid_n = float(item["bid"]), float(item["ask"]), float(item["mid"])
+                        mid_now = mid_n
+                        eff_launch_cfg = (
+                            cfg
+                            if attempt == 0
+                            else cfg.model_copy(update={"slippage_pct": max(float(cfg.slippage_pct), 0.0025 * attempt)})
+                        )
+                        entry_item, err_msg = tracker.prepare_manual_launch(
+                            side=side, bid=bid_n, ask=ask_n, mid=mid_n, cfg=eff_launch_cfg
+                        )
+                        if entry_item is not None:
+                            self.stats_by_mode[cur_mode]["total_signals"] += 1
+                            _get_or_init_symbol_stat(self.stats_by_mode[cur_mode], sym)["signals"] += 1
+
+                    if entry_item is None:
+                        return {"symbol": sym, "status": "SKIPPED", "message": err_msg or "跳过开仓"}
+
+                    last_base_sid = entry_item["slot_id"]
+                    gk = f"{sym}:{last_base_sid}"
+                    try:
+                        await self._run_grid_entry(cfg, tracker, entry_item, cur_mode)
+                    except Exception as exc:
+                        if not tracker._has_active_slots():
+                            tracker.pause_to_standby(outcome="LAUNCH_FAILED", current_mid=mid_now, cfg=cfg)
+                        return {"symbol": sym, "status": "FAILED", "message": f"{type(exc).__name__}: {str(exc)[:80]}"}
+
+                    lv = tracker.levels.get(last_base_sid) or {}
+                    if lv.get("status") == "OPEN" and float(lv.get("filled_qty") or 0.0) > 0:
+                        return {
+                            "symbol": sym,
+                            "status": "FILLED",
+                            "side": side,
+                            "entry_price": float(lv.get("entry_price") or 0.0),
+                            "qty": float(lv.get("filled_qty") or 0.0),
+                            "order_usdt": float(lv.get("order_usdt") or cfg.order_usdt),
+                            "message": f"已成交 @ {float(lv.get('entry_price') or 0.0):.{cfg.price_precision}f}",
+                        }
+                    if gk in self._uncertain_grid_notional:
+                        return {"symbol": sym, "status": "UNCERTAIN", "message": "实盘发单结果待 OKX 对账确认"}
+                    # Structural block already transitioned tracker back to STANDBY -> abort without retry!
+                    if getattr(tracker.strategy, "cycle_phase", "") != "LAUNCHING":
+                        break
+                    # Risk check failure or non-structural IOC miss: wait 150ms and retry with wider slippage
+                    if not self._passes_grid_risk_checks(cfg, extra_order_usdt=float(entry_item.get("order_usdt") or cfg.order_usdt)):
+                        break
+                    if attempt < 2:
+                        await asyncio.sleep(0.15)
+
+                if not tracker._has_active_slots() and getattr(tracker.strategy, "cycle_phase", "") == "LAUNCHING":
+                    tracker.pause_to_standby(outcome="LAUNCH_FAILED", current_mid=mid_now, cfg=cfg)
+                return {
+                    "symbol": sym,
+                    "status": "FAILED",
+                    "message": "首单未成交或触发风控/保证金拦截，已退回暂停待命",
+                }
+
+        # For <= 15 symbols, await exact fills inline; for larger waves (up to 100+), run tracked background wave
+        if len(prepared_items) <= 15:
+            res_list = await asyncio.gather(*[_execute_one(c, t, it) for c, t, it in prepared_items])
+            filled_cnt = sum(1 for r in res_list if r["status"] == "FILLED")
+            failed_cnt = sum(1 for r in res_list if r["status"] == "FAILED")
+            skipped_exec = sum(1 for r in res_list if r["status"] == "SKIPPED")
+            uncertain_cnt = sum(1 for r in res_list if r["status"] == "UNCERTAIN")
+            now_ts = wall_ms()
+            self._manual_dir_batch_status = {
+                "running": False,
+                "batch_id": batch_id,
+                "side": side,
+                "total": len(prepared_items),
+                "done": len(res_list),
+                "filled": filled_cnt,
+                "failed": failed_cnt,
+                "skipped": len(skipped) + skipped_exec,
+                "uncertain": uncertain_cnt,
+                "started_at": now_ts,
+                "finished_at": now_ts,
+                "results": list(res_list),
+            }
+            self._save_open_strategy_state()
+            msg = f"一键{side_cn}完成：成功建仓 {filled_cnt}/{len(prepared_items)} 个" + (
+                f"，失败/拦截 {failed_cnt} 个" if failed_cnt > 0 else ""
+            ) + (f"，待对账 {uncertain_cnt} 个" if uncertain_cnt > 0 else "") + (
+                f"，跳过 {len(skipped) + skipped_exec} 个" if (len(skipped) + skipped_exec) > 0 else ""
+            )
+            return {
+                **preview_payload,
+                "ok": True,
+                "async_batch": False,
+                "batch_id": batch_id,
+                "filled_count": filled_cnt,
+                "failed_count": failed_cnt,
+                "uncertain_count": uncertain_cnt,
+                "results": list(res_list),
+                "message": msg,
+            }
+
+        self._manual_dir_batch_status = {
+            "running": True,
+            "batch_id": batch_id,
+            "side": side,
+            "total": len(prepared_items),
+            "done": 0,
+            "filled": 0,
+            "failed": 0,
+            "skipped": len(skipped),
+            "uncertain": 0,
+            "started_at": wall_ms(),
+            "finished_at": 0,
+            "results": [],
+        }
+
+        async def _run_wave():
+            try:
+                async def _tracked(c: SymbolStrategy, t: LongShortGridTracker, it: Dict[str, Any]):
+                    r = await _execute_one(c, t, it)
+                    st = self._manual_dir_batch_status
+                    st["done"] = int(st.get("done", 0)) + 1
+                    if r["status"] == "FILLED":
+                        st["filled"] = int(st.get("filled", 0)) + 1
+                    elif r["status"] == "FAILED":
+                        st["failed"] = int(st.get("failed", 0)) + 1
+                    elif r["status"] == "UNCERTAIN":
+                        st["uncertain"] = int(st.get("uncertain", 0)) + 1
+                    else:
+                        st["skipped"] = int(st.get("skipped", 0)) + 1
+                    st["results"].append(r)
+                    return r
+
+                await asyncio.gather(*[_tracked(c, t, it) for c, t, it in prepared_items])
+            finally:
+                st = self._manual_dir_batch_status
+                st["running"] = False
+                st["finished_at"] = wall_ms()
+                self._save_open_strategy_state()
+                self.append_log(
+                    "INFO",
+                    "SYSTEM",
+                    f"[多空方向批量{side_cn}完成] 共执行 {st['total']} 个：成功建仓 {st['filled']} 个，失败/拦截 {st['failed']} 个，待对账 {st['uncertain']} 个",
+                    mode=cur_mode,
+                )
+
+        self._spawn_task(_run_wave())
+        return {
+            **preview_payload,
+            "ok": True,
+            "async_batch": True,
+            "batch_id": batch_id,
+            "queued_count": len(prepared_items),
+            "message": f"已并发派发 {len(prepared_items)} 个标的一键{side_cn}任务（并发度 6，实时进度可在控制台查看）",
+        }
+
+    async def close_manual_directional(self, req: ManualDirCloseRequest) -> Dict[str, Any]:
+        filter_set = (
+            {self._normalize_okx_swap_input(s) for s in req.symbols if str(s).strip()}
+            if req.symbols
+            else None
+        )
+        targets: List[Tuple[str, str]] = []
+        aborted_launching: List[str] = []
+
+        for sym, cfg in list(self.strategies.items()):
+            if cfg.strategy_type != "MANUAL_DIR_GRID":
+                continue
+            if filter_set is not None and sym not in filter_set:
+                continue
+            tracker = self.grid_trackers.get(sym)
+            if not tracker:
+                continue
+            open_sides = {
+                str(lv.get("side") or "")
+                for lv in tracker.levels.values()
+                if lv.get("status") in ("OPEN", "EXITING") and lv.get("side") in ("LONG", "SHORT")
+            }
+            if open_sides:
+                for sd in sorted(open_sides):
+                    targets.append((sym, sd))
+            elif getattr(tracker.strategy, "cycle_phase", "") == "LAUNCHING":
+                _, _, mid = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=False)
+                tracker.pause_to_standby(outcome="MANUAL_STANDBY", current_mid=mid, cfg=cfg)
+                aborted_launching.append(sym)
+
+        if not targets and not aborted_launching:
+            return {
+                "ok": True,
+                "closed_count": 0,
+                "failed_count": 0,
+                "results": [],
+                "message": "当前没有运行中的多空方向选择持仓，所有标的均处于暂停待命状态",
+            }
+
+        sem = asyncio.Semaphore(5)
+
+        async def _close_one(sym: str, side: str) -> Dict[str, Any]:
+            async with sem:
+                try:
+                    res = await self.manual_close_position(symbol=sym, side=side)
+                    return {
+                        "symbol": sym,
+                        "side": side,
+                        "ok": bool(res.get("ok")),
+                        "message": str(res.get("message") or ""),
+                    }
+                except Exception as exc:
+                    return {
+                        "symbol": sym,
+                        "side": side,
+                        "ok": False,
+                        "message": f"{type(exc).__name__}: {str(exc)[:80]}",
+                    }
+
+        res_list = await asyncio.gather(*[_close_one(sym, sd) for sym, sd in targets]) if targets else []
+        closed_cnt = sum(1 for r in res_list if r["ok"]) + len(aborted_launching)
+        failed_cnt = sum(1 for r in res_list if not r["ok"])
+        self._save_open_strategy_state()
+        msg = f"已平仓并切回暂停待命 {closed_cnt} 个标的" + (f"（失败 {failed_cnt} 个）" if failed_cnt > 0 else "")
+        return {
+            "ok": failed_cnt == 0,
+            "closed_count": closed_cnt,
+            "failed_count": failed_cnt,
+            "aborted_launching": aborted_launching,
+            "results": list(res_list),
+            "message": msg,
         }
 
     def get_leader_And_follower_cfg(self) -> tuple[Dict[str, Any], Dict[str, Any]]:
@@ -4342,6 +5580,8 @@ class BidirectionalSniperEngine:
                     if is_structural_block:
                         # Back off 60s on impossible size/margin blocks so we don't spam SQLite or logs every 1.2s
                         tracker.mark_entry_missed(slot_id, backoff_ms=60_000.0)
+                        if cfg.strategy_type == "MANUAL_DIR_GRID" and getattr(tracker.strategy, "cycle_phase", "") == "LAUNCHING":
+                            tracker.pause_to_standby(outcome="LAUNCH_ABORTED", cfg=cfg)
                         now_m = mono_ms()
                         if now_m - self._grid_block_log_ts.get(sym, 0.0) >= 300_000.0:
                             self._grid_block_log_ts[sym] = now_m
@@ -5411,12 +6651,20 @@ class BidirectionalSniperEngine:
                     self.exchange_live_positions.pop(f"{sym}:LONG", None)
                     self.exchange_live_positions.pop(f"{sym}:SHORT", None)
                     lvl = "WARN" if res.get("cleaned") else "INFO"
-                    self.append_log(
-                        lvl,
-                        sym,
-                        f"[多空震荡对账清零] {sym} {res.get('message', '交易所持仓与挂单均为 0')}，已解锁冷却重锚",
-                        mode=exec_mode,
-                    )
+                    if cfg.strategy_type == "MANUAL_DIR_GRID":
+                        self.append_log(
+                            lvl,
+                            sym,
+                            f"[多空选择对账清零] {sym} {res.get('message', '交易所持仓与挂单均为 0')}，已自动暂停待命（等待手动点击开多/开空）",
+                            mode=exec_mode,
+                        )
+                    else:
+                        self.append_log(
+                            lvl,
+                            sym,
+                            f"[多空震荡对账清零] {sym} {res.get('message', '交易所持仓与挂单均为 0')}，已解锁冷却重锚",
+                            mode=exec_mode,
+                        )
                     self._save_open_strategy_state()
                 else:
                     self._flat_reconcile_retry_until[sym] = mono_ms() + 15_000.0
@@ -6669,12 +7917,14 @@ class BidirectionalSniperEngine:
         raw_st = str(tr.get("strategy_type") or "").strip()
         reason_s = str(tr.get("exit_reason") or "TAKE_PROFIT")
         oid_s = str(tr.get("order_id") or "")
-        if raw_st in ("LEAD_LAG", "LONG_SHORT_GRID", "REVERSE_GRID", "TREND_GRID", "ADAPTIVE_GRID"):
+        if raw_st == "ADAPTIVE_GRID":
+            resolved_st = "REVERSE_GRID"
+        elif raw_st in ("LEAD_LAG", "LONG_SHORT_GRID", "REVERSE_GRID", "TREND_GRID", "MANUAL_DIR_GRID"):
             resolved_st = raw_st
         elif reason_s.startswith("TREND_"):
-            resolved_st = cur_st if cur_st in ("TREND_GRID", "ADAPTIVE_GRID") else "TREND_GRID"
+            resolved_st = "TREND_GRID"
         elif reason_s.startswith("GRID_") or oid_s.startswith("grid-"):
-            resolved_st = cur_st if cur_st in ("LONG_SHORT_GRID", "REVERSE_GRID", "ADAPTIVE_GRID") else "LONG_SHORT_GRID"
+            resolved_st = cur_st if cur_st in ("LONG_SHORT_GRID", "REVERSE_GRID", "MANUAL_DIR_GRID") else "LONG_SHORT_GRID"
         elif reason_s in ("TAKE_PROFIT", "TRAILING_TP", "REVERSAL_SL", "HARD_SL", "TIMEOUT"):
             resolved_st = "LEAD_LAG"
         else:
@@ -6725,7 +7975,7 @@ class BidirectionalSniperEngine:
                 "LONG_SHORT_GRID": 0,
                 "REVERSE_GRID": 0,
                 "TREND_GRID": 0,
-                "ADAPTIVE_GRID": 0,
+                "MANUAL_DIR_GRID": 0,
             },
         )
         st_counts["ALL"] = int(st_counts.get("ALL", 0)) + 1

@@ -385,7 +385,7 @@ class AsyncDatabaseManager:
         conn.commit()
 
     def _ensure_symbol_columns_sync(self, conn: sqlite3.Connection):
-        """Additive column migration for multi-strategy (`LEAD_LAG` / `LONG_SHORT_GRID` / `REVERSE_GRID` / `TREND_GRID` / `ADAPTIVE_GRID`) fields."""
+        """Additive column migration for multi-strategy (`LEAD_LAG` / `LONG_SHORT_GRID` / `REVERSE_GRID` / `TREND_GRID` / `MANUAL_DIR_GRID`) fields."""
         existing = {row[1] for row in conn.execute("PRAGMA table_info(symbol_configs)").fetchall()}
         additions = [
             ("exchange_id", "ALTER TABLE symbol_configs ADD COLUMN exchange_id VARCHAR(32) DEFAULT 'okx'"),
@@ -417,6 +417,10 @@ class AsyncDatabaseManager:
         for col, ddl in additions:
             if col not in existing:
                 conn.execute(ddl)
+        # Cleanly migrate deprecated VCP dual-mode (`ADAPTIVE_GRID`) rows to `REVERSE_GRID`
+        conn.execute(
+            "UPDATE symbol_configs SET strategy_type = 'REVERSE_GRID' WHERE strategy_type = 'ADAPTIVE_GRID'"
+        )
 
     def _ensure_trade_log_columns_sync(self, conn: sqlite3.Connection):
         """Additive `strategy_type` column migration and deterministic backfill for historical `trade_logs`."""
@@ -792,6 +796,8 @@ class AsyncDatabaseManager:
                     d["exchange_id"] = "okx"
                 if not d.get("strategy_type"):
                     d["strategy_type"] = "LEAD_LAG"
+                elif d.get("strategy_type") == "ADAPTIVE_GRID":
+                    d["strategy_type"] = "REVERSE_GRID"
                 if not d.get("grid_side_mode"):
                     d["grid_side_mode"] = "LONG_SHORT"
                 if d.get("bbw_timeframe") not in ("15m", "1H"):

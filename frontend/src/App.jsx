@@ -38,6 +38,7 @@ import {
 } from 'lucide-react';
 import MarketSentimentChart from './components/MarketSentimentChart';
 import EquityChart from './components/EquityChart';
+import ManualDirectionalPanel from './components/ManualDirectionalPanel';
 import { AuthModal, MembershipCenterView, AdminSystemView } from './components/UserMembershipViews';
 import {
   formatLocalDateTime,
@@ -83,13 +84,13 @@ const STRATEGY_STATE_PIPELINES = {
     { key: 'TRAILING', step: '5', label: '追踪收割', desc: '回撤批量止盈' },
     { key: 'COOLDOWN', step: '6', label: '空仓重锚', desc: '冷却后重建中枢' },
   ],
-  ADAPTIVE_GRID: [
-    { key: 'REGIME', step: '1', label: 'BBW感知', desc: '波动率周期判别' },
-    { key: 'MODE_LOCK', step: '2', label: '模式锁定', desc: '震荡↔顺势切换' },
-    { key: 'ENTERING', step: '3', label: '触发建仓', desc: '按当前模式入场' },
-    { key: 'HOLDING', step: '4', label: '持仓守护', desc: '止盈·保本·止损' },
-    { key: 'EXITING', step: '5', label: '平仓结算', desc: '网格或追踪平仓' },
-    { key: 'RECENTER', step: '6', label: '空仓重锚', desc: '释放锁并重评估' },
+  MANUAL_DIR_GRID: [
+    { key: 'STANDBY', step: '1', label: '暂停待命', desc: '等待手动开多/空' },
+    { key: 'LOCKED', step: '2', label: '手动建仓', desc: '一键开多/开空' },
+    { key: 'PYRAMID', step: '3', label: '顺势加仓', desc: 'L2..Ln或S2..Sn' },
+    { key: 'TRAILING', step: '4', label: '移动止盈', desc: '组回撤锁定利润' },
+    { key: 'EXITING', step: '5', label: '全平对账', desc: '顶格或残仓清零' },
+    { key: 'PAUSED', step: '6', label: '止盈/损暂停', desc: '等待下次手动点击' },
   ],
 };
 
@@ -283,28 +284,73 @@ function resolveStrategyStateMachine(cfg, tel) {
       { label: `趋势收割 (${cycles}轮)`, value: fmtSigned(gridNetPnl), tone: gridNetPnl >= 0 ? 'emerald' : 'rose' },
     ];
   } else {
-    // ADAPTIVE_GRID (VCP Dual-Mode)
-    const activeMode = grid?.active_grid_mode || 'MEAN_REVERSION';
-    const modeLabel = activeMode === 'TREND_BREAKOUT' ? '顺势突破' : '传统震荡';
-    const bbwPct = grid?.bbw_pct != null ? `${Number(grid.bbw_pct).toFixed(2)}%` : '--';
-    const bbwRank = grid?.bbw_percentile != null ? `P${Math.round(Number(grid.bbw_percentile))}` : '--';
+    // MANUAL_DIR_GRID (Manual Directional Choice — identical mechanics to REVERSE_GRID, manual start + auto-pause)
+    const lockedMode = String(grid?.locked_mode || 'NONE');
+    const groupTrailActive = Boolean(grid?.group_trail_active);
+    const deepDipBeActive = Boolean(grid?.deep_dip_breakeven_active);
+    const groupVwap = Number(grid?.group_vwap || 0);
+    const groupFloor = Number(grid?.group_floor_price || 0);
+    const fullTpPx = Number(grid?.full_tp_price || 0);
+    const globalSlPx = Number(grid?.global_sl_price || 0);
+    const cyclePhase = String(grid?.cycle_phase || 'STANDBY');
+    const lastOutcome = String(grid?.last_cycle_outcome || '');
+    const liveTrailPx =
+      lockedMode === 'LONG'
+        ? Number(grid?.long_trail_stop_price || 0)
+        : lockedMode === 'SHORT'
+        ? Number(grid?.short_trail_stop_price || 0)
+        : 0;
+    const hasPyrOpen = openSlots.some((lv) => lv.role === 'PYRAMID');
 
-    if (exitingSlots.length > 0) activeKey = 'EXITING';
-    else if (enteringSlots.length > 0) activeKey = 'ENTERING';
-    else if (openLong + openShort > 0) activeKey = 'HOLDING';
-    else if (grid?.bbw_pct != null) activeKey = 'MODE_LOCK';
-    else activeKey = 'REGIME';
+    if (exitingSlots.length > 0 || cyclePhase === 'PENDING_RECONCILE') activeKey = 'EXITING';
+    else if (groupTrailActive) activeKey = 'TRAILING';
+    else if (hasPyrOpen) activeKey = 'PYRAMID';
+    else if (lockedMode === 'LONG' || lockedMode === 'SHORT' || cyclePhase === 'LAUNCHING') activeKey = 'LOCKED';
+    else if (lastOutcome === 'TP_STANDBY' || lastOutcome === 'SL_STANDBY' || lastOutcome === 'MANUAL_STANDBY')
+      activeKey = 'PAUSED';
+    else activeKey = 'STANDBY';
 
-    subtitle = `VCP双模式 · 当前【${modeLabel}】 · BBW ${bbwPct} (${bbwRank}) · 周期 ${cfg?.bbw_timeframe || '15m'}`;
+    const lockLabel =
+      lockedMode === 'LONG'
+        ? '手动开多运行中'
+        : lockedMode === 'SHORT'
+        ? '手动开空运行中'
+        : lastOutcome === 'TP_STANDBY'
+        ? '已止盈暂停待命'
+        : lastOutcome === 'SL_STANDBY'
+        ? '已止损暂停待命'
+        : '暂停待命 · 等待手动开仓';
+    const retrPctVal = Number(grid?.trail_retracement_pct ?? cfg?.rev_trail_retracement_pct ?? 0.008) * 100;
+    subtitle = `多空选择 · ${lockLabel} · 步长 ${stepPct}% · 回撤 ${retrPctVal.toFixed(2)}% · 全局止损 ${slPct}%`;
     metrics = [
       {
-        label: '当前激活模式',
-        value: `${modeLabel}${grid?.vcp_contraction ? ' · VCP挤压' : ''}`,
-        tone: activeMode === 'TREND_BREAKOUT' ? 'violet' : 'sky',
+        label: '方向状态 / 中枢',
+        value: `${lockedMode === 'LONG' ? '做多' : lockedMode === 'SHORT' ? '做空' : '待命'} · ${fmtPx(centerPx)}`,
+        tone: lockedMode !== 'NONE' ? 'emerald' : 'main',
       },
-      { label: 'BBW 波动率 / 分位', value: `${bbwPct} (${bbwRank})`, tone: 'main' },
-      { label: '活跃槽位 / 保护单', value: `${openLong}多 ${openShort}空 · 护单 ${makerTpCount + condSlCount}`, tone: openLong + openShort > 0 ? 'emerald' : 'main' },
-      { label: `双模闭环 (${cycles}轮)`, value: fmtSigned(gridNetPnl), tone: gridNetPnl >= 0 ? 'emerald' : 'rose' },
+      { label: '在途槽位 (多/空)', value: `${openLong} 多 / ${openShort} 空`, tone: openLong + openShort > 0 ? 'emerald' : 'main' },
+      {
+        label: groupTrailActive
+          ? '组追踪止盈 / 均价'
+          : deepDipBeActive
+          ? '全局保本止盈 / 全局止损'
+          : lockedMode !== 'NONE'
+          ? '顶格全平 / 全局止损'
+          : '手动启动提示',
+        value: groupTrailActive
+          ? `${fmtPx(liveTrailPx)} (均 ${fmtPx(groupVwap || groupFloor)})`
+          : deepDipBeActive && fullTpPx > 0
+          ? `${fmtPx(fullTpPx)} / ${fmtPx(globalSlPx)}`
+          : lockedMode !== 'NONE'
+          ? `${fullTpPx > 0 ? fmtPx(fullTpPx) : '不封顶追踪'} / ${fmtPx(globalSlPx)}`
+          : lastOutcome === 'TP_STANDBY'
+          ? '上轮已止盈 · 等手动点击'
+          : lastOutcome === 'SL_STANDBY'
+          ? '上轮已止损 · 等手动点击'
+          : '等待点击开多 / 开空',
+        tone: groupTrailActive ? 'emerald' : deepDipBeActive ? 'teal' : lockedMode !== 'NONE' ? 'sky' : 'dim',
+      },
+      { label: `已结算 (${cycles}轮)`, value: fmtSigned(gridNetPnl), tone: gridNetPnl >= 0 ? 'emerald' : 'rose' },
     ];
   }
 
@@ -340,7 +386,7 @@ const STRATEGY_LABEL_MAP = {
   LONG_SHORT_GRID: '传统网格',
   REVERSE_GRID: '多空震荡',
   TREND_GRID: '顺势网格',
-  ADAPTIVE_GRID: 'VCP双模式',
+  MANUAL_DIR_GRID: '多空选择',
 };
 
 const EXCHANGE_SHORT_LABEL_MAP = {
@@ -389,7 +435,7 @@ const formatBrokerNativeSymbol = (symbol, exchangeId) => {
 };
 
 const isGridStrategyType = (st) =>
-  st === 'LONG_SHORT_GRID' || st === 'REVERSE_GRID' || st === 'TREND_GRID' || st === 'ADAPTIVE_GRID';
+  st === 'LONG_SHORT_GRID' || st === 'REVERSE_GRID' || st === 'TREND_GRID' || st === 'MANUAL_DIR_GRID';
 
 const calcPyramidWeights = (count, decayEnabled = true) => {
   const n = Math.max(1, Math.min(30, Math.round(Number(count) || 1)));
@@ -452,8 +498,8 @@ const buildGridPreviewAndDiagnostics = (cfg, okxMinNotional = 0, followerMid = 0
   const orderUsdt = Math.max(1, Number(cfg.order_usdt ?? 10) || 10);
   const dzMult = Math.max(0.5, Number(cfg.trend_dead_zone_mult ?? 1.25) || 1.25);
   const st = cfg.strategy_type || 'LONG_SHORT_GRID';
-  const isTrendLike = st === 'TREND_GRID' || st === 'ADAPTIVE_GRID';
-  const isRev = st === 'REVERSE_GRID';
+  const isTrendLike = st === 'TREND_GRID';
+  const isRev = st === 'REVERSE_GRID' || st === 'MANUAL_DIR_GRID';
   const decay = Boolean(cfg.trend_pyramid_decay ?? true);
   const usePo = Boolean(cfg.use_post_only_tp ?? true);
   const effRtFee = usePo && st !== 'TREND_GRID' ? 0.0007 : 0.001;
@@ -593,7 +639,7 @@ const buildGridPreviewAndDiagnostics = (cfg, okxMinNotional = 0, followerMid = 0
       : 0;
 
   const alerts = [];
-  if (st !== 'TREND_GRID' && st !== 'REVERSE_GRID' && totalSpan > rng + 1e-6) {
+  if (st !== 'TREND_GRID' && !isRev && totalSpan > rng + 1e-6) {
     alerts.push({
       severity: 'error',
       msg: `层数×间距 (${n}×${(step * 100).toFixed(2)}%=${(totalSpan * 100).toFixed(2)}%) 超出区间总跨度 ±${(
@@ -601,13 +647,13 @@ const buildGridPreviewAndDiagnostics = (cfg, okxMinNotional = 0, followerMid = 0
       ).toFixed(2)}%，外层 ${n - activeMrLegs.length} 格会被裁切不铺`,
     });
   }
-  if (st !== 'TREND_GRID' && st !== 'REVERSE_GRID' && tp < step - 1e-6) {
+  if (st !== 'TREND_GRID' && !isRev && tp < step - 1e-6) {
     alerts.push({
       severity: 'error',
       msg: `单格止盈 (${(tp * 100).toFixed(2)}%) 低于每格间距 (${(step * 100).toFixed(2)}%)，存在止盈倒挂`,
     });
   }
-  if (st !== 'TREND_GRID' && st !== 'REVERSE_GRID' && tp <= effRtFee) {
+  if (st !== 'TREND_GRID' && !isRev && tp <= effRtFee) {
     alerts.push({
       severity: 'error',
       msg: `单格止盈 (${(tp * 100).toFixed(2)}%) 未覆盖双边手续费 (${(effRtFee * 100).toFixed(2)}%)`,
@@ -619,13 +665,13 @@ const buildGridPreviewAndDiagnostics = (cfg, okxMinNotional = 0, followerMid = 0
       msg: `每格间距 (${(step * 100).toFixed(2)}%) 未覆盖双边手续费 (${(effRtFee * 100).toFixed(2)}%)，逆向格卖出一格将净亏损`,
     });
   }
-  if ((st === 'LONG_SHORT_GRID' || st === 'ADAPTIVE_GRID') && sl <= rng + 1e-6) {
+  if (st === 'LONG_SHORT_GRID' && sl <= rng + 1e-6) {
     alerts.push({
       severity: 'error',
       msg: `破网硬止损 (${(sl * 100).toFixed(2)}%) ≤ 区间总跨度 (±${(rng * 100).toFixed(2)}%)，未出区间即强平`,
     });
   }
-  if (st === 'REVERSE_GRID' && sl <= step + 1e-6) {
+  if (isRev && sl <= step + 1e-6) {
     alerts.push({
       severity: 'error',
       msg: `全局止损距离 (${(sl * 100).toFixed(2)}%) ≤ 每格间距 (${(step * 100).toFixed(2)}%)，距离 S${n}/L${n} 过近易误扫清仓`,
@@ -695,8 +741,8 @@ const strategyBadgeClass = (st, active = false) => {
   if (st === 'TREND_GRID') {
     return active ? 'bg-violet-500 text-white' : 'bg-violet-500/15 text-violet-600 dark:text-violet-300';
   }
-  if (st === 'ADAPTIVE_GRID') {
-    return active ? 'bg-amber-500 text-white' : 'bg-amber-500/15 text-amber-600 dark:text-amber-300';
+  if (st === 'MANUAL_DIR_GRID') {
+    return active ? 'bg-indigo-600 text-white' : 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300';
   }
   if (st === 'REVERSE_GRID') {
     return active ? 'bg-teal-500 text-white' : 'bg-teal-500/15 text-teal-600 dark:text-teal-300';
@@ -1044,6 +1090,53 @@ export default function App() {
   const authHeaders = useMemo(() => {
     return authToken ? { Authorization: `Bearer ${authToken}` } : {};
   }, [authToken]);
+
+  const authFetch = useCallback(
+    (url, options = {}) => {
+      const mergedHeaders = { ...(options.headers || {}), ...authHeaders };
+      return fetch(url, { ...options, headers: mergedHeaders });
+    },
+    [authHeaders]
+  );
+
+  const [quickManualLaunchingKey, setQuickManualLaunchingKey] = useState('');
+  const [showManualDirConsole, setShowManualDirConsole] = useState(false);
+  const handleQuickManualDirLaunch = useCallback(
+    async (symbol, side) => {
+      if (!authToken || !currentUser) {
+        setAuthModalMode('login');
+        setAuthModalOpen(true);
+        return;
+      }
+      if (!currentUser.can_use_live) {
+        showToast('实盘一键开仓需开通 VIP 会员', 'error');
+        setActiveTab('membership');
+        return;
+      }
+      const key = `${symbol}:${side}`;
+      setQuickManualLaunchingKey(key);
+      try {
+        const res = await fetch('/api/manual-dir/launch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ side, symbols: [symbol], dry_run: false, auto_snap_min_notional: false }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) {
+          showToast(data?.detail || data?.error || '开仓失败', 'error');
+          return;
+        }
+        if (Array.isArray(data.strategies)) setStrategies(data.strategies);
+        if (data.snapshot) setSnapshot(data.snapshot);
+        showToast(data.message || `${symbol} 一键${side === 'LONG' ? '开多' : '开空'}已触发`, 'success');
+      } catch (e) {
+        showToast(`请求失败: ${e.message}`, 'error');
+      } finally {
+        setQuickManualLaunchingKey('');
+      }
+    },
+    [authToken, currentUser, authHeaders, showToast]
+  );
 
   const openAuthModal = useCallback((mode = 'login') => {
     setAuthModalMode(mode);
@@ -2091,9 +2184,9 @@ export default function App() {
     }
     const bFilter = batchForm.strategy_filter || 'ALL_GRID';
     const isTrendOnlyBatch = bFilter === 'TREND_GRID';
-    const isReverseOnlyBatch = bFilter === 'REVERSE_GRID';
-    const isOscOnlyBatch = bFilter === 'LONG_SHORT_GRID' || bFilter === 'REVERSE_GRID';
-    const showRevBatchFields = bFilter === 'ALL_GRID' || bFilter === 'REVERSE_GRID';
+    const isReverseOnlyBatch = bFilter === 'REVERSE_GRID' || bFilter === 'MANUAL_DIR_GRID';
+    const isOscOnlyBatch = bFilter === 'LONG_SHORT_GRID' || isReverseOnlyBatch;
+    const showRevBatchFields = bFilter === 'ALL_GRID' || isReverseOnlyBatch;
     const payload = overridePayload
       ? {
           action,
@@ -2469,14 +2562,14 @@ export default function App() {
       const curRng = Math.max(0.005, Number(currentStrategy.grid_range_pct ?? 0.035) || 0.035);
       const curSl = Math.max(0.002, Number(currentStrategy.grid_stop_loss_pct ?? 0.038) || 0.038);
       if (
-        patch.strategy_type === 'REVERSE_GRID' &&
+        (patch.strategy_type === 'REVERSE_GRID' || patch.strategy_type === 'MANUAL_DIR_GRID') &&
         curSl <= step + 1e-6
       ) {
         mergedPatch.grid_stop_loss_pct = Number(Math.min(0.9, Math.max(curRng + 0.003, step * 2.5, step + 0.005)).toFixed(4));
       } else if (patch.strategy_type === 'TREND_GRID') {
         mergedPatch.grid_stop_loss_pct = 0.03;
       } else if (
-        (patch.strategy_type === 'LONG_SHORT_GRID' || patch.strategy_type === 'ADAPTIVE_GRID') &&
+        patch.strategy_type === 'LONG_SHORT_GRID' &&
         curSl <= curRng + 1e-6
       ) {
         mergedPatch.grid_stop_loss_pct = Number(
@@ -2507,7 +2600,8 @@ export default function App() {
     const curRng = Number(base.grid_range_pct ?? 0.05) || 0.05;
     const curSl = Number(base.grid_stop_loss_pct ?? 0.08) || 0.08;
 
-    const isCenterAnchoredSl = base.strategy_type === 'LONG_SHORT_GRID' || base.strategy_type === 'ADAPTIVE_GRID';
+    const isCenterAnchoredSl = base.strategy_type === 'LONG_SHORT_GRID';
+    const isRevLikeBase = base.strategy_type === 'REVERSE_GRID' || base.strategy_type === 'MANUAL_DIR_GRID';
     if (field === 'grid_levels' || field === 'grid_step_pct') {
       const nextRng = suggestLinkedGridRange(n, step);
       patch.grid_range_pct = nextRng;
@@ -2516,7 +2610,7 @@ export default function App() {
       }
       if (isCenterAnchoredSl && curSl <= nextRng + 1e-6) {
         patch.grid_stop_loss_pct = Number(Math.min(0.9, Math.ceil((nextRng + 0.01) * 1000) / 1000).toFixed(4));
-      } else if (base.strategy_type === 'REVERSE_GRID' && curSl <= step + 1e-6) {
+      } else if (isRevLikeBase && curSl <= step + 1e-6) {
         patch.grid_stop_loss_pct = Number(Math.min(0.9, Math.max(nextRng + 0.003, step * 2.5, step + 0.005)).toFixed(4));
       }
     } else if (field === 'grid_stop_loss_pct') {
@@ -2536,8 +2630,9 @@ export default function App() {
   const handleAutoAlignCurrentGrid = () => {
     if (!currentStrategy || !isGridStrategyType(currentStrategy.strategy_type)) return;
     const st = currentStrategy.strategy_type;
-    const isTrendLike = st === 'TREND_GRID' || st === 'ADAPTIVE_GRID';
-    const isCenterAnchoredSl = st === 'LONG_SHORT_GRID' || st === 'ADAPTIVE_GRID';
+    const isTrendLike = st === 'TREND_GRID';
+    const isCenterAnchoredSl = st === 'LONG_SHORT_GRID';
+    const isRevLikeCur = st === 'REVERSE_GRID' || st === 'MANUAL_DIR_GRID';
     const n = Math.max(1, Math.min(30, Math.round(Number(currentStrategy.grid_levels ?? 5) || 5)));
     const step = Math.max(0.0005, Number(currentStrategy.grid_step_pct ?? 0.006) || 0.006);
     const dz = Math.max(0.5, Number(currentStrategy.trend_dead_zone_mult ?? 1.25) || 1.25);
@@ -2551,7 +2646,7 @@ export default function App() {
       ? curSl <= nextRng + 0.002
         ? Number(Math.min(0.9, Math.ceil((nextRng + 0.01) * 1000) / 1000).toFixed(4))
         : curSl
-      : st === 'REVERSE_GRID' && curSl <= step + 1e-6
+      : isRevLikeCur && curSl <= step + 1e-6
       ? Number(Math.min(0.9, Math.max(nextRng + 0.003, step * 2.5, step + 0.005)).toFixed(4))
       : curSl;
     if (st === 'TREND_GRID') {
@@ -2688,9 +2783,12 @@ export default function App() {
 
   const resolveTradeStrategyType = useCallback(
     (tr) => {
+      if (tr?.strategy_type === 'ADAPTIVE_GRID') {
+        return 'REVERSE_GRID';
+      }
       if (
         tr?.strategy_type &&
-        ['LEAD_LAG', 'LONG_SHORT_GRID', 'REVERSE_GRID', 'TREND_GRID', 'ADAPTIVE_GRID'].includes(tr.strategy_type)
+        ['LEAD_LAG', 'LONG_SHORT_GRID', 'REVERSE_GRID', 'TREND_GRID', 'MANUAL_DIR_GRID'].includes(tr.strategy_type)
       ) {
         return tr.strategy_type;
       }
@@ -2701,10 +2799,10 @@ export default function App() {
       const reason = String(tr?.reason || '');
       const idStr = String(tr?.id || '');
       if (reason.startsWith('TREND_')) {
-        return curSt === 'TREND_GRID' || curSt === 'ADAPTIVE_GRID' ? curSt : 'TREND_GRID';
+        return 'TREND_GRID';
       }
       if (reason.startsWith('GRID_') || idStr.startsWith('grid-')) {
-        return curSt === 'LONG_SHORT_GRID' || curSt === 'REVERSE_GRID' || curSt === 'ADAPTIVE_GRID'
+        return curSt === 'LONG_SHORT_GRID' || curSt === 'REVERSE_GRID' || curSt === 'MANUAL_DIR_GRID'
           ? curSt
           : 'LONG_SHORT_GRID';
       }
@@ -2759,7 +2857,7 @@ export default function App() {
       LONG_SHORT_GRID: 0,
       REVERSE_GRID: 0,
       TREND_GRID: 0,
-      ADAPTIVE_GRID: 0,
+      MANUAL_DIR_GRID: 0,
       LEAD_LAG: 0,
     };
     const backendCounts = stats.strategy_trade_counts;
@@ -4006,15 +4104,29 @@ export default function App() {
                     statusCls = hasBeLocked
                       ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
                       : 'bg-violet-500/15 text-violet-600 dark:text-violet-400';
-                  } else if (st === 'ADAPTIVE_GRID' && s.is_running) {
-                    const isAdpTrend = grid?.active_grid_mode === 'TREND_BREAKOUT';
-                    statusText = openTotal > 0 ? (isAdpTrend ? '双模·顺势持仓' : '双模·震荡持仓') : isAdpTrend ? '双模·顺势待机' : '双模·震荡巡航';
-                    statusCls =
-                      openTotal > 0
-                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                        : isAdpTrend
-                        ? 'bg-violet-500/15 text-violet-600 dark:text-violet-400'
-                        : 'surface-subtle text-dim';
+                  } else if (st === 'MANUAL_DIR_GRID' && s.is_running) {
+                    const lkMd = String(grid?.locked_mode || 'NONE');
+                    const phMd = String(grid?.cycle_phase || 'STANDBY');
+                    const outMd = String(grid?.last_cycle_outcome || '');
+                    if (lkMd === 'LONG' || openLong > 0) {
+                      statusText = `做多运行 (${openLong}格)`;
+                      statusCls = 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
+                    } else if (lkMd === 'SHORT' || openShort > 0) {
+                      statusText = `做空运行 (${openShort}格)`;
+                      statusCls = 'bg-rose-500/15 text-rose-600 dark:text-rose-400';
+                    } else if (phMd === 'PENDING_RECONCILE') {
+                      statusText = '平仓对账中';
+                      statusCls = 'bg-sky-500/15 text-sky-600 dark:text-sky-400';
+                    } else if (outMd === 'TP_STANDBY') {
+                      statusText = '已止盈暂停';
+                      statusCls = 'bg-teal-500/15 text-teal-700 dark:text-teal-300';
+                    } else if (outMd === 'SL_STANDBY') {
+                      statusText = '已止损暂停';
+                      statusCls = 'bg-amber-500/15 text-amber-700 dark:text-amber-300';
+                    } else {
+                      statusText = '待命 · 手动开仓';
+                      statusCls = 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300';
+                    }
                   }
 
                   // Strategy-specific card body & footer
@@ -4168,12 +4280,18 @@ export default function App() {
                       );
                     }
 
-                    if (st === 'ADAPTIVE_GRID') {
-                      const isAdpTrend = grid?.active_grid_mode === 'TREND_BREAKOUT';
-                      const bbwPct = grid?.bbw_pct != null ? Number(grid.bbw_pct) : null;
-                      const bbwRank = grid?.bbw_percentile != null ? Math.round(Number(grid.bbw_percentile)) : null;
-                      const sqThresh = Number(s.bbw_squeeze_percentile ?? 20);
-                      const barPct = bbwRank != null ? Math.min(100, Math.max(4, bbwRank)) : 10;
+                    if (st === 'MANUAL_DIR_GRID') {
+                      const lkMd = String(grid?.locked_mode || 'NONE');
+                      const outMd = String(grid?.last_cycle_outcome || '');
+                      const trActive = Boolean(grid?.group_trail_active);
+                      const beActive = Boolean(grid?.deep_dip_breakeven_active);
+                      const trPx =
+                        lkMd === 'LONG'
+                          ? Number(grid?.long_trail_stop_price || 0)
+                          : lkMd === 'SHORT'
+                          ? Number(grid?.short_trail_stop_price || 0)
+                          : 0;
+                      const isFlatStandby = openTotal === 0 && lkMd === 'NONE';
 
                       return (
                         <>
@@ -4181,58 +4299,114 @@ export default function App() {
                             <div className="surface-subtle p-2.5 sm:p-3 min-w-0">
                               <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] sm:text-[11px] text-dim font-sans">
                                 <span>最新价</span>
-                                <span
-                                  className={`font-sans font-bold text-[10px] shrink-0 ${
-                                    isAdpTrend ? 'text-violet-600 dark:text-violet-400' : 'text-sky-600 dark:text-sky-400'
-                                  }`}
-                                >
-                                  {isAdpTrend ? '顺势' : '震荡'}
-                                </span>
-                              </div>
-                              <div className="text-main font-bold text-xs sm:text-sm mt-1 tabular-nums break-words leading-tight">{fmtPx(midPx)}</div>
-                              <div className="text-[10px] text-dim leading-snug tabular-nums break-words mt-0.5">中枢 {fmtPx(centerPx)}</div>
-                            </div>
-
-                            <div className="surface-subtle p-2.5 sm:p-3 min-w-0">
-                              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] sm:text-[11px] text-dim font-sans">
-                                <span>{openTotal > 0 ? `多${openLong} · 空${openShort}` : `BBW (${s.bbw_timeframe || '15m'})`}</span>
-                                {openTotal > 0 && (
+                                {centerPx > 0 && openTotal > 0 && (
                                   <span
-                                    className={`font-mono font-bold shrink-0 ${
-                                      symUpl.upl >= 0 ? 'text-emerald-500' : 'text-rose-500'
+                                    className={`font-mono shrink-0 ${
+                                      devPct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'
                                     }`}
                                   >
-                                    {formatUsdtSigned(symUpl.upl)}
+                                    {devPct >= 0 ? '+' : ''}
+                                    {devPct.toFixed(2)}%
                                   </span>
                                 )}
                               </div>
                               <div className="text-main font-bold text-xs sm:text-sm mt-1 tabular-nums break-words leading-tight">
-                                {bbwPct != null ? `${bbwPct.toFixed(2)}%` : '--'}
-                                {bbwRank != null ? ` · P${bbwRank}` : ''}
+                                {fmtPx(midPx)}
                               </div>
-                              <div className="text-[10px] text-dim leading-snug break-words mt-0.5">
-                                {grid?.vcp_contraction ? 'VCP 挤压突破预警' : `护单 ${makerTpCnt + condSlCnt} · ${cycles}轮`}
+                              <div className="text-[10px] text-dim leading-snug tabular-nums break-words mt-0.5">
+                                {openTotal > 0 ? `中枢 ${fmtPx(centerPx)}` : `单格 ${s.order_usdt}U×${s.leverage}x`}
                               </div>
+                            </div>
+
+                            <div className="surface-subtle p-2.5 sm:p-3 min-w-0">
+                              {openTotal > 0 ? (
+                                <>
+                                  <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] sm:text-[11px] text-dim font-sans">
+                                    <span>{lkMd === 'SHORT' ? `做空 ${openShort}格` : `做多 ${openLong}格`}</span>
+                                    <span
+                                      className={`font-mono font-bold shrink-0 ${
+                                        symUpl.upl >= 0 ? 'text-emerald-500' : 'text-rose-500'
+                                      }`}
+                                    >
+                                      {formatUsdtSigned(symUpl.upl)}
+                                    </span>
+                                  </div>
+                                  <div className="text-main font-bold text-xs sm:text-sm mt-1 tabular-nums break-words leading-tight">
+                                    {trActive && trPx > 0
+                                      ? fmtPx(trPx)
+                                      : beActive && Number(grid?.full_tp_price || 0) > 0
+                                      ? fmtPx(grid?.full_tp_price)
+                                      : fmtPx(grid?.global_sl_price)}
+                                  </div>
+                                  <div className="text-[10px] text-dim leading-snug break-words mt-0.5">
+                                    {trActive
+                                      ? '组移动止盈激活'
+                                      : beActive
+                                      ? '全局保本止盈激活'
+                                      : `全局止损 · ${cycles}轮`}
+                                  </div>
+                                </>
+                              ) : (
+                                <div className="flex flex-col justify-between h-full gap-1.5 font-sans">
+                                  <div className="text-[10px] text-dim leading-tight">
+                                    {outMd === 'TP_STANDBY'
+                                      ? '已止盈暂停 · 手动再开'
+                                      : outMd === 'SL_STANDBY'
+                                      ? '已止损暂停 · 手动再开'
+                                      : '待命 · 手动一键开仓'}
+                                  </div>
+                                  <div className="grid grid-cols-2 gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={!isFlatStandby || quickManualLaunchingKey === `${s.symbol}:LONG`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleQuickManualDirLaunch(s.symbol, 'LONG');
+                                      }}
+                                      className="py-1 rounded-md text-[10px] font-bold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {quickManualLaunchingKey === `${s.symbol}:LONG` ? '...' : '开多'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={!isFlatStandby || quickManualLaunchingKey === `${s.symbol}:SHORT`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleQuickManualDirLaunch(s.symbol, 'SHORT');
+                                      }}
+                                      className="py-1 rounded-md text-[10px] font-bold bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {quickManualLaunchingKey === `${s.symbol}:SHORT` ? '...' : '开空'}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
                             </div>
                           </div>
 
                           <div className="mt-3 sm:mt-3.5 pt-2.5 sm:pt-3 border-t border-line space-y-1.5">
                             <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] font-mono text-dim">
-                              <span>挤压阈 ≤P{sqThresh}</span>
                               <span>
-                                步长 {stepPctVal.toFixed(2)}% · 损 {slPctVal.toFixed(1)}%
+                                步 {stepPctVal.toFixed(2)}% · 全局损 {slPctVal.toFixed(1)}%
                               </span>
-                              <span className={isStale ? 'text-rose-500 font-bold shrink-0' : 'text-emerald-500 font-semibold shrink-0'}>
+                              <span
+                                className={
+                                  gridNetPnl > 0
+                                    ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                                    : gridNetPnl < 0
+                                    ? 'text-rose-500 font-semibold'
+                                    : ''
+                                }
+                              >
+                                {cycles > 0 ? `${cycles}轮 ${formatUsdtSigned(gridNetPnl)}` : '止盈/损自动暂停'}
+                              </span>
+                              <span
+                                className={
+                                  isStale ? 'text-rose-500 font-bold shrink-0' : 'text-emerald-500 font-semibold shrink-0'
+                                }
+                              >
                                 {pushGapMs}ms
                               </span>
-                            </div>
-                            <div className="w-full h-1.5 rounded-full surface-subtle overflow-hidden">
-                              <div
-                                className={`h-full transition-all duration-300 ${
-                                  bbwRank != null && bbwRank <= sqThresh ? 'bg-amber-500' : 'bg-sky-500'
-                                }`}
-                                style={{ width: `${barPct}%` }}
-                              />
                             </div>
                           </div>
                         </>
@@ -4639,12 +4813,12 @@ export default function App() {
                           pos.grid_mode === 'REVERSE_OSCILLATING' || stratType === 'REVERSE_GRID';
                         const stratLabel = isGridStrategyType(stratType)
                           ? `${
-                              isTrendPos
+                              stratType === 'MANUAL_DIR_GRID'
+                                ? '多空选择'
+                                : isTrendPos
                                 ? '顺势突破'
                                 : isReverseOscPos
                                 ? '多空震荡'
-                                : stratType === 'ADAPTIVE_GRID'
-                                ? 'VCP震荡'
                                 : '传统网格'
                             }${
                               pos.grid_slot_id ? ` · ${pos.grid_slot_id}` : ''
@@ -4891,6 +5065,18 @@ export default function App() {
                 </p>
               </div>
               <div className="flex items-center gap-1.5 text-xs overflow-x-auto no-scrollbar sm:flex-wrap w-full sm:w-auto pb-0.5 sm:pb-0">
+                <button
+                  type="button"
+                  onClick={() => setShowManualDirConsole((v) => !v)}
+                  className={`px-3 sm:px-3.5 py-1.5 rounded-full font-bold transition whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+                    showManualDirConsole
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/25 border border-indigo-500/30'
+                  }`}
+                >
+                  <Activity className="w-3.5 h-3.5" strokeWidth={2} />
+                  <span>{showManualDirConsole ? '收起多空方向标的池' : '多空方向选择 · 一键开多/空'}</span>
+                </button>
                 {[
                   { id: 'ALL', label: '全部热门' },
                   { id: '标普500', label: '标普500 (S&P 500)' },
@@ -4910,6 +5096,21 @@ export default function App() {
                 ))}
               </div>
             </div>
+
+            {showManualDirConsole && (
+              <ManualDirectionalPanel
+                authFetch={authFetch}
+                currentUser={currentUser}
+                currentStrategy={currentStrategy}
+                onSyncStrategiesAndSnapshot={(data) => {
+                  if (Array.isArray(data?.strategies)) setStrategies(data.strategies);
+                  if (data?.snapshot) setSnapshot(data.snapshot);
+                }}
+                showToast={showToast}
+                onSelectSymbol={(sym) => requestSelectSymbol(sym)}
+                onOpenAuth={openAuthModal}
+              />
+            )}
 
             {/* Batch Audit & One-Click Bulk Update Panel */}
             <div className="surface-card p-4 sm:p-5 space-y-3.5">
@@ -4972,10 +5173,10 @@ export default function App() {
 
               {(() => {
                 const bFilter = batchForm.strategy_filter || 'ALL_GRID';
-                const showBatchFixedTp = bFilter !== 'TREND_GRID' && bFilter !== 'REVERSE_GRID';
-                const showBatchTrendTrail = bFilter === 'ALL_GRID' || bFilter === 'TREND_GRID' || bFilter === 'ADAPTIVE_GRID';
+                const showBatchFixedTp = bFilter !== 'TREND_GRID' && bFilter !== 'REVERSE_GRID' && bFilter !== 'MANUAL_DIR_GRID';
+                const showBatchTrendTrail = bFilter === 'ALL_GRID' || bFilter === 'TREND_GRID';
                 const showBatchMakerPo = bFilter !== 'TREND_GRID';
-                const showBatchRevControls = bFilter === 'ALL_GRID' || bFilter === 'REVERSE_GRID';
+                const showBatchRevControls = bFilter === 'ALL_GRID' || bFilter === 'REVERSE_GRID' || bFilter === 'MANUAL_DIR_GRID';
                 return (
                   <>
                     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 items-end">
@@ -4988,9 +5189,9 @@ export default function App() {
                         >
                           <option value="ALL_GRID">全部网格策略</option>
                           <option value="LONG_SHORT_GRID">仅传统震荡网格</option>
-                          <option value="REVERSE_GRID">仅多空震荡网格 (反向)</option>
+                          <option value="REVERSE_GRID">仅多空震荡网格</option>
+                          <option value="MANUAL_DIR_GRID">仅多空方向选择</option>
                           <option value="TREND_GRID">仅顺势突破网格</option>
-                          <option value="ADAPTIVE_GRID">仅 VCP 双模式</option>
                         </select>
                       </div>
                       <div className="min-w-0">
@@ -5068,7 +5269,11 @@ export default function App() {
                       </div>
                       <div className="min-w-0">
                         <label className="block text-[11px] font-semibold text-dim mb-1 leading-snug">
-                          {bFilter === 'TREND_GRID' ? '首格硬止损 (%)' : bFilter === 'REVERSE_GRID' ? '单格价格止损 (%)' : '价格止损 (%)'}
+                          {bFilter === 'TREND_GRID'
+                            ? '首格硬止损 (%)'
+                            : bFilter === 'REVERSE_GRID' || bFilter === 'MANUAL_DIR_GRID'
+                            ? '全局止损距离 (%)'
+                            : '价格止损 (%)'}
                           {batchForm.grid_stop_loss_pct_str !== '' && Number(batchForm.grid_stop_loss_pct_str) > 0 && (
                             <span className="ml-1 text-amber-600 dark:text-amber-300 font-mono">
                               5x≈{(Number(batchForm.grid_stop_loss_pct_str) * 5).toFixed(1)}%
@@ -5775,10 +5980,10 @@ export default function App() {
                           <p className="text-xs text-dim mt-0.5 leading-snug">
                             {currentStrategy.strategy_type === 'TREND_GRID'
                               ? '顺势突破网格 · 涨破死区/布林带上轨追多、跌破下轨追空，递减金字塔重底仓 + 利弗莫尔保本上移止损 + 移动追踪止盈'
-                              : currentStrategy.strategy_type === 'ADAPTIVE_GRID'
-                              ? 'VCP 双模式智能网格 · 常规震荡跑传统网格吃70%震荡利润；15m/1H BBW 极度压缩时在空仓重锚自动切顺势突破抓30%大单边'
+                              : currentStrategy.strategy_type === 'MANUAL_DIR_GRID'
+                              ? '多空方向选择 · 内置 OKX 前 100 标的池（美股 + 加密永续），仅在您手动点击「一键开多」或「一键开空」时同时建仓，止盈/止损后自动暂停待命'
                               : currentStrategy.strategy_type === 'REVERSE_GRID'
-                              ? '多空震荡网格 · 在中心价格上下反向对称铺网（跌破网格开空、涨破网格开多），单格固定止盈 + 穿越重装防重复堆仓'
+                              ? '多空震荡网格 · 涨破 L1 锁定多头、跌破 S1 锁定空头，逆向震荡逐格 Maker 挂单止盈 + 顺势加仓组移动止盈 + 深跌全局保本止盈'
                               : currentStrategy.strategy_type === 'LONG_SHORT_GRID'
                               ? '传统多空动态网格 · 在中心价格上下对称铺网（跌破接多、涨破开空），逐格固定止盈捕获震荡利润'
                               : '跨所脉冲狙击策略 · 独立毫秒级脉冲检测窗口、保留价滑点保护与动态收敛系数'}
@@ -5938,12 +6143,12 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Per-Symbol Strategy Type Selector (5 Strategies incl. Reverse Oscillating Grid, Trend & Adaptive Dual-Mode) */}
+                    {/* Per-Symbol Strategy Type Selector (5 Strategies incl. Reverse Oscillating Grid, Trend & Manual Directional Choice) */}
                     <div className="surface-subtle p-3.5 sm:p-4 flex flex-col gap-3">
                       <div className="text-xs">
-                        <div className="font-bold text-main">该币种运行策略选择（支持传统网格 / 多空震荡网格 / 顺势突破 / VCP 双模式）</div>
+                        <div className="font-bold text-main">该币种运行策略选择（支持传统网格 / 多空震荡网格 / 顺势突破 / 多空方向选择）</div>
                         <div className="text-[11px] text-dim mt-0.5">
-                          可为不同币种独立指定策略，点击「保存策略参数」即时生效；选择「多空震荡网格」为跌破开空/涨破开多，选择「VCP 双模式」将在空仓重锚时按 15m/1H 布林带宽度自动切换
+                          可为不同币种独立指定策略，点击「保存策略参数」即时生效；选择「多空方向选择」可通过标的池一键同时开多/开空，止盈/止损后自动暂停待命
                         </div>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2">
@@ -6009,18 +6214,18 @@ export default function App() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => updateCurrentStrategyField({ strategy_type: 'ADAPTIVE_GRID' })}
+                          onClick={() => updateCurrentStrategyField({ strategy_type: 'MANUAL_DIR_GRID' })}
                           className={`px-3.5 py-2.5 rounded-xl text-xs font-semibold text-left ${
-                            currentStrategy.strategy_type === 'ADAPTIVE_GRID'
-                              ? 'bg-amber-600 text-white shadow-md hover:bg-amber-500'
+                            currentStrategy.strategy_type === 'MANUAL_DIR_GRID'
+                              ? 'bg-indigo-600 text-white shadow-md hover:bg-indigo-500'
                               : 'surface-card interactive-card text-sub hover:text-main'
                           }`}
                         >
                           <div className="flex items-center gap-1.5">
                             <Activity className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-                            <span>VCP 双模式切换</span>
+                            <span>多空方向选择</span>
                           </div>
-                          <div className="text-[10px] opacity-80 font-normal mt-0.5">BBW极缩自动切顺势</div>
+                          <div className="text-[10px] opacity-80 font-normal mt-0.5">标的池一键开多/开空</div>
                         </button>
                       </div>
                     </div>
@@ -6028,14 +6233,14 @@ export default function App() {
                     {isGridStrategyType(currentStrategy.strategy_type) ? (() => {
                       const st = currentStrategy.strategy_type || 'LONG_SHORT_GRID';
                       const isTrendGrid = st === 'TREND_GRID';
-                      const isAdaptiveGrid = st === 'ADAPTIVE_GRID';
+                      const isManualDirGrid = st === 'MANUAL_DIR_GRID';
                       const isReverseGrid = st === 'REVERSE_GRID';
+                      const isRevLikeGrid = isReverseGrid || isManualDirGrid;
                       const isLongShortGrid = st === 'LONG_SHORT_GRID';
-                      const showFixedTpInput = isLongShortGrid || isAdaptiveGrid;
-                      const showRangeInput = (!isTrendGrid && !isReverseGrid) || Boolean(currentStrategy.grid_recenter_enabled ?? true);
-                      const showMrRangeFittingButtons = isLongShortGrid || isAdaptiveGrid;
+                      const showFixedTpInput = isLongShortGrid;
+                      const showRangeInput = (!isTrendGrid && !isRevLikeGrid) || Boolean(currentStrategy.grid_recenter_enabled ?? true);
+                      const showMrRangeFittingButtons = isLongShortGrid;
                       const showMakerPostOnlySwitch = !isTrendGrid;
-                      const showBbwSqueezePercentile = isAdaptiveGrid;
                       const symTel = snapshot?.telemetry?.[currentStrategy.symbol] || {};
                       const gridDiag = buildGridPreviewAndDiagnostics(
                         currentStrategy,
@@ -6048,26 +6253,28 @@ export default function App() {
                         {
                           field: 'is_running',
                           title: '启用该合约策略运行',
-                          desc: '关闭后暂停该合约的新网格开仓触发',
+                          desc: isManualDirGrid
+                            ? '开启后允许接收手动一键开多/开空指令；未手动点击前绝不自动建仓'
+                            : '关闭后暂停该合约的新网格开仓触发',
                         },
-                        {
-                          field: 'grid_recenter_enabled',
-                          title: isTrendGrid
-                            ? '空仓超出跨度或止盈后自动重锚中枢'
-                            : '空仓超出区间自动重锚网格中枢',
-                          desc: isAdaptiveGrid
-                            ? '无持仓突破 ±区间或 VCP 波动率状态切换时自动重置网格中枢'
-                            : isTrendGrid
-                            ? '无持仓偏离中枢超过重锚跨度或顺势止盈平仓后，自动以最新价重锚'
-                            : '无持仓且价格突破 ±铺网区间总跨度时，自动以最新盘口价重置网格中枢',
-                        },
+                        ...(!isManualDirGrid
+                          ? [
+                              {
+                                field: 'grid_recenter_enabled',
+                                title: isTrendGrid
+                                  ? '空仓超出跨度或止盈后自动重锚中枢'
+                                  : '空仓超出区间自动重锚网格中枢',
+                                desc: isTrendGrid
+                                  ? '无持仓偏离中枢超过重锚跨度或顺势止盈平仓后，自动以最新价重锚'
+                                  : '无持仓且价格突破 ±铺网区间总跨度时，自动以最新盘口价重置网格中枢',
+                              },
+                            ]
+                          : []),
                         ...(showMakerPostOnlySwitch
                           ? [
                               {
                                 field: 'use_post_only_tp',
-                                title: isAdaptiveGrid
-                                  ? '震荡模式真实 Maker Post-Only 挂单止盈 + 条件止损'
-                                  : '真实 Maker Post-Only 挂单止盈 + OKX 条件止损',
+                                title: '真实 Maker Post-Only 挂单止盈 + OKX 条件止损',
                                 desc: '成交即在交易所挂出被动限价止盈单（省 60% 平仓费）与条件止损单防断网插针',
                               },
                             ]
@@ -6075,6 +6282,21 @@ export default function App() {
                       ];
                       return (
                       <>
+                        {/* Manual Directional Choice Dedicated Symbol Pool & One-Click Launch Console */}
+                        {isManualDirGrid && (
+                          <ManualDirectionalPanel
+                            authFetch={authFetch}
+                            currentUser={currentUser}
+                            currentStrategy={currentStrategy}
+                            onSyncStrategiesAndSnapshot={(data) => {
+                              if (Array.isArray(data?.strategies)) setStrategies(data.strategies);
+                              if (data?.snapshot) setSnapshot(data.snapshot);
+                            }}
+                            showToast={showToast}
+                            onSelectSymbol={(sym) => requestSelectSymbol(sym)}
+                            onOpenAuth={openAuthModal}
+                          />
+                        )}
                         {/* Auto-Linkage Control Bar */}
                         <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-2xl surface-subtle text-xs">
                           <label className="flex items-center gap-2 cursor-pointer select-none font-semibold text-main">
@@ -6106,8 +6328,6 @@ export default function App() {
                             <label className="font-bold text-main block mb-2">
                               {isTrendGrid
                                 ? `单格基准名义金额 (${curQuoteCcy} · 递减分配)`
-                                : isAdaptiveGrid
-                                ? `单格基准名义金额 (${curQuoteCcy})`
                                 : `每格下单名义金额 (${curQuoteCcy})`}
                             </label>
                             <input
@@ -6174,7 +6394,7 @@ export default function App() {
                           {showFixedTpInput && (
                             <div>
                               <label className="font-bold text-main block mb-2">
-                                {isAdaptiveGrid ? '震荡阶段单格止盈目标 (%)' : '传统网格单格止盈目标 (%)'}
+                                传统网格单格止盈目标 (%)
                               </label>
                               <PercentNumberInput
                                 step="0.05"
@@ -6189,7 +6409,7 @@ export default function App() {
                             </div>
                           )}
 
-                          {isReverseGrid && (
+                          {isRevLikeGrid && (
                             <div>
                               <label className="font-bold text-main block mb-2">
                                 组移动止盈回撤百分比 (%)
@@ -6208,10 +6428,10 @@ export default function App() {
                             </div>
                           )}
 
-                          {showRangeInput && (
+                          {showRangeInput && !isManualDirGrid && (
                             <div>
                               <label className="font-bold text-main block mb-2">
-                                {isTrendGrid || isReverseGrid ? '空仓自动重锚触发跨度 ±(%)' : '铺网区间总跨度 ±(%)'}
+                                {isTrendGrid || isRevLikeGrid ? '空仓自动重锚触发跨度 ±(%)' : '铺网区间总跨度 ±(%)'}
                               </label>
                               <PercentNumberInput
                                 step="0.1"
@@ -6256,7 +6476,7 @@ export default function App() {
 
                           <div>
                             <label className="font-bold text-main block mb-2">
-                              {isReverseGrid
+                              {isRevLikeGrid
                                 ? `全局止损距离 (% · 最末档 S${gridDiag.n}下方 / L${gridDiag.n}上方)`
                                 : isTrendGrid
                                 ? '首格硬止损 (% · 相对开仓价)'
@@ -6265,11 +6485,13 @@ export default function App() {
                             <PercentNumberInput
                               step="0.2"
                               valueRatio={currentStrategy.grid_stop_loss_pct}
-                              defaultRatio={isReverseGrid ? 0.038 : isTrendGrid ? 0.03 : 0.038}
+                              defaultRatio={isRevLikeGrid ? 0.038 : isTrendGrid ? 0.03 : 0.038}
                               onChangeRatio={(v) => updateGridParamWithLinkage('grid_stop_loss_pct', v)}
                             />
                             <div className="text-[10px] text-amber-600 dark:text-amber-300 mt-1 leading-snug">
-                              {isReverseGrid
+                              {isManualDirGrid
+                                ? `触发时 100% 清空在途槽位并自动暂停待命，等待手动再次点击开多/开空（${currentStrategy.leverage ?? 5}x 杠杆外推幅度≈${gridDiag.slRoePct.toFixed(1)}%）`
+                                : isReverseGrid
                                 ? `触发时 100% 清空在途槽位并进入 ${currentStrategy.rev_sl_cooldown_min ?? 120} 分钟止损冷却（${currentStrategy.leverage ?? 5}x 杠杆外推幅度≈${gridDiag.slRoePct.toFixed(1)}%）`
                                 : `当前 ${currentStrategy.leverage ?? 5}x 杠杆 → 保证金止损 ≈ ${gridDiag.slRoePct.toFixed(1)}%（如欲控制保证金止损 15%，此处设 ${(15 / Math.max(1, currentStrategy.leverage ?? 5)).toFixed(2)}%）`}
                             </div>
@@ -6391,7 +6613,7 @@ export default function App() {
                                 }`}
                               >
                                 {lg.slot}: {lg.usdt.toFixed(1)}U
-                                {isReverseGrid || ((isTrendGrid || isAdaptiveGrid) && (currentStrategy.trend_pyramid_decay ?? true))
+                                {isRevLikeGrid || (isTrendGrid && (currentStrategy.trend_pyramid_decay ?? true))
                                   ? ` (${lg.weightPct}%)`
                                   : ` (±${(lg.mrDistPct * 100).toFixed(2)}%)`}
                                 {lg.clippedInMr ? ' [被裁切]' : lg.belowMin ? ' [不足最小额]' : ''}
@@ -6405,8 +6627,8 @@ export default function App() {
                           </div>
                         </div>
 
-                        {/* Reverse Oscillating Grid Dedicated Customizable Parameters Panel */}
-                        {isReverseGrid && (() => {
+                        {/* Reverse Oscillating & Manual Directional Grid Shared Customizable Parameters Panel */}
+                        {isRevLikeGrid && (() => {
                           const revN = Math.max(1, Math.min(30, Math.round(Number(currentStrategy.grid_levels ?? 5) || 5)));
                           const curLPcts = parseLevelPctArray(
                             currentStrategy.rev_l_pcts,
@@ -6448,11 +6670,15 @@ export default function App() {
                                   <div className="font-bold text-main flex items-center gap-1.5">
                                     <Sliders className="w-3.5 h-3.5 shrink-0 text-teal-600 dark:text-teal-400" strokeWidth={1.75} />
                                     <span>
-                                      多空震荡网格自定义参数（L1~L{revN} 与 S1~S{revN} 百分比 · 移动止盈 / 全局保本启动档 · 止盈/止损冷却）
+                                      {isManualDirGrid
+                                        ? `多空方向选择自定义网格参数（与多空震荡网格共享 L1~L${revN} / S1~S${revN} · 移动止盈 / 全局保本启动档）`
+                                        : `多空震荡网格自定义参数（L1~L${revN} 与 S1~S${revN} 百分比 · 移动止盈 / 全局保本启动档 · 止盈/止损冷却）`}
                                     </span>
                                   </div>
                                   <div className="text-[11px] text-dim mt-0.5">
-                                    做多与做空模式完全镜像：先破 L1 锁多（或先破 S1 锁空）；支持自定义每一档仓位比例、穿过指定档位启动移动止盈与全局保本止盈，以及周期结束冷却时间
+                                    {isManualDirGrid
+                                      ? '手动一键开多/开空后即按本组参数运行完整震荡补仓、顺势加仓追踪与全局保本/止损；本轮止盈或止损清零后自动暂停待命，等待您下次手动点击方向（改完后可点击上方「保存并同步参数模板至标的池」）'
+                                      : '做多与做空模式完全镜像：先破 L1 锁多（或先破 S1 锁空）；支持自定义每一档仓位比例、穿过指定档位启动移动止盈与全局保本止盈，以及周期结束冷却时间'}
                                   </div>
                                 </div>
                               </div>
@@ -6578,67 +6804,83 @@ export default function App() {
                                   </div>
                                 </div>
 
-                                <div>
-                                  <label className="font-bold text-main block mb-1.5">
-                                    止盈结束冷却时间 (分钟)
-                                  </label>
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    max={10080}
-                                    step={1}
-                                    value={currentStrategy.rev_tp_cooldown_min ?? 30}
-                                    onChange={(e) =>
-                                      updateCurrentStrategyField({
-                                        rev_tp_cooldown_min: Math.max(0, Number(e.target.value) || 0),
-                                      })
-                                    }
-                                    className="input-field font-mono"
-                                  />
-                                  <div className="flex flex-wrap gap-1 mt-1">
-                                    {[0, 5, 15, 30, 60].map((m) => (
-                                      <button
-                                        key={m}
-                                        type="button"
-                                        onClick={() => updateCurrentStrategyField({ rev_tp_cooldown_min: m })}
-                                        className="px-1.5 py-0.5 rounded surface-card text-[10px] font-mono text-sub hover:text-main"
-                                      >
-                                        {m}m
-                                      </button>
-                                    ))}
+                                {isManualDirGrid ? (
+                                  <div className="sm:col-span-2 surface-card p-3 rounded-xl border border-indigo-500/25 flex items-center justify-between gap-3">
+                                    <div>
+                                      <div className="font-bold text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                                        <PauseCircle className="w-3.5 h-3.5" />
+                                        <span>止盈 / 止损结束后自动暂停待命（不自动重开）</span>
+                                      </div>
+                                      <div className="text-[10px] text-dim mt-1 leading-relaxed">
+                                        多空方向选择策略不使用自动冷却重启：无论移动止盈、顶格全平、全局保本还是全局止损结束，交易所确认清零后即自动进入暂停待命状态，直到您再次手动点击「一键开多」或「一键开空」。
+                                      </div>
+                                    </div>
                                   </div>
-                                </div>
+                                ) : (
+                                  <>
+                                    <div>
+                                      <label className="font-bold text-main block mb-1.5">
+                                        止盈结束冷却时间 (分钟)
+                                      </label>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        max={10080}
+                                        step={1}
+                                        value={currentStrategy.rev_tp_cooldown_min ?? 30}
+                                        onChange={(e) =>
+                                          updateCurrentStrategyField({
+                                            rev_tp_cooldown_min: Math.max(0, Number(e.target.value) || 0),
+                                          })
+                                        }
+                                        className="input-field font-mono"
+                                      />
+                                      <div className="flex flex-wrap gap-1 mt-1">
+                                        {[0, 5, 15, 30, 60].map((m) => (
+                                          <button
+                                            key={m}
+                                            type="button"
+                                            onClick={() => updateCurrentStrategyField({ rev_tp_cooldown_min: m })}
+                                            className="px-1.5 py-0.5 rounded surface-card text-[10px] font-mono text-sub hover:text-main"
+                                          >
+                                            {m}m
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
 
-                                <div>
-                                  <label className="font-bold text-main block mb-1.5">
-                                    全局止损结束冷却 (分钟)
-                                  </label>
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    max={10080}
-                                    step={5}
-                                    value={currentStrategy.rev_sl_cooldown_min ?? 120}
-                                    onChange={(e) =>
-                                      updateCurrentStrategyField({
-                                        rev_sl_cooldown_min: Math.max(0, Number(e.target.value) || 0),
-                                      })
-                                    }
-                                    className="input-field font-mono"
-                                  />
-                                  <div className="flex flex-wrap gap-1 mt-1">
-                                    {[15, 30, 60, 120, 180, 360].map((m) => (
-                                      <button
-                                        key={m}
-                                        type="button"
-                                        onClick={() => updateCurrentStrategyField({ rev_sl_cooldown_min: m })}
-                                        className="px-1.5 py-0.5 rounded surface-card text-[10px] font-mono text-sub hover:text-main"
-                                      >
-                                        {m >= 60 ? `${m / 60}h` : `${m}m`}
-                                      </button>
-                                    ))}
-                                  </div>
-                                </div>
+                                    <div>
+                                      <label className="font-bold text-main block mb-1.5">
+                                        全局止损结束冷却 (分钟)
+                                      </label>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        max={10080}
+                                        step={5}
+                                        value={currentStrategy.rev_sl_cooldown_min ?? 120}
+                                        onChange={(e) =>
+                                          updateCurrentStrategyField({
+                                            rev_sl_cooldown_min: Math.max(0, Number(e.target.value) || 0),
+                                          })
+                                        }
+                                        className="input-field font-mono"
+                                      />
+                                      <div className="flex flex-wrap gap-1 mt-1">
+                                        {[15, 30, 60, 120, 180, 360].map((m) => (
+                                          <button
+                                            key={m}
+                                            type="button"
+                                            onClick={() => updateCurrentStrategyField({ rev_sl_cooldown_min: m })}
+                                            className="px-1.5 py-0.5 rounded surface-card text-[10px] font-mono text-sub hover:text-main"
+                                          >
+                                            {m >= 60 ? `${m / 60}h` : `${m}m`}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  </>
+                                )}
                               </div>
 
                               {/* Row 2: L1..Ln Trend-Side Slot Percentages */}
@@ -6818,32 +7060,22 @@ export default function App() {
                           );
                         })()}
 
-                        {/* Trend Breakout & VCP Adaptive Parameters (Only Effective Fields for TREND_GRID or ADAPTIVE_GRID) */}
-                        {(isTrendGrid || isAdaptiveGrid) && (
+                        {/* Trend Breakout Dedicated Parameters (Only Effective Fields for TREND_GRID) */}
+                        {isTrendGrid && (
                           <div className="p-4 rounded-2xl border border-violet-500/25 bg-violet-500/[0.04] space-y-4 text-xs">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <div>
                                 <div className="font-bold text-main flex items-center gap-1.5">
                                   <TrendingUp className="w-3.5 h-3.5 shrink-0 text-violet-500" strokeWidth={1.75} />
-                                  <span>
-                                    {isTrendGrid
-                                      ? '顺势突破网格专属参数（死区确认 · 递减金字塔 · 移动追踪止盈）'
-                                      : 'VCP 波动率切换与顺势突破阶段参数'}
-                                  </span>
+                                  <span>顺势突破网格专属参数（死区确认 · 递减金字塔 · 移动追踪止盈）</span>
                                 </div>
                                 <div className="text-[11px] text-dim mt-0.5">
-                                  {isTrendGrid
-                                    ? '取消固定止盈封顶，使用移动追踪止盈一键全平盈利槽位；多格加仓达到净盈后自动将全部仓位止损上移至组合保本线'
-                                    : 'BBW 极度压缩时自动切入顺势突破阶段：取消固定止盈封顶，使用移动追踪止盈与组合保本上移止损'}
+                                  取消固定止盈封顶，使用移动追踪止盈一键全平盈利槽位；多格加仓达到净盈后自动将全部仓位止损上移至组合保本线
                                 </div>
                               </div>
                             </div>
 
-                            <div
-                              className={`grid grid-cols-1 sm:grid-cols-2 ${
-                                showBbwSqueezePercentile ? 'md:grid-cols-4' : 'md:grid-cols-3'
-                              } gap-3.5`}
-                            >
+                            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3.5">
                               <div>
                                 <label className="font-bold text-main block mb-1.5">首格缓冲死区倍数 (×间距)</label>
                                 <input
@@ -6889,9 +7121,7 @@ export default function App() {
                               </div>
 
                               <div>
-                                <label className="font-bold text-main block mb-1.5">
-                                  {isTrendGrid ? '布林带突破检测 K 线周期' : 'VCP / BBW 检测 K 线周期'}
-                                </label>
+                                <label className="font-bold text-main block mb-1.5">布林带突破检测 K 线周期</label>
                                 <select
                                   value={currentStrategy.bbw_timeframe || '15m'}
                                   onChange={(e) => updateCurrentStrategyField({ bbw_timeframe: e.target.value })}
@@ -6901,27 +7131,6 @@ export default function App() {
                                   <option value="1H">1 小时 (1H · 稳健)</option>
                                 </select>
                               </div>
-
-                              {showBbwSqueezePercentile && (
-                                <div>
-                                  <label className="font-bold text-main block mb-1.5">BBW 极度压缩分位阈值 (%)</label>
-                                  <input
-                                    type="number"
-                                    step="1"
-                                    min={1}
-                                    max={50}
-                                    value={currentStrategy.bbw_squeeze_percentile ?? 20}
-                                    onChange={(e) =>
-                                      updateCurrentStrategyField({ bbw_squeeze_percentile: Number(e.target.value) })
-                                    }
-                                    className="input-field font-mono"
-                                  />
-                                  <div className="text-[10px] text-dim mt-1">
-                                    ≤{currentStrategy.bbw_squeeze_percentile ?? 20}% 切顺势，≥
-                                    {Math.min(85, Number(currentStrategy.bbw_squeeze_percentile ?? 20) + 15)}% 回震荡
-                                  </div>
-                                </div>
-                              )}
                             </div>
 
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -7006,61 +7215,54 @@ export default function App() {
                                   </span>
                                   <span
                                     className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                      isTrendActive
+                                      isManualDirGrid
+                                        ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
+                                        : isTrendActive
                                         ? 'bg-violet-500/15 text-violet-600 dark:text-violet-300'
                                         : isReverseOscActive
                                         ? 'bg-teal-500/15 text-teal-600 dark:text-teal-300'
                                         : 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
                                     }`}
                                   >
-                                    {isTrendActive
+                                    {isManualDirGrid
+                                      ? gSnap.locked_mode === 'LONG'
+                                        ? '当前激活：多空方向选择 · 做多运行中'
+                                        : gSnap.locked_mode === 'SHORT'
+                                        ? '当前激活：多空方向选择 · 做空运行中'
+                                        : '当前状态：多空方向选择 · 暂停待命'
+                                      : isTrendActive
                                       ? '当前激活：顺势突破模式'
                                       : isReverseOscActive
                                       ? '当前激活：多空震荡模式 (跌破空/涨破多)'
                                       : '当前激活：传统震荡模式'}
                                   </span>
-                                  {gSnap.bbw_pct !== null && gSnap.bbw_pct !== undefined && (
+                                  {gSnap.bbw_pct !== null && gSnap.bbw_pct !== undefined && isTrendGrid && (
                                     <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-amber-500/15 text-amber-700 dark:text-amber-300">
                                       {gSnap.bbw_timeframe || currentStrategy.bbw_timeframe || '15m'} BBW{' '}
                                       {Number(gSnap.bbw_pct).toFixed(2)}% · 历史分位 {Number(gSnap.bbw_percentile).toFixed(1)}%
-                                      {gSnap.vcp_contraction ? ' · VCP收窄' : ''}
                                     </span>
                                   )}
                                   {gSnap.trend_bias && (
                                     <span
                                       className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                        isReverseOscActive
+                                        isManualDirGrid
+                                          ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                                          : isReverseOscActive
                                           ? 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
                                           : isLongShortGrid
                                           ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
                                           : isTrendGrid
                                           ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                                          : gSnap.trend_bias === 'BULL'
-                                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                          : gSnap.trend_bias === 'BEAR'
-                                          ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
                                           : 'bg-slate-500/15 text-slate-600 dark:text-slate-300'
                                       }`}
                                     >
-                                      {isReverseOscActive
+                                      {isManualDirGrid
+                                        ? '手动方向选择 · 止盈/止损后自动暂停待命'
+                                        : isReverseOscActive
                                         ? '多空双向网格套利 · 涨破多/跌破空均生效'
                                         : isLongShortGrid
                                         ? '传统震荡双向网格 · 跌破接多/涨破开空均生效'
-                                        : isTrendGrid
-                                        ? '顺势突破双向追单 · 涨破追多/跌破追空均生效'
-                                        : gSnap.trend_bias === 'BULL'
-                                        ? '多头趋势 · 顺多禁逆空'
-                                        : gSnap.trend_bias === 'BEAR'
-                                        ? '空头趋势 · 顺空禁逆多'
-                                        : '震荡区间 · 多空双开'}
-                                      {gSnap.ema_gap_pct !== null && gSnap.ema_gap_pct !== undefined
-                                        ? ` (EMA ${Number(gSnap.ema_gap_pct) >= 0 ? '+' : ''}${Number(gSnap.ema_gap_pct).toFixed(2)}%)`
-                                        : ''}
-                                      {gSnap.breakout_expansion === 'UP_BREAKOUT'
-                                        ? ' · 放量上破'
-                                        : gSnap.breakout_expansion === 'DOWN_BREAKOUT'
-                                        ? ' · 放量破位'
-                                        : ''}
+                                        : '顺势突破双向追单 · 涨破追多/跌破追空均生效'}
                                     </span>
                                   )}
                                 </div>
@@ -8372,8 +8574,8 @@ export default function App() {
                     { id: 'ALL', label: '全部策略' },
                     { id: 'LONG_SHORT_GRID', label: '传统震荡网格' },
                     { id: 'REVERSE_GRID', label: '多空震荡网格' },
+                    { id: 'MANUAL_DIR_GRID', label: '多空方向选择' },
                     { id: 'TREND_GRID', label: '顺势突破网格' },
-                    { id: 'ADAPTIVE_GRID', label: 'VCP 双模式' },
                     { id: 'LEAD_LAG', label: '跨所脉冲狙击' },
                   ].map((stOpt) => {
                     const active = analyticsStrategyFilter === stOpt.id;

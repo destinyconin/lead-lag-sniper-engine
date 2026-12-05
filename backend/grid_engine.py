@@ -6,7 +6,7 @@ Delegates all strategy-specific trading logic to isolated, standalone strategy m
 - `LONG_SHORT_GRID` -> `MeanReversionGridStrategy` (`backend/strategies/mean_reversion_grid.py`)
 - `REVERSE_GRID`    -> `ReverseOscillatingGridStrategy` (`backend/strategies/reverse_oscillating_grid.py`)
 - `TREND_GRID`      -> `TrendBreakoutGridStrategy` (`backend/strategies/trend_breakout_grid.py`)
-- `ADAPTIVE_GRID`   -> `AdaptiveVcpGridStrategy` (`backend/strategies/adaptive_vcp_grid.py`)
+- `MANUAL_DIR_GRID` -> `ManualDirectionalGridStrategy` (`backend/strategies/manual_directional_grid.py`)
 
 This router preserves full backward compatibility for engine callers and tests while guaranteeing
 zero cross-strategy code or state interference.
@@ -17,8 +17,8 @@ from typing import Dict, List, Optional, Tuple
 from backend.models import SymbolStrategy
 from backend.strategies import (
     GRID_STRATEGY_REGISTRY,
-    AdaptiveVcpGridStrategy,
     BaseGridStrategy,
+    ManualDirectionalGridStrategy,
     MeanReversionGridStrategy,
     ReverseOscillatingGridStrategy,
     TrendBreakoutGridStrategy,
@@ -400,6 +400,30 @@ class LongShortGridTracker:
     def get_snapshot(self) -> dict:
         return self._strategy.get_snapshot()
 
+    def prepare_manual_launch(
+        self,
+        side: str,
+        bid: float,
+        ask: float,
+        mid: float,
+        cfg: SymbolStrategy,
+    ) -> Tuple[Optional[dict], str]:
+        self._ensure_strategy(cfg, current_mid=mid)
+        fn = getattr(self._strategy, "prepare_manual_launch", None)
+        if not callable(fn):
+            return None, f"策略 {cfg.strategy_type} 不支持手动一键方向开仓"
+        return fn(side=side, bid=bid, ask=ask, mid=mid, cfg=cfg)
+
+    def pause_to_standby(
+        self,
+        outcome: str = "MANUAL_STANDBY",
+        current_mid: float = 0.0,
+        cfg: Optional[SymbolStrategy] = None,
+    ):
+        fn = getattr(self._strategy, "pause_to_standby", None)
+        if callable(fn):
+            fn(outcome=outcome, current_mid=current_mid, cfg=cfg)
+
 
 __all__ = [
     "LongShortGridTracker",
@@ -407,7 +431,7 @@ __all__ = [
     "MeanReversionGridStrategy",
     "ReverseOscillatingGridStrategy",
     "TrendBreakoutGridStrategy",
-    "AdaptiveVcpGridStrategy",
+    "ManualDirectionalGridStrategy",
     "GRID_STRATEGY_REGISTRY",
     "calc_pyramid_weights",
     "create_grid_strategy",

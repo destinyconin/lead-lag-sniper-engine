@@ -54,6 +54,9 @@ from backend.models import (
     ExchangeConfigModel,
     GlobalRiskConfig,
     LoginRequest,
+    ManualDirCloseRequest,
+    ManualDirLaunchRequest,
+    ManualDirPoolUpdateRequest,
     PointsRedeemVipRequest,
     PurchaseMembershipRequest,
     PulseInjectionRequest,
@@ -907,6 +910,87 @@ async def recenter_symbol_grid(symbol: str = Query(...), authorization: str = He
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
     return {"ok": True, "message": msg, "snapshot": eng.build_dashboard_snapshot()}
+
+
+# ==================== 2b. Manual Directional Grid (`MANUAL_DIR_GRID`) Pool & One-Click Launch APIs ====================
+
+
+@app.get("/api/manual-dir/pool")
+async def get_manual_dir_pool(
+    refresh_bbo: bool = Query(default=False),
+    authorization: str = Header(default=""),
+):
+    _, eng = await _resolve_user_engine(authorization)
+    if refresh_bbo and not eng.is_guest_preview:
+        try:
+            if not _OKX_INSTRUMENT_CACHE:
+                await eng.gateway.fetch_exchange_instruments()
+            await eng.gateway.fetch_real_bbo_snapshot(
+                target_symbols=list(eng.manual_dir_pool),
+                emit_immediately=False,
+            )
+        except Exception:
+            pass
+    return eng.get_manual_dir_pool_status()
+
+
+@app.post("/api/manual-dir/pool")
+async def update_manual_dir_pool(
+    req: ManualDirPoolUpdateRequest,
+    authorization: str = Header(default=""),
+):
+    _, eng = await _require_user_engine(authorization)
+    res = await eng.update_manual_dir_pool(req)
+    return {
+        **res,
+        "strategies": [s.model_dump() for s in eng.strategies.values()],
+        "snapshot": eng.build_dashboard_snapshot(),
+    }
+
+
+@app.get("/api/manual-dir/catalog")
+async def search_manual_dir_catalog(
+    q: str = Query(default=""),
+    category: str = Query(default="ALL"),
+    limit: int = Query(default=80, ge=10, le=300),
+    authorization: str = Header(default=""),
+):
+    _, eng = await _resolve_user_engine(authorization)
+    return await eng.search_manual_dir_okx_catalog(query=q, category=category, limit=limit)
+
+
+@app.post("/api/manual-dir/launch")
+async def launch_manual_dir_grid(
+    req: ManualDirLaunchRequest,
+    authorization: str = Header(default=""),
+):
+    if req.dry_run:
+        _, eng = await _resolve_user_engine(authorization)
+    else:
+        _, eng = await _require_vip_engine(authorization)
+    res = await eng.launch_manual_directional(req)
+    return {
+        **res,
+        "pool_status": eng.get_manual_dir_pool_status(),
+        "strategies": [s.model_dump() for s in eng.strategies.values()],
+        "snapshot": eng.build_dashboard_snapshot(),
+    }
+
+
+@app.post("/api/manual-dir/close")
+async def close_manual_dir_grid(
+    req: ManualDirCloseRequest,
+    authorization: str = Header(default=""),
+):
+    # Allow any authenticated user (including expired VIPs) to close & standby safely
+    _, eng = await _require_user_engine(authorization)
+    res = await eng.close_manual_directional(req)
+    return {
+        **res,
+        "pool_status": eng.get_manual_dir_pool_status(),
+        "strategies": [s.model_dump() for s in eng.strategies.values()],
+        "snapshot": eng.build_dashboard_snapshot(),
+    }
 
 
 @app.post("/api/positions/sync")
