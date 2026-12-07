@@ -5483,7 +5483,7 @@ export default function App() {
             </div>
 
             {/* Hourly Crypto vs Traditional Sentiment Chart + Real-Time Terminal Log */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 items-stretch">
               <div className="lg:col-span-7">
                 <MarketSentimentChart
                   sentiment={marketSentiment}
@@ -5493,9 +5493,10 @@ export default function App() {
                 />
               </div>
 
-              {/* Real-Time Millisecond Terminal Log */}
-              <div className="lg:col-span-5 surface-card p-4 sm:p-6 flex flex-col h-[340px] sm:h-[380px] lg:h-[420px]">
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 sm:pb-3.5 mb-3 sm:mb-3.5 border-b border-line">
+              {/* Real-Time Millisecond Terminal Log — stretches flush to bottom with MarketSentimentChart on desktop */}
+              <div className="lg:col-span-5 surface-card lg:relative min-h-[340px] sm:min-h-[380px]">
+                <div className="p-4 sm:p-6 flex flex-col h-[340px] sm:h-[380px] lg:h-auto lg:absolute lg:inset-0">
+                <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-3 sm:pb-3.5 mb-3 sm:mb-3.5 border-b border-line">
                   <div className="flex items-center gap-2 sm:gap-2.5">
                     <div className="icon-box w-8 h-8 sm:w-9 sm:h-9">
                       <Terminal className="w-4 h-4 text-main" strokeWidth={1.75} />
@@ -5530,7 +5531,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto space-y-2 font-mono text-xs pr-1">
+                <div className="flex-1 min-h-0 overflow-y-auto space-y-2 font-mono text-xs pr-1">
                   {filteredLogs.length === 0 ? (
                     <div className="h-full flex flex-col items-center justify-center text-center py-10 font-sans">
                       <div className="icon-box w-14 h-14 mb-3">
@@ -5569,6 +5570,7 @@ export default function App() {
                       );
                     })
                   )}
+                </div>
                 </div>
               </div>
             </div>
