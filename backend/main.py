@@ -431,6 +431,7 @@ async def update_exchange(cfg: ExchangeConfigModel, authorization: str = Header(
     ver_res = await eng.verify_and_update_exchange(cfg.exchange_id, auto_upgrade_okx_mode=True)
     ex_resp = _build_exchanges_payload(uid, eng)
     ex_resp["verify_result"] = ver_res
+    ex_resp["snapshot"] = eng.build_dashboard_snapshot()
     return ex_resp
 
 
@@ -528,6 +529,8 @@ async def get_symbols(authorization: str = Header(default="")):
         ):
             await eng.enforce_vip_expired_stop()
     return {
+        "engine_boot_id": eng._boot_id,
+        "state_rev": eng._state_rev,
         "strategies": [cfg.model_dump() for cfg in eng.strategies.values()],
         "catalog": SUPPORTED_PERP_CATALOG,
     }
@@ -888,6 +891,7 @@ async def update_symbol(cfg: SymbolStrategy, authorization: str = Header(default
         "status": "ok",
         "warning": "；".join(warnings) if warnings else "",
         "strategies": [s.model_dump() for s in eng.strategies.values()],
+        "snapshot": eng.build_dashboard_snapshot(),
     }
 
 
@@ -1001,6 +1005,7 @@ async def sync_positions(authorization: str = Header(default="")):
     sync_res = await eng.sync_live_exchange_positions(trigger="manual")
     return {
         **sync_res,
+        "strategies": [s.model_dump() for s in eng.strategies.values()],
         "snapshot": eng.build_dashboard_snapshot(),
     }
 
@@ -1021,6 +1026,7 @@ async def close_position(payload: Dict[str, Any], authorization: str = Header(de
         raise HTTPException(status_code=400, detail=res.get("message", "平仓失败"))
     return {
         **res,
+        "strategies": [s.model_dump() for s in eng.strategies.values()],
         "snapshot": eng.build_dashboard_snapshot(),
     }
 
@@ -1078,7 +1084,7 @@ async def pause_and_close_symbol(payload: Dict[str, Any], authorization: str = H
     if not symbol:
         raise HTTPException(status_code=400, detail="缺少合约代号")
     res = await eng.pause_and_close_symbol(symbol, reason="用户手动暂停运行并平仓撤单")
-    if not res.get("ok"):
+    if not res.get("ok") and not res.get("paused"):
         raise HTTPException(status_code=400, detail=res.get("message", "暂停并平仓撤单存在异常"))
     return {
         **res,
@@ -1117,7 +1123,11 @@ async def delete_symbol(symbol: str, authorization: str = Header(default="")):
     if has_grid_pos or has_live_pos or eng.symbol_states.get(symbol) not in (None, "IDLE"):
         raise HTTPException(status_code=409, detail="该合约当前存在在途持仓或活跃状态，无法移除")
     eng.remove_symbol(symbol)
-    return {"status": "ok", "strategies": [s.model_dump() for s in eng.strategies.values()]}
+    return {
+        "status": "ok",
+        "strategies": [s.model_dump() for s in eng.strategies.values()],
+        "snapshot": eng.build_dashboard_snapshot(),
+    }
 
 
 # ==================== 3. Risk Control & Pulse Testing APIs ====================
@@ -1257,6 +1267,7 @@ async def toggle_kill_switch(active: bool = Query(...), authorization: str = Hea
         "status": "ok",
         "kill_switch_active": eng.risk_config.kill_switch_active,
         "risk": eng.risk_config.model_dump(),
+        "snapshot": eng.build_dashboard_snapshot(),
     }
 
 
@@ -1828,6 +1839,7 @@ async def dashboard_ws(
     user = await asyncio.to_thread(user_manager.get_user_from_token, raw_token) if raw_token else None
     bound_uid = int(user["id"]) if user else 0
     ws_state = {"radar_symbol": (radar_symbol or "").strip(), "hidden": False}
+    ws_wake_ev = asyncio.Event()
     tick_counter = 0
     reader_task: Optional[asyncio.Task] = None
     counted_eng = None
@@ -1840,10 +1852,17 @@ async def dashboard_ws(
                     msg = orjson.loads(raw_txt)
                     if isinstance(msg, dict) and msg.get("type") == "select_symbol":
                         sym_val = str(msg.get("symbol") or "").strip()
-                        if sym_val:
+                        if sym_val and sym_val != ws_state["radar_symbol"]:
                             ws_state["radar_symbol"] = sym_val
+                            ws_wake_ev.set()
                     elif isinstance(msg, dict) and msg.get("type") == "visibility":
+                        prev_h = ws_state["hidden"]
                         ws_state["hidden"] = bool(msg.get("hidden"))
+                        if prev_h and not ws_state["hidden"]:
+                            ws_wake_ev.set()
+                    elif isinstance(msg, dict) and msg.get("type") == "ping":
+                        # Upstream keepalive resets Cloudflare / reverse-proxy 100s WS idle timeout
+                        pass
                 except Exception:
                     pass
         except Exception:
@@ -1908,8 +1927,22 @@ async def dashboard_ws(
                 snapshot = eng.build_public_preview_snapshot(radar_symbol=target_radar)
 
             await asyncio.wait_for(websocket.send_text(orjson.dumps(snapshot).decode("utf-8")), timeout=5.0)
-            # Wake immediately when client disconnects or Uvicorn initiates graceful shutdown
-            done_w, _ = await asyncio.wait([reader_task], timeout=(3.0 if ws_state["hidden"] else 0.35))
+            # Wake immediately on client disconnect, symbol switch, tab visibility resume, or Uvicorn shutdown
+            ws_wake_ev.clear()
+            wake_task = asyncio.create_task(ws_wake_ev.wait())
+            try:
+                done_w, _ = await asyncio.wait(
+                    [reader_task, wake_task],
+                    timeout=(3.0 if ws_state["hidden"] else 0.45),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not wake_task.done():
+                    wake_task.cancel()
+                    try:
+                        await wake_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
             if reader_task in done_w:
                 break
     except WebSocketDisconnect:

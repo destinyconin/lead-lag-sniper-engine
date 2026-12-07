@@ -8,6 +8,7 @@ Includes:
 import asyncio
 import math
 import re
+import secrets
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -196,6 +197,9 @@ class BidirectionalSniperEngine:
         self._last_exchange_pos_sync_mono: float = 0.0
         self._uncertain_grid_notional: Dict[str, float] = {}
         self._log_seq: int = 0
+        self._boot_id: str = f"{wall_ms()}-{secrets.token_hex(4)}"
+        self._state_rev: int = 0
+        self._snapshot_seq: int = 0
         self._okx_private_ws: Optional[OkxPrivateWsClient] = None
 
         # Per-(mode, symbol) rolling net PnL history for auto-disable (strictly isolated across SHADOW/LIVE)
@@ -403,8 +407,14 @@ class BidirectionalSniperEngine:
             except Exception:
                 pass
 
+    def _bump_state_rev(self) -> int:
+        """Monotonically bumps engine state revision whenever user/strategy/risk/position state mutates."""
+        self._state_rev += 1
+        return self._state_rev
+
     def persist_runtime_state(self, sync: bool = False):
         """Persists GlobalRiskConfig and trading_active_by_mode to SQLite without blocking hot loops."""
+        self._bump_state_rev()
         if self.is_guest_preview:
             return
         try:
@@ -1232,6 +1242,7 @@ class BidirectionalSniperEngine:
         return self._pos_sync_lock
 
     def _save_open_strategy_state(self, sync: bool = False):
+        self._bump_state_rev()
         if self.is_guest_preview or self.user_id <= 0:
             return
         try:
@@ -2454,6 +2465,7 @@ class BidirectionalSniperEngine:
                             user_id=self.user_id,
                         )
 
+            prev_ex_keys = set(self.exchange_live_positions.keys())
             self.exchange_live_positions = next_ex_map
             # Prune uncertain grid notional ONLY for slots no longer actively ENTERING/EXITING
             for uk in list(self._uncertain_grid_notional.keys()):
@@ -2466,6 +2478,8 @@ class BidirectionalSniperEngine:
                 self._spawn_task(self._run_grid_exit(br_cfg, br_trk, br_item, "LIVE"))
             if state_changed:
                 self._save_open_strategy_state()
+            elif trigger == "manual" or prev_ex_keys != set(next_ex_map.keys()):
+                self._bump_state_rev()
             if recovered_syms:
                 self.append_log(
                     "FILL",
@@ -2883,6 +2897,7 @@ class BidirectionalSniperEngine:
                 cfg.auto_disabled_reason = reason
             if not self.is_guest_preview:
                 self.db.upsert_symbol_sync(cfg, user_id=self.user_id)
+            self._bump_state_rev()
 
         follower_ex = self.get_execution_exchange_cfg(cfg)
         sym_ex_id = str(follower_ex.get("exchange_id", "okx") or "okx").lower()
@@ -3074,6 +3089,7 @@ class BidirectionalSniperEngine:
             self.add_or_update_symbol(cfg)
 
         sync_res = await self.sync_live_exchange_positions(trigger="adopt")
+        self._bump_state_rev()
         return {
             "ok": True,
             "message": f"已将 {symbol} 纳入「多空动态网格」并接管止盈止损监控",
@@ -3830,6 +3846,7 @@ class BidirectionalSniperEngine:
             self.manual_dir_template = dict(DEFAULT_MANUAL_DIR_TEMPLATE)
 
     def _save_manual_dir_pool_sync(self):
+        self._bump_state_rev()
         if self.is_guest_preview:
             return
         try:
@@ -4163,6 +4180,8 @@ class BidirectionalSniperEngine:
 
         return {
             "ok": True,
+            "engine_boot_id": self._boot_id,
+            "state_rev": self._state_rev,
             "pool": items,
             "summary": summary,
             "template": tpl,
@@ -5338,6 +5357,7 @@ class BidirectionalSniperEngine:
         )
         for ex in self.db.load_exchanges_sync(user_id=self.user_id):
             self.exchanges[ex["exchange_id"]] = ex
+        self._bump_state_rev()
 
         disp = ex_row.get("display_name", exchange_id)
         if res["ok"]:
@@ -5369,6 +5389,7 @@ class BidirectionalSniperEngine:
                         new_msg = re.sub(r"权益:\s*[\d.]+\s*USDT", f"权益: {eq_val:.2f} USDT", old_msg)
                         self.exchanges["okx"]["auth_message"] = new_msg
                         follower_ex["auth_message"] = new_msg
+            self._bump_state_rev()
         return bal
 
     async def switch_okx_account_mode(self, exchange_id: str = "okx", target_level: str = "2") -> Dict[str, Any]:
@@ -5391,6 +5412,7 @@ class BidirectionalSniperEngine:
             )
             for ex in self.db.load_exchanges_sync(user_id=self.user_id):
                 self.exchanges[ex["exchange_id"]] = ex
+            self._bump_state_rev()
             self.append_log("FILL", "AUTH", f"[账户模式切换成功] {res['message']}", mode="LIVE")
         else:
             self.append_log("WARN", "AUTH", f"[账户模式切换提示] {res.get('message')}", mode="LIVE")
@@ -8798,6 +8820,8 @@ class BidirectionalSniperEngine:
             except Exception:
                 pass
             self._save_open_strategy_state(sync=True)
+        else:
+            self._bump_state_rev()
 
         mode_label = "实盘" if target_mode == "LIVE" else "模拟"
         msg = f"已一键清零{mode_label}净收益、抢单成交、闭环胜率及触发信号统计，现已从 0 重新累计（在途持仓不受影响）"
@@ -8978,6 +9002,9 @@ class BidirectionalSniperEngine:
 
             grid_tracker = self.grid_trackers.get(sym)
             grid_snap = grid_tracker.get_snapshot() if (is_grid_strategy(cfg.strategy_type) and grid_tracker) else None
+            if grid_snap is not None and target_radar_sym is not None and sym != target_radar_sym:
+                # Only the actively viewed symbol renders per-slot `levels`; omit from other ~70 symbols to cut WS size >50%
+                grid_snap = {k: v for k, v in grid_snap.items() if k != "levels"}
             eff_state = self.symbol_states.get(sym, SniperState.IDLE).value
             if is_grid_strategy(cfg.strategy_type) and grid_snap:
                 if (grid_snap["open_long_count"] + grid_snap["open_short_count"]) > 0:
@@ -9300,8 +9327,12 @@ class BidirectionalSniperEngine:
             if self._owner_is_admin
             else max(0, int(self._owner_vip_expires_at) - int(time.time()))
         )
+        self._snapshot_seq += 1
         return {
             "ts": wall_ms(),
+            "engine_boot_id": self._boot_id,
+            "state_rev": self._state_rev,
+            "snapshot_seq": self._snapshot_seq,
             "timezone": TZ_LABEL,
             "owner_user_id": self.user_id,
             "owner_vip_status": {
@@ -9350,7 +9381,7 @@ class BidirectionalSniperEngine:
             "logs": list(self.logs_by_mode.get(cur_mode, []))[:60],
             "reality_gap": self._build_reality_gap_analysis(),
             "stats": {
-                **active_bucket,
+                **{k: v for k, v in active_bucket.items() if k != "symbol_stats"},
                 "win_rate_pct": win_rate,
                 "fill_rate_pct": fill_rate,
                 "profit_factor": profit_factor,

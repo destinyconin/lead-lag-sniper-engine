@@ -163,6 +163,8 @@ function renderStatusPill(item) {
 export default function ManualDirectionalPanel({
   authFetch,
   currentUser,
+  snapshotStateRev = -1,
+  snapshotBootId = '',
   onSyncStrategiesAndSnapshot,
   showToast,
   onOpenAuth,
@@ -205,20 +207,56 @@ export default function ManualDirectionalPanel({
 
   const catalogTimerRef = useRef(null);
   const batchPollRef = useRef(null);
+  const revSyncTimerRef = useRef(null);
   const templateDirtyRef = useRef(false);
   templateDirtyRef.current = templateDirty;
+  const hasPoolDataRef = useRef(false);
+  hasPoolDataRef.current = Boolean(poolData);
+  const poolMetaRef = useRef({ bootId: '', rev: -1, reqSeq: 0 });
+  const reqSeqCounterRef = useRef(0);
+
+  const applyPoolData = useCallback((nextData, isMutation = false, reqSeq = 0) => {
+    if (!nextData || typeof nextData !== 'object') return false;
+    const nextBootId = String(nextData.engine_boot_id || '');
+    const hasRev = nextData.state_rev !== undefined && Number.isFinite(Number(nextData.state_rev));
+    const nextRev = hasRev ? Number(nextData.state_rev) : -1;
+    const cur = poolMetaRef.current;
+
+    // Engine restart or tenant switch: always accept & re-anchor
+    if (nextBootId && cur.bootId && nextBootId !== cur.bootId) {
+      poolMetaRef.current = { bootId: nextBootId, rev: nextRev, reqSeq: Math.max(cur.reqSeq, reqSeq) };
+      setPoolData(nextData);
+      return true;
+    }
+
+    if (hasRev && cur.rev >= 0) {
+      if (nextRev < cur.rev) return false;
+      if (nextRev === cur.rev && !isMutation && reqSeq > 0 && reqSeq < cur.reqSeq) return false;
+    } else if (!isMutation && reqSeq > 0 && reqSeq < cur.reqSeq) {
+      return false;
+    }
+
+    poolMetaRef.current = {
+      bootId: nextBootId || cur.bootId,
+      rev: hasRev ? Math.max(cur.rev, nextRev) : cur.rev,
+      reqSeq: Math.max(cur.reqSeq, reqSeq),
+    };
+    setPoolData(nextData);
+    return true;
+  }, []);
 
   const fetchPool = useCallback(
     async (refreshBbo = false) => {
+      const mySeq = ++reqSeqCounterRef.current;
       try {
         if (refreshBbo) setRefreshingBbo(true);
-        else setLoading((prev) => (poolData ? prev : true));
+        else if (!hasPoolDataRef.current) setLoading(true);
         const res = await authFetch(`/api/manual-dir/pool${refreshBbo ? '?refresh_bbo=true' : ''}`);
         if (!res.ok) return;
         const data = await res.json();
         if (data?.ok) {
-          setPoolData(data);
-          if (data.template && !templateDirtyRef.current) {
+          const accepted = applyPoolData(data, false, mySeq);
+          if (accepted && data.template && !templateDirtyRef.current) {
             setTemplateDraft({ ...DEFAULT_TEMPLATE, ...data.template });
           }
         }
@@ -229,7 +267,7 @@ export default function ManualDirectionalPanel({
         setRefreshingBbo(false);
       }
     },
-    [authFetch, poolData]
+    [authFetch, applyPoolData]
   );
 
   useEffect(() => {
@@ -237,25 +275,53 @@ export default function ManualDirectionalPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const batchRunning = Boolean(poolData?.batch_status?.running);
+  // Live-sync pool whenever backend state_rev advances (e.g. BBO limit fills, TP/SL auto-pause, cross-tab pause, kill-switch)
   useEffect(() => {
-    if (!batchRunning) {
+    if (!hasPoolDataRef.current) return undefined;
+    const cur = poolMetaRef.current;
+    const bootChanged = Boolean(snapshotBootId && cur.bootId && snapshotBootId !== cur.bootId);
+    const revAdvanced = Number.isFinite(Number(snapshotStateRev)) && Number(snapshotStateRev) > cur.rev;
+    if (!bootChanged && !revAdvanced) return undefined;
+    if (revSyncTimerRef.current) clearTimeout(revSyncTimerRef.current);
+    revSyncTimerRef.current = setTimeout(() => {
+      fetchPool(false);
+    }, 220);
+    return () => {
+      if (revSyncTimerRef.current) {
+        clearTimeout(revSyncTimerRef.current);
+        revSyncTimerRef.current = null;
+      }
+    };
+  }, [snapshotBootId, snapshotStateRev, fetchPool]);
+
+  const batchRunning = Boolean(poolData?.batch_status?.running);
+  const hasActiveOrPendingPool =
+    Number(poolData?.summary?.pending_long || 0) +
+      Number(poolData?.summary?.pending_short || 0) +
+      Number(poolData?.summary?.running_long || 0) +
+      Number(poolData?.summary?.running_short || 0) >
+    0;
+  useEffect(() => {
+    if (!batchRunning && !hasActiveOrPendingPool) {
       if (batchPollRef.current) {
         clearInterval(batchPollRef.current);
         batchPollRef.current = null;
       }
-      return;
+      return undefined;
     }
+    const intervalMs = batchRunning ? 1500 : 4000;
     batchPollRef.current = setInterval(() => {
-      fetchPool(false);
-    }, 1500);
+      if (typeof document === 'undefined' || !document.hidden) {
+        fetchPool(false);
+      }
+    }, intervalMs);
     return () => {
       if (batchPollRef.current) {
         clearInterval(batchPollRef.current);
         batchPollRef.current = null;
       }
     };
-  }, [batchRunning, fetchPool]);
+  }, [batchRunning, hasActiveOrPendingPool, fetchPool]);
 
   const runCatalogSearch = useCallback(
     async (q) => {
@@ -345,7 +411,7 @@ export default function ManualDirectionalPanel({
         showToast(data?.detail || data?.message || '更新标的池失败', 'error');
         return;
       }
-      setPoolData(data);
+      applyPoolData(data, true, ++reqSeqCounterRef.current);
       if (data.template && payload.action === 'update_template') {
         setTemplateDraft({ ...DEFAULT_TEMPLATE, ...data.template });
         setTemplateDirty(false);
@@ -439,7 +505,7 @@ export default function ManualDirectionalPanel({
         );
         return;
       }
-      if (data?.pool_status) setPoolData(data.pool_status);
+      if (data?.pool_status) applyPoolData(data.pool_status, false, ++reqSeqCounterRef.current);
       setLaunchModal((prev) =>
         prev ? { ...prev, loading: false, preview: data, error: data.ok ? '' : data.error || '预检失败' } : null
       );
@@ -473,7 +539,7 @@ export default function ManualDirectionalPanel({
       });
       const data = await res.json().catch(() => ({}));
       if (data?.pool_status) {
-        setPoolData(data.pool_status);
+        applyPoolData(data.pool_status, true, ++reqSeqCounterRef.current);
         if (data.pool_status.template) {
           setTemplateDraft({ ...DEFAULT_TEMPLATE, ...data.pool_status.template });
           setTemplateDirty(false);
@@ -535,7 +601,7 @@ export default function ManualDirectionalPanel({
         showToast(data?.detail || data?.message || '平仓失败', 'error');
         return;
       }
-      if (data?.pool_status) setPoolData(data.pool_status);
+      if (data?.pool_status) applyPoolData(data.pool_status, true, ++reqSeqCounterRef.current);
       onSyncStrategiesAndSnapshot?.(data);
       setConfirmCloseAll(false);
       showToast(data.message || '已平仓并切回待命', data.ok ? 'success' : 'error');

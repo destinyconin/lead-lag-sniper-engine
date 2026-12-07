@@ -1041,6 +1041,68 @@ export default function App() {
 
   const [strategies, setStrategies] = useState([]);
   const [strategyDraft, setStrategyDraft] = useState(null);
+
+  // Monotonic snapshot ordering guard: prevents stale in-flight or buffered WS frames
+  // (and out-of-order REST responses) from reverting newer UI state after any button click!
+  const latestSnapMetaRef = useRef({ bootId: '', rev: -1, seq: -1 });
+  const applyIncomingSnapshot = useCallback((nextSnap, source = 'ws') => {
+    if (!nextSnap || typeof nextSnap !== 'object') return false;
+    const nextBootId = String(nextSnap.engine_boot_id || '');
+    const hasMeta =
+      nextSnap.state_rev !== undefined &&
+      nextSnap.snapshot_seq !== undefined &&
+      Number.isFinite(Number(nextSnap.state_rev)) &&
+      Number.isFinite(Number(nextSnap.snapshot_seq));
+    const nextRev = hasMeta ? Number(nextSnap.state_rev) : -1;
+    const nextSeq = hasMeta ? Number(nextSnap.snapshot_seq) : -1;
+    const cur = latestSnapMetaRef.current;
+
+    if (source === 'reset') {
+      latestSnapMetaRef.current = { bootId: nextBootId, rev: nextRev, seq: nextSeq };
+      setSnapshot(nextSnap);
+      return true;
+    }
+
+    // Engine restarted or switched tenant (guest <-> user): always accept and re-anchor watermark
+    if (nextBootId && cur.bootId && nextBootId !== cur.bootId) {
+      latestSnapMetaRef.current = { bootId: nextBootId, rev: nextRev, seq: nextSeq };
+      setSnapshot(nextSnap);
+      return true;
+    }
+
+    if (hasMeta && cur.rev >= 0) {
+      if (nextRev < cur.rev) {
+        return false;
+      }
+      if (nextRev === cur.rev) {
+        if (source === 'ws' ? nextSeq <= cur.seq : nextSeq < cur.seq) {
+          return false;
+        }
+      }
+    }
+
+    if (hasMeta) {
+      latestSnapMetaRef.current = {
+        bootId: nextBootId || cur.bootId,
+        rev: Math.max(cur.rev, nextRev),
+        seq: nextRev > cur.rev ? nextSeq : Math.max(cur.seq, nextSeq),
+      };
+    }
+    setSnapshot(nextSnap);
+    return true;
+  }, []);
+
+  const applyRestSnapshotAndStrategies = useCallback(
+    (data) => {
+      if (!data || typeof data !== 'object') return false;
+      const accepted = data.snapshot ? applyIncomingSnapshot(data.snapshot, 'rest') : true;
+      if (accepted && Array.isArray(data.strategies)) {
+        setStrategies(data.strategies);
+      }
+      return accepted;
+    },
+    [applyIncomingSnapshot]
+  );
   const [unsavedNavPrompt, setUnsavedNavPrompt] = useState(null);
   const [savingDraftOnSwitch, setSavingDraftOnSwitch] = useState(false);
   const [catalog, setCatalog] = useState([]);
@@ -1179,6 +1241,33 @@ export default function App() {
   const [showStrategyBatchDrawer, setShowStrategyBatchDrawer] = useState(false);
   const [syncParamsConfirm, setSyncParamsConfirm] = useState(false);
   const [syncingParamsToBatch, setSyncingParamsToBatch] = useState(false);
+  const [killSwitchLoading, setKillSwitchLoading] = useState(false);
+  const [tradingActionLoading, setTradingActionLoading] = useState('');
+  const [savingSymbol, setSavingSymbol] = useState(false);
+  const [deletingSymbol, setDeletingSymbol] = useState('');
+  const [addingSymbol, setAddingSymbol] = useState(false);
+  const [recenteringSymbol, setRecenteringSymbol] = useState('');
+  const [savingRisk, setSavingRisk] = useState(false);
+  const [exchangeBusyId, setExchangeBusyId] = useState('');
+  const [adoptingSymbol, setAdoptingSymbol] = useState('');
+  const [analyticsPauseConfirmSym, setAnalyticsPauseConfirmSym] = useState('');
+  const [clearCredConfirmExId, setClearCredConfirmExId] = useState('');
+
+  useEffect(() => {
+    latestSnapMetaRef.current = { bootId: '', rev: -1, seq: -1 };
+  }, [authToken]);
+
+  useEffect(() => {
+    if (!analyticsPauseConfirmSym) return undefined;
+    const t = setTimeout(() => setAnalyticsPauseConfirmSym(''), 6000);
+    return () => clearTimeout(t);
+  }, [analyticsPauseConfirmSym]);
+
+  useEffect(() => {
+    if (!clearCredConfirmExId) return undefined;
+    const t = setTimeout(() => setClearCredConfirmExId(''), 6000);
+    return () => clearTimeout(t);
+  }, [clearCredConfirmExId]);
 
   const handleToggleSymbolPause = useCallback(
     async (symbol, nextIsRunning, closePositions = false) => {
@@ -1187,7 +1276,7 @@ export default function App() {
         setAuthModalOpen(true);
         return;
       }
-      if (nextIsRunning && !currentUser.can_use_live) {
+      if (nextIsRunning && snapshot.risk?.trading_mode === 'LIVE' && !currentUser.can_use_live) {
         showToast('启用实盘策略运行需开通 VIP 会员', 'error');
         setActiveTab('membership');
         return;
@@ -1208,14 +1297,19 @@ export default function App() {
           showToast(data?.detail || data?.message || '操作失败', 'error');
           return;
         }
-        if (Array.isArray(data.strategies)) {
-          setStrategies(data.strategies);
+        const accepted = applyRestSnapshotAndStrategies(data);
+        if (accepted && Array.isArray(data.strategies)) {
           // Sync draft's is_running if user is currently viewing this symbol so it doesn't show stale flag
           setStrategyDraft((prev) =>
-            prev && prev.symbol === symbol ? { ...prev, is_running: Boolean(nextIsRunning) } : prev
+            prev && prev.symbol === symbol
+              ? {
+                  ...prev,
+                  is_running: Boolean(nextIsRunning),
+                  auto_disabled_reason: nextIsRunning ? null : prev.auto_disabled_reason || '用户手动暂停新开仓',
+                }
+              : prev
           );
         }
-        if (data.snapshot) setSnapshot(data.snapshot);
         setSymbolPauseConfirmSym('');
         showToast(data.message || (nextIsRunning ? `${symbol} 已启用` : `${symbol} 已暂停`), 'success');
       } catch (e) {
@@ -1224,7 +1318,7 @@ export default function App() {
         setTogglingSymbolKey('');
       }
     },
-    [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode]
+    [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode, applyRestSnapshotAndStrategies]
   );
 
   const handleBatchTogglePause = useCallback(
@@ -1258,8 +1352,8 @@ export default function App() {
           showToast(data?.detail || data?.message || '批量操作失败', 'error');
           return;
         }
-        if (Array.isArray(data.strategies)) {
-          setStrategies(data.strategies);
+        const accepted = applyRestSnapshotAndStrategies(data);
+        if (accepted && Array.isArray(data.strategies)) {
           setStrategyDraft((prev) => {
             if (!prev) return prev;
             if (!bodyPayload.symbols || bodyPayload.symbols.includes(prev.symbol)) {
@@ -1268,7 +1362,6 @@ export default function App() {
             return prev;
           });
         }
-        if (data.snapshot) setSnapshot(data.snapshot);
         setBatchPausePopover(null);
         setSymbolPauseConfirmSym('');
         showToast(data.message || (nextIsRunning ? '已一键启用' : '已一键暂停'), 'success');
@@ -1278,7 +1371,7 @@ export default function App() {
         setBatchPauseLoading(false);
       }
     },
-    [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode]
+    [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode, applyRestSnapshotAndStrategies]
   );
 
   const handleQuickManualDirLaunch = useCallback(
@@ -1314,8 +1407,7 @@ export default function App() {
           showToast(data?.detail || data?.error || data?.message || '开仓失败', 'error');
           return;
         }
-        if (Array.isArray(data.strategies)) setStrategies(data.strategies);
-        if (data.snapshot) setSnapshot(data.snapshot);
+        applyRestSnapshotAndStrategies(data);
         showToast(data.message || `${symbol} 一键${side === 'LONG' ? '挂买一开多' : '挂卖一开空'}已触发`, 'success');
       } catch (e) {
         showToast(`请求失败: ${e.message}`, 'error');
@@ -1323,7 +1415,7 @@ export default function App() {
         setQuickManualLaunchingKey('');
       }
     },
-    [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode]
+    [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode, applyRestSnapshotAndStrategies]
   );
 
   const handleQuickManualDirCancel = useCallback(
@@ -1341,8 +1433,7 @@ export default function App() {
           body: JSON.stringify({ symbols: [symbol] }),
         });
         const data = await res.json().catch(() => ({}));
-        if (Array.isArray(data?.strategies)) setStrategies(data.strategies);
-        if (data?.snapshot) setSnapshot(data.snapshot);
+        applyRestSnapshotAndStrategies(data);
         showToast(data?.message || `已撤单 ${symbol}`, data?.ok === false ? 'error' : 'info');
       } catch (e) {
         showToast(`撤单失败: ${e.message}`, 'error');
@@ -1350,7 +1441,7 @@ export default function App() {
         setQuickManualLaunchingKey('');
       }
     },
-    [authToken, currentUser, authHeaders, showToast]
+    [authToken, currentUser, authHeaders, showToast, applyRestSnapshotAndStrategies]
   );
 
   const openAuthModal = useCallback((mode = 'login') => {
@@ -1358,22 +1449,25 @@ export default function App() {
     setAuthModalOpen(true);
   }, []);
 
-  const ensureServerInLiveMode = useCallback(async (tk) => {
-    if (!tk) return;
-    try {
-      const res = await fetch('/api/mode/enter-live', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${tk}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.risk) setRiskForm(data.risk);
-        if (data.snapshot) setSnapshot(data.snapshot);
+  const ensureServerInLiveMode = useCallback(
+    async (tk) => {
+      if (!tk) return;
+      try {
+        const res = await fetch('/api/mode/enter-live', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tk}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.risk) setRiskForm(data.risk);
+          if (data.snapshot) applyIncomingSnapshot(data.snapshot, 'rest');
+        }
+      } catch (e) {
+        // ignore
       }
-    } catch (e) {
-      // ignore
-    }
-  }, []);
+    },
+    [applyIncomingSnapshot]
+  );
 
   const refreshCurrentUser = useCallback(
     async (tokenOverride) => {
@@ -1482,8 +1576,16 @@ export default function App() {
           : Promise.resolve({ exchanges: [] }),
       ];
       const [symRes, riskRes, statRes, exRes] = await Promise.all(requests);
+      if (statRes.stats) applyIncomingSnapshot(statRes, 'rest');
       if (symRes.strategies) {
-        setStrategies(symRes.strategies);
+        const curMeta = latestSnapMetaRef.current;
+        const symBoot = String(symRes.engine_boot_id || '');
+        const symRev = Number.isFinite(Number(symRes.state_rev)) ? Number(symRes.state_rev) : -1;
+        const symIsStale =
+          symRev >= 0 && curMeta.rev >= 0 && (!symBoot || !curMeta.bootId || symBoot === curMeta.bootId) && symRev < curMeta.rev;
+        if (!symIsStale) {
+          setStrategies(symRes.strategies);
+        }
         if (symRes.strategies.length > 0 && !symRes.strategies.some((s) => s.symbol === selectedSymbolRef.current)) {
           setSelectedSymbol(symRes.strategies[0].symbol);
         }
@@ -1491,11 +1593,10 @@ export default function App() {
       if (symRes.catalog) setCatalog(symRes.catalog);
       setExchanges(exRes.exchanges || []);
       if (riskRes.risk) setRiskForm(riskRes.risk);
-      if (statRes.stats) setSnapshot(statRes);
     } catch (err) {
       console.error('Initial load error:', err);
     }
-  }, [authToken]);
+  }, [authToken, applyIncomingSnapshot]);
 
   useEffect(() => {
     fetchInitialData();
@@ -1606,6 +1707,7 @@ export default function App() {
   useEffect(() => {
     let ws = null;
     let reconnectTimer = null;
+    let pingTimer = null;
     let unmounted = false;
 
     const connect = () => {
@@ -1626,6 +1728,14 @@ export default function App() {
               ws.send(JSON.stringify({ type: 'select_symbol', symbol: selectedSymbolRef.current }));
             } catch {}
           }
+          if (pingTimer) clearInterval(pingTimer);
+          pingTimer = setInterval(() => {
+            try {
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'ping' }));
+              }
+            } catch {}
+          }, 25000);
         }
       };
 
@@ -1651,7 +1761,7 @@ export default function App() {
         if (!unmounted && !hiddenNow) {
           flushPendingRaw();
           if (latestPendingData && latestPendingData.type !== 'session_revoked') {
-            setSnapshot(latestPendingData);
+            applyIncomingSnapshot(latestPendingData, 'ws');
           }
           latestPendingData = null;
         }
@@ -1679,13 +1789,17 @@ export default function App() {
           }
           latestPendingData = null;
           latestPendingRaw = null;
-          setSnapshot(data);
+          applyIncomingSnapshot(data, 'ws');
         } catch (e) {
           console.error('WS parse error:', e);
         }
       };
 
       ws.onclose = () => {
+        if (pingTimer) {
+          clearInterval(pingTimer);
+          pingTimer = null;
+        }
         if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
           document.removeEventListener('visibilitychange', handleVisibilityChange);
         }
@@ -1704,33 +1818,43 @@ export default function App() {
     connect();
     return () => {
       unmounted = true;
+      if (pingTimer) clearInterval(pingTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (wsRef.current === ws) wsRef.current = null;
       if (ws) ws.close();
     };
-  }, [authToken]);
+  }, [authToken, applyIncomingSnapshot]);
 
   const handleKillSwitch = async () => {
+    if (killSwitchLoading) return;
     const nextState = !snapshot.risk?.kill_switch_active;
-    const res = await fetch(`/api/risk/kill-switch?active=${nextState}`, {
-      method: 'POST',
-      headers: { ...authHeaders },
-    });
-    if (res.ok) {
-      const kData = await res.json().catch(() => ({}));
-      showToast(
-        nextState ? '全局紧急熔断已启动，所有挂单已撤销并暂停开仓' : '全局紧急熔断已解除，恢复毫秒级监控',
-        nextState ? 'error' : 'success'
-      );
-      if (kData.risk) {
-        setRiskForm(kData.risk);
+    setKillSwitchLoading(true);
+    try {
+      const res = await fetch(`/api/risk/kill-switch?active=${nextState}`, {
+        method: 'POST',
+        headers: { ...authHeaders },
+      });
+      if (res.ok) {
+        const kData = await res.json().catch(() => ({}));
+        if (kData.snapshot) applyIncomingSnapshot(kData.snapshot, 'rest');
+        if (kData.risk) {
+          setRiskForm(kData.risk);
+        } else {
+          const riskRes = await fetch('/api/risk', { headers: { ...authHeaders } }).then((r) => r.json());
+          if (riskRes.risk) setRiskForm(riskRes.risk);
+        }
+        showToast(
+          nextState ? '全局紧急熔断已启动，所有挂单已撤销并暂停开仓' : '全局紧急熔断已解除，恢复毫秒级监控',
+          nextState ? 'error' : 'success'
+        );
       } else {
-        const riskRes = await fetch('/api/risk', { headers: { ...authHeaders } }).then((r) => r.json());
-        if (riskRes.risk) setRiskForm(riskRes.risk);
+        const err = await res.json().catch(() => ({}));
+        showToast(err.detail || '操作失败，请先登录或确认会员权限', 'error');
       }
-    } else {
-      const err = await res.json().catch(() => ({}));
-      showToast(err.detail || '操作失败，请先登录或确认会员权限', 'error');
+    } catch {
+      showToast('熔断请求异常，请检查网络连接', 'error');
+    } finally {
+      setKillSwitchLoading(false);
     }
   };
 
@@ -1755,13 +1879,13 @@ export default function App() {
     const data = await res.json();
     if (data.risk) setRiskForm(data.risk);
     if (data.snapshot) {
-      setSnapshot(data.snapshot);
+      applyIncomingSnapshot(data.snapshot, 'rest');
     } else {
       const radarQs = selectedSymbolRef.current
         ? `?radar_symbol=${encodeURIComponent(selectedSymbolRef.current)}`
         : '';
       const statRes = await fetch(`/api/stats${radarQs}`, { headers: { ...authHeaders } }).then((r) => r.json());
-      if (statRes.stats) setSnapshot(statRes);
+      if (statRes.stats) applyIncomingSnapshot(statRes, 'rest');
     }
     const exRes = await fetch('/api/exchanges', { headers: { ...authHeaders } }).then((r) => r.json());
     if (exRes.exchanges) setExchanges(exRes.exchanges);
@@ -1776,6 +1900,7 @@ export default function App() {
   };
 
   const handleStartTrading = async () => {
+    if (tradingActionLoading) return;
     if (snapshot.risk?.trading_mode === 'LIVE') {
       if (!currentUser) {
         showToast('请先注册并登录账号', 'error');
@@ -1788,39 +1913,58 @@ export default function App() {
         return;
       }
     }
-    const res = await fetch('/api/trading/start', {
-      method: 'POST',
-      headers: { ...authHeaders },
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.snapshot) setSnapshot(data.snapshot);
-      if (data.require_login) {
-        showToast(data.message || '请先注册并登录账号', 'error');
-        openAuthModal('login');
-        return;
+    setTradingActionLoading('start');
+    try {
+      const res = await fetch('/api/trading/start', {
+        method: 'POST',
+        headers: { ...authHeaders },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (data.snapshot) applyIncomingSnapshot(data.snapshot, 'rest');
+        if (data.require_login) {
+          showToast(data.message || '请先注册并登录账号', 'error');
+          openAuthModal('login');
+          return;
+        }
+        if (data.require_vip) {
+          showToast(data.message, 'error');
+          setActiveTab('membership');
+          return;
+        }
+        if (authToken) {
+          const exRes = await fetch('/api/exchanges', { headers: { ...authHeaders } }).then((r) =>
+            r.ok ? r.json() : {}
+          );
+          if (exRes.exchanges) setExchanges(exRes.exchanges);
+        }
+        showToast(data.message, data.ok ? 'success' : 'error');
+      } else {
+        showToast(data.detail || data.message || '启动交易失败，请稍后重试', 'error');
       }
-      if (data.require_vip) {
-        showToast(data.message, 'error');
-        setActiveTab('membership');
-        return;
-      }
-      if (authToken) {
-        const exRes = await fetch('/api/exchanges', { headers: { ...authHeaders } }).then((r) =>
-          r.ok ? r.json() : {}
-        );
-        if (exRes.exchanges) setExchanges(exRes.exchanges);
-      }
-      showToast(data.message, data.ok ? 'success' : 'error');
+    } catch {
+      showToast('启动交易请求异常，请检查网络连接', 'error');
+    } finally {
+      setTradingActionLoading('');
     }
   };
 
   const handleStopTrading = async () => {
-    const res = await fetch('/api/trading/stop', { method: 'POST', headers: { ...authHeaders } });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.snapshot) setSnapshot(data.snapshot);
-      showToast(data.message, 'info');
+    if (tradingActionLoading) return;
+    setTradingActionLoading('stop');
+    try {
+      const res = await fetch('/api/trading/stop', { method: 'POST', headers: { ...authHeaders } });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (data.snapshot) applyIncomingSnapshot(data.snapshot, 'rest');
+        showToast(data.message || '已停止自动交易', 'info');
+      } else {
+        showToast(data.detail || data.message || '停止交易失败', 'error');
+      }
+    } catch {
+      showToast('停止交易请求异常，请检查网络连接', 'error');
+    } finally {
+      setTradingActionLoading('');
     }
   };
 
@@ -1889,6 +2033,7 @@ export default function App() {
         ? Math.max(0, Math.min(30, Math.round(Number(cfg.rev_breakeven_start_level))))
         : 2,
     };
+    setSavingSymbol(true);
     try {
       const res = await fetch('/api/symbol/update', {
         method: 'POST',
@@ -1897,9 +2042,7 @@ export default function App() {
       });
       if (res.ok) {
         const data = await res.json();
-        if (Array.isArray(data.strategies)) {
-          setStrategies(data.strategies);
-        }
+        applyRestSnapshotAndStrategies(data);
         setStrategyDraft((prev) => (prev && prev.symbol === sanitizedCfg.symbol ? null : prev));
         if (
           activeTab === 'watchlist' &&
@@ -1930,32 +2073,42 @@ export default function App() {
     } catch (e) {
       showToast('保存请求失败，请检查网络连接后重试', 'error');
       return false;
+    } finally {
+      setSavingSymbol(false);
     }
   };
 
   const handleDeleteSymbol = async (sym) => {
-    const res = await fetch(`/api/symbol/${encodeURIComponent(sym)}`, {
-      method: 'DELETE',
-      headers: { ...authHeaders },
-    });
-    if (res.ok) {
-      const data = await res.json();
-      setStrategies(data.strategies);
-      setStrategyDraft((prev) => (prev && prev.symbol === sym ? null : prev));
-      setCheckedStrategySymbols((prev) => {
-        if (!prev.has(sym)) return prev;
-        const next = new Set(prev);
-        next.delete(sym);
-        return next;
+    if (!sym || deletingSymbol) return;
+    setDeletingSymbol(sym);
+    try {
+      const res = await fetch(`/api/symbol/${encodeURIComponent(sym)}`, {
+        method: 'DELETE',
+        headers: { ...authHeaders },
       });
-      if (selectedSymbol === sym && data.strategies.length > 0) {
-        const nextSameStrat = data.strategies.find((s) => (s.strategy_type || 'LEAD_LAG') === activeStrategyTab);
-        setSelectedSymbol((nextSameStrat || data.strategies[0]).symbol);
+      if (res.ok) {
+        const data = await res.json();
+        applyRestSnapshotAndStrategies(data);
+        setStrategyDraft((prev) => (prev && prev.symbol === sym ? null : prev));
+        setCheckedStrategySymbols((prev) => {
+          if (!prev.has(sym)) return prev;
+          const next = new Set(prev);
+          next.delete(sym);
+          return next;
+        });
+        if (selectedSymbol === sym && Array.isArray(data.strategies) && data.strategies.length > 0) {
+          const nextSameStrat = data.strategies.find((s) => (s.strategy_type || 'LEAD_LAG') === activeStrategyTab);
+          setSelectedSymbol((nextSameStrat || data.strategies[0]).symbol);
+        }
+        showToast(`已移除监控合约 ${sym}`, 'info');
+      } else {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.detail || '当前合约存在在途状态或权限不足，无法移除', 'error');
       }
-      showToast(`已移除监控合约 ${sym}`, 'info');
-    } else {
-      const err = await res.json().catch(() => ({}));
-      showToast(err.detail || '当前合约存在在途状态或权限不足，无法移除', 'error');
+    } catch {
+      showToast('移除合约请求异常，请检查网络连接', 'error');
+    } finally {
+      setDeletingSymbol('');
     }
   };
 
@@ -1973,6 +2126,7 @@ export default function App() {
   );
 
   const handleAddSymbolByCode = async (rawSymbolInput, explicitExchangeId = '', targetStrategyType = '') => {
+    if (addingSymbol) return;
     const target = (rawSymbolInput || searchQuery).trim();
     if (!target) {
       showToast('请输入或选择要添加的标的代号（如 BTC、SOL、NVDA、TSLA、SPY）', 'error');
@@ -1985,6 +2139,7 @@ export default function App() {
         : activeStrategyTab && activeStrategyTab !== 'MANUAL_DIR_GRID'
         ? activeStrategyTab
         : '';
+    setAddingSymbol(true);
     try {
       const qs = `/api/symbol/verify?symbol=${encodeURIComponent(target)}${
         effExId ? `&exchange_id=${encodeURIComponent(effExId)}` : ''
@@ -2115,6 +2270,8 @@ export default function App() {
       }
     } catch (e) {
       showToast(`添加合约「${target}」失败，请检查代号或网络后重试`, 'error');
+    } finally {
+      setAddingSymbol(false);
     }
   };
 
@@ -2129,30 +2286,39 @@ export default function App() {
       setActiveTab('membership');
       return;
     }
-    const res = await fetch('/api/exchanges/update', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify(ex),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      setExchanges(data.exchanges);
-      if (data.snapshot) setSnapshot(data.snapshot);
-      const ver = data.verify_result;
-      if (ver) {
-        if (ver.ok) {
-          showToast(`${ex.display_name}: ${ver.auth_message}`, 'success');
-        } else if (ver.auth_status !== 'UNCONFIGURED') {
-          showToast(`${ex.display_name}: ${ver.auth_message}`, 'error');
+    const busyKey = `save:${ex.exchange_id}`;
+    if (exchangeBusyId) return;
+    setExchangeBusyId(busyKey);
+    try {
+      const res = await fetch('/api/exchanges/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify(ex),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setExchanges(data.exchanges);
+        if (data.snapshot) applyIncomingSnapshot(data.snapshot, 'rest');
+        const ver = data.verify_result;
+        if (ver) {
+          if (ver.ok) {
+            showToast(`${ex.display_name}: ${ver.auth_message}`, 'success');
+          } else if (ver.auth_status !== 'UNCONFIGURED') {
+            showToast(`${ex.display_name}: ${ver.auth_message}`, 'error');
+          } else {
+            showToast(`已更新 ${ex.display_name} 费率与角色配置`, 'info');
+          }
         } else {
-          showToast(`已更新 ${ex.display_name} 费率与角色配置`, 'info');
+          showToast(`已更新 ${ex.display_name} 接口与费率配置`, 'success');
         }
       } else {
-        showToast(`已更新 ${ex.display_name} 接口与费率配置`, 'success');
+        const err = await res.json().catch(() => ({}));
+        showToast(err.detail || '保存失败，请确认已开通 VIP 会员', 'error');
       }
-    } else {
-      const err = await res.json().catch(() => ({}));
-      showToast(err.detail || '保存失败，请确认已开通 VIP 会员', 'error');
+    } catch {
+      showToast('保存交易所配置请求失败，请检查网络', 'error');
+    } finally {
+      setExchangeBusyId('');
     }
   };
 
@@ -2162,19 +2328,29 @@ export default function App() {
       setActiveTab('membership');
       return;
     }
+    if (exchangeBusyId) return;
+    setExchangeBusyId(`verify:${exchangeId}`);
     showToast(`正在连接 ${displayName} 验证 API 密钥与账户权限...`, 'info');
-    const res = await fetch(`/api/exchanges/verify?exchange_id=${encodeURIComponent(exchangeId)}`, {
-      method: 'POST',
-      headers: { ...authHeaders },
-    });
-    if (res.ok) {
-      const data = await res.json();
-      setExchanges(data.exchanges);
-      if (data.snapshot) setSnapshot(data.snapshot);
-      const ver = data.verify_result;
-      if (ver) {
-        showToast(`${displayName}: ${ver.auth_message}`, ver.ok ? 'success' : 'error');
+    try {
+      const res = await fetch(`/api/exchanges/verify?exchange_id=${encodeURIComponent(exchangeId)}`, {
+        method: 'POST',
+        headers: { ...authHeaders },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (data.exchanges) setExchanges(data.exchanges);
+        if (data.snapshot) applyIncomingSnapshot(data.snapshot, 'rest');
+        const ver = data.verify_result;
+        if (ver) {
+          showToast(`${displayName}: ${ver.auth_message}`, ver.ok ? 'success' : 'error');
+        }
+      } else {
+        showToast(data.detail || `验证 ${displayName} 失败`, 'error');
       }
+    } catch {
+      showToast(`连接 ${displayName} 异常，请检查网络`, 'error');
+    } finally {
+      setExchangeBusyId('');
     }
   };
 
@@ -2183,34 +2359,50 @@ export default function App() {
       showToast('需开通 VIP 会员后才可切换交易所账户模式', 'error');
       return;
     }
+    if (exchangeBusyId) return;
+    setExchangeBusyId(`mode:${exchangeId}`);
     showToast('正在调用 OKX 官方接口切换账户模式为单币种保证金模式...', 'info');
-    const res = await fetch(
-      `/api/exchanges/switch-account-mode?exchange_id=${encodeURIComponent(exchangeId)}&acct_lv=${encodeURIComponent(acctLv)}`,
-      { method: 'POST', headers: { ...authHeaders } }
-    );
-    if (res.ok) {
-      const data = await res.json();
-      if (data.exchanges) setExchanges(data.exchanges);
-      if (data.snapshot) setSnapshot(data.snapshot);
-      const sw = data.switch_result;
-      showToast(sw?.message || '账户模式操作完成', sw?.ok ? 'success' : 'error');
-    } else {
-      const err = await res.json().catch(() => ({}));
-      showToast(err.detail || '切换账户模式失败', 'error');
+    try {
+      const res = await fetch(
+        `/api/exchanges/switch-account-mode?exchange_id=${encodeURIComponent(exchangeId)}&acct_lv=${encodeURIComponent(acctLv)}`,
+        { method: 'POST', headers: { ...authHeaders } }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (data.exchanges) setExchanges(data.exchanges);
+        if (data.snapshot) applyIncomingSnapshot(data.snapshot, 'rest');
+        const sw = data.switch_result;
+        showToast(sw?.message || '账户模式操作完成', sw?.ok ? 'success' : 'error');
+      } else {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.detail || '切换账户模式失败', 'error');
+      }
+    } catch {
+      showToast('切换账户模式请求失败，请检查网络', 'error');
+    } finally {
+      setExchangeBusyId('');
     }
   };
 
   const handleRecenterGrid = async (symbol) => {
-    const res = await fetch(`/api/symbol/grid-recenter?symbol=${encodeURIComponent(symbol)}`, {
-      method: 'POST',
-      headers: { ...authHeaders },
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok) {
-      if (data.snapshot) setSnapshot(data.snapshot);
-      showToast(data.message || '网格中枢已重锚', 'success');
-    } else {
-      showToast(data.detail || '重锚网格失败', 'error');
+    if (!symbol || recenteringSymbol) return;
+    setRecenteringSymbol(symbol);
+    try {
+      const res = await fetch(`/api/symbol/grid-recenter?symbol=${encodeURIComponent(symbol)}`, {
+        method: 'POST',
+        headers: { ...authHeaders },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (data.snapshot) applyIncomingSnapshot(data.snapshot, 'rest');
+        showToast(data.message || '网格中枢已重锚', 'success');
+      } else {
+        showToast(data.detail || '重锚网格失败', 'error');
+      }
+    } catch {
+      showToast('重锚网格请求失败，请检查网络', 'error');
+    } finally {
+      setRecenteringSymbol('');
     }
   };
 
@@ -2227,7 +2419,7 @@ export default function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.ok !== false) {
-        if (data.snapshot) setSnapshot(data.snapshot);
+        applyRestSnapshotAndStrategies(data);
         const cnt = Number(data.synced_count || 0);
         const rec = Number(data.recovered_count || 0);
         showToast(
@@ -2258,7 +2450,7 @@ export default function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.ok !== false) {
-        if (data.snapshot) setSnapshot(data.snapshot);
+        if (data.snapshot) applyIncomingSnapshot(data.snapshot, 'rest');
         if (data.exchanges) setExchanges(data.exchanges);
         const avail = Number(
           data.usdt_avail_usdt ?? data.snapshot?.live_status?.usdt_avail_usdt ?? 0
@@ -2296,7 +2488,7 @@ export default function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.ok !== false) {
-        if (data.snapshot) setSnapshot(data.snapshot);
+        if (data.snapshot) applyIncomingSnapshot(data.snapshot, 'rest');
         setConfirmResetStats(false);
         showToast(data.message || '已一键清零统计数据并从 0 重新开始统计', 'success');
       } else {
@@ -2314,11 +2506,7 @@ export default function App() {
   const handlePauseAndCloseSymbol = async (item) => {
     const sym = item?.symbol;
     if (!sym || pausingSymbol) return;
-    const hasPos = Number(item.open_positions_count || 0) > 0 || Number(item.unrealized_pnl || 0) !== 0;
-    const tip = hasPos
-      ? `确认暂停 ${sym.split(':')[0]} 吗？\n\n将立即：\n1. 停止该币种策略运行（不再开新仓）\n2. 市价平掉该币种全部多/空持仓\n3. 撤销该币种所有普通挂单与止盈止损/策略委托`
-      : `确认暂停 ${sym.split(':')[0]} 吗？\n\n将停止该币种策略运行，并撤销其所有在途挂单。`;
-    if (!window.confirm(tip)) return;
+    setAnalyticsPauseConfirmSym('');
     setPausingSymbol(sym);
     try {
       const res = await fetch('/api/symbol/pause-close', {
@@ -2327,8 +2515,17 @@ export default function App() {
         body: JSON.stringify({ symbol: sym }),
       });
       const data = await res.json().catch(() => ({}));
-      if (Array.isArray(data.strategies)) setStrategies(data.strategies);
-      if (data.snapshot) setSnapshot(data.snapshot);
+      const accepted = applyRestSnapshotAndStrategies(data);
+      if (accepted) {
+        setStrategyDraft((prev) =>
+          prev && prev.symbol === sym
+            ? { ...prev, is_running: false, auto_disabled_reason: '用户手动暂停运行并平仓撤单' }
+            : prev
+        );
+        if (showRunningOnly && analyticsSymbolFilter === sym) {
+          setAnalyticsSymbolFilter('ALL');
+        }
+      }
       if (res.ok && data.ok !== false) {
         showToast(data.message || `已暂停 ${sym}`, 'success');
       } else {
@@ -2358,7 +2555,7 @@ export default function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        if (data.snapshot) setSnapshot(data.snapshot);
+        applyRestSnapshotAndStrategies(data);
         showToast(data.message || `已触发平仓 ${pos.symbol}`, 'success');
       } else {
         showToast(data.detail || '平仓失败', 'error');
@@ -2371,7 +2568,8 @@ export default function App() {
   };
 
   const handleAdoptGridPosition = async (symbol) => {
-    if (!symbol) return;
+    if (!symbol || adoptingSymbol) return;
+    setAdoptingSymbol(symbol);
     try {
       const res = await fetch('/api/positions/adopt-grid', {
         method: 'POST',
@@ -2380,11 +2578,10 @@ export default function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        if (Array.isArray(data.strategies)) {
-          setStrategies(data.strategies);
+        const accepted = applyRestSnapshotAndStrategies(data);
+        if (accepted && Array.isArray(data.strategies)) {
           setStrategyDraft(null);
         }
-        if (data.snapshot) setSnapshot(data.snapshot);
         setSelectedSymbol(symbol);
         showToast(data.message || `已将 ${symbol} 纳入多空网格策略`, 'success');
       } else {
@@ -2392,6 +2589,8 @@ export default function App() {
       }
     } catch (e) {
       showToast('请求失败，请检查网络', 'error');
+    } finally {
+      setAdoptingSymbol('');
     }
   };
 
@@ -2580,13 +2779,10 @@ export default function App() {
       if (res.ok && data.ok !== false) {
         setBatchReport(data);
         setBatchConfirmApply(false);
-        if (Array.isArray(data.strategies)) {
-          setStrategies(data.strategies);
-          if (action === 'apply') {
-            setStrategyDraft(null);
-          }
+        const accepted = applyRestSnapshotAndStrategies(data);
+        if (accepted && Array.isArray(data.strategies) && action === 'apply') {
+          setStrategyDraft(null);
         }
-        if (data.snapshot) setSnapshot(data.snapshot);
         showToast(data.message || (action === 'apply' ? '批量参数更新完成' : '存量参数体检完成'), 'success');
       } else {
         showToast(data.detail || data.message || '批量参数操作失败', 'error');
@@ -2604,11 +2800,9 @@ export default function App() {
       openAuthModal('login');
       return;
     }
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      if (!window.confirm(`确认清除 ${displayName} 已保存的 API 密钥配置？`)) {
-        return;
-      }
-    }
+    if (exchangeBusyId) return;
+    setClearCredConfirmExId('');
+    setExchangeBusyId(`clear:${exchangeId}`);
     try {
       const res = await fetch(`/api/exchanges/clear-credentials?exchange_id=${encodeURIComponent(exchangeId)}`, {
         method: 'POST',
@@ -2626,13 +2820,15 @@ export default function App() {
             }))
           );
         }
-        if (data.snapshot) setSnapshot(data.snapshot);
+        if (data.snapshot) applyIncomingSnapshot(data.snapshot, 'rest');
         showToast(data.clear_result?.message || `已清除 ${displayName} 保存的 API 数据`, 'info');
       } else {
         showToast(data.detail || `清除 ${displayName} API 失败`, 'error');
       }
     } catch (e) {
       showToast('清除 API 请求失败，请检查网络', 'error');
+    } finally {
+      setExchangeBusyId('');
     }
   };
 
@@ -2652,12 +2848,13 @@ export default function App() {
   };
 
   const handleSaveRisk = async () => {
-    if (!riskForm) return;
+    if (!riskForm || savingRisk) return;
     if (!currentUser?.can_use_live) {
       showToast('修改全局实盘风控参数需开通 VIP 会员', 'error');
       setActiveTab('membership');
       return;
     }
+    setSavingRisk(true);
     try {
       const res = await fetch('/api/risk/update', {
         method: 'POST',
@@ -2667,13 +2864,15 @@ export default function App() {
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         if (data.risk) setRiskForm(data.risk);
-        if (data.snapshot) setSnapshot(data.snapshot);
+        if (data.snapshot) applyIncomingSnapshot(data.snapshot, 'rest');
         showToast('全局风控与延迟仿真参数已更新', 'success');
       } else {
         showToast(data.detail || '保存全局风控参数失败', 'error');
       }
     } catch (e) {
       showToast('保存全局风控请求失败，请检查网络', 'error');
+    } finally {
+      setSavingRisk(false);
     }
   };
 
@@ -2969,11 +3168,10 @@ export default function App() {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.ok !== false) {
-        if (Array.isArray(data.strategies)) {
-          setStrategies(data.strategies);
+        const accepted = applyRestSnapshotAndStrategies(data);
+        if (accepted && Array.isArray(data.strategies)) {
           setStrategyDraft(null);
         }
-        if (data.snapshot) setSnapshot(data.snapshot);
         setSyncParamsConfirm(false);
         const scopeTxt =
           Array.isArray(targetSymbols) && targetSymbols.length > 0
@@ -3663,8 +3861,9 @@ export default function App() {
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
+                disabled={Boolean(tradingActionLoading)}
                 onClick={handleStartTrading}
-                className={`h-7 px-3.5 rounded-full text-xs flex items-center gap-1 whitespace-nowrap ${
+                className={`h-7 px-3.5 rounded-full text-xs flex items-center gap-1 whitespace-nowrap disabled:opacity-60 ${
                   isTradingActive
                     ? 'btn-primary-pill'
                     : 'text-sub hover:text-main neu-btn'
@@ -3674,13 +3873,14 @@ export default function App() {
                 <svg className="w-2.5 h-2.5" viewBox="0 0 24 24" fill="currentColor">
                   <polygon points="5 3 19 12 5 21 5 3" />
                 </svg>
-                <span>开始</span>
+                <span>{tradingActionLoading === 'start' ? '启动中...' : '开始'}</span>
               </button>
 
               <button
                 type="button"
+                disabled={Boolean(tradingActionLoading)}
                 onClick={handleStopTrading}
-                className={`h-7 px-3.5 rounded-full text-xs flex items-center gap-1 whitespace-nowrap ${
+                className={`h-7 px-3.5 rounded-full text-xs flex items-center gap-1 whitespace-nowrap disabled:opacity-60 ${
                   !isTradingActive
                     ? 'neu-btn text-main'
                     : 'text-sub hover:text-main hover:bg-[var(--bg-hover)]'
@@ -3690,13 +3890,14 @@ export default function App() {
                 <svg className="w-2.5 h-2.5" viewBox="0 0 24 24" fill="currentColor">
                   <rect x="5" y="5" width="14" height="14" rx="2" />
                 </svg>
-                <span>停止</span>
+                <span>{tradingActionLoading === 'stop' ? '停止中...' : '停止'}</span>
               </button>
 
               <button
                 type="button"
+                disabled={killSwitchLoading}
                 onClick={handleKillSwitch}
-                className={`h-7 px-3.5 rounded-full text-xs flex items-center gap-1 whitespace-nowrap ${
+                className={`h-7 px-3.5 rounded-full text-xs flex items-center gap-1 whitespace-nowrap disabled:opacity-60 ${
                   isKillActive
                     ? 'bg-emerald-600 text-white shadow-md hover:bg-emerald-500'
                     : 'neu-btn text-rose-600 dark:text-rose-400'
@@ -3704,7 +3905,7 @@ export default function App() {
                 title="全局紧急熔断：立即撤单平仓并暂停策略"
               >
                 <Power className="w-3 h-3" strokeWidth={2.1} />
-                <span>{isKillActive ? '解熔断' : '熔断'}</span>
+                <span>{killSwitchLoading ? '处理中...' : isKillActive ? '解熔断' : '熔断'}</span>
               </button>
             </div>
           </div>
@@ -3995,37 +4196,40 @@ export default function App() {
               <div className="grid grid-cols-3 gap-2 p-1.5 rounded-2xl neu-well">
                 <button
                   type="button"
+                  disabled={Boolean(tradingActionLoading)}
                   onClick={handleStartTrading}
-                  className={`h-9 rounded-full text-xs font-semibold flex items-center justify-center gap-1 ${
+                  className={`h-9 rounded-full text-xs font-semibold flex items-center justify-center gap-1 disabled:opacity-60 ${
                     isTradingActive ? 'btn-primary-pill' : 'neu-btn text-sub hover:text-main'
                   }`}
                 >
                   <svg className="w-2.5 h-2.5" viewBox="0 0 24 24" fill="currentColor">
                     <polygon points="5 3 19 12 5 21 5 3" />
                   </svg>
-                  <span>开始</span>
+                  <span>{tradingActionLoading === 'start' ? '启动中' : '开始'}</span>
                 </button>
                 <button
                   type="button"
+                  disabled={Boolean(tradingActionLoading)}
                   onClick={handleStopTrading}
-                  className={`h-9 rounded-full text-xs font-semibold flex items-center justify-center gap-1 ${
+                  className={`h-9 rounded-full text-xs font-semibold flex items-center justify-center gap-1 disabled:opacity-60 ${
                     !isTradingActive ? 'neu-btn text-main' : 'text-sub hover:text-main'
                   }`}
                 >
                   <svg className="w-2.5 h-2.5" viewBox="0 0 24 24" fill="currentColor">
                     <rect x="5" y="5" width="14" height="14" rx="2" />
                   </svg>
-                  <span>停止</span>
+                  <span>{tradingActionLoading === 'stop' ? '停止中' : '停止'}</span>
                 </button>
                 <button
                   type="button"
+                  disabled={killSwitchLoading}
                   onClick={handleKillSwitch}
-                  className={`h-9 rounded-full text-xs font-semibold flex items-center justify-center gap-1 ${
+                  className={`h-9 rounded-full text-xs font-semibold flex items-center justify-center gap-1 disabled:opacity-60 ${
                     isKillActive ? 'bg-emerald-600 text-white shadow-md' : 'neu-btn text-rose-600 dark:text-rose-400'
                   }`}
                 >
                   <Power className="w-3 h-3" strokeWidth={2.1} />
-                  <span>{isKillActive ? '解熔断' : '熔断'}</span>
+                  <span>{killSwitchLoading ? '处理中' : isKillActive ? '解熔断' : '熔断'}</span>
                 </button>
               </div>
             </div>
@@ -5457,10 +5661,11 @@ export default function App() {
                                 {!pos.managed_by_strategy && (
                                   <button
                                     type="button"
+                                    disabled={adoptingSymbol === pos.symbol}
                                     onClick={() => handleAdoptGridPosition(pos.symbol)}
-                                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-sky-500/15 text-sky-600 dark:text-sky-300 border border-sky-500/30 hover:bg-sky-500/25 transition-colors cursor-pointer"
+                                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-sky-500/15 text-sky-600 dark:text-sky-300 border border-sky-500/30 hover:bg-sky-500/25 disabled:opacity-50 transition-colors cursor-pointer"
                                   >
-                                    + 纳入网格策略
+                                    {adoptingSymbol === pos.symbol ? '纳入中...' : '+ 纳入网格策略'}
                                   </button>
                                 )}
                                 <button
@@ -5643,10 +5848,9 @@ export default function App() {
               <ManualDirectionalPanel
                 authFetch={authFetch}
                 currentUser={currentUser}
-                onSyncStrategiesAndSnapshot={(data) => {
-                  if (Array.isArray(data?.strategies)) setStrategies(data.strategies);
-                  if (data?.snapshot) setSnapshot(data.snapshot);
-                }}
+                snapshotStateRev={snapshot?.state_rev ?? -1}
+                snapshotBootId={snapshot?.engine_boot_id || ''}
+                onSyncStrategiesAndSnapshot={applyRestSnapshotAndStrategies}
                 showToast={showToast}
                 onOpenAuth={openAuthModal}
                 onStartTrading={handleStartTrading}
@@ -6384,11 +6588,12 @@ export default function App() {
                           </div>
                           <button
                             type="button"
+                            disabled={addingSymbol}
                             onClick={() => handleAddSymbolByCode(searchQuery, '', activeStrategyTab)}
-                            className="btn-primary-pill px-3.5 py-2 text-xs font-bold shrink-0 flex items-center gap-1"
+                            className="btn-primary-pill px-3.5 py-2 text-xs font-bold shrink-0 flex items-center gap-1 disabled:opacity-60"
                           >
                             <Plus className="w-3.5 h-3.5" strokeWidth={2.2} />
-                            <span>加入本策略</span>
+                            <span>{addingSymbol ? '校验中...' : '加入本策略'}</span>
                           </button>
                         </div>
                       </div>
@@ -6875,21 +7080,27 @@ export default function App() {
                                 )}
                                 <button
                                   type="button"
+                                  disabled={deletingSymbol === currentStrategy.symbol}
                                   onClick={() => handleDeleteSymbol(currentStrategy.symbol)}
-                                  className="btn-soft-pill px-3 py-1.5 text-xs text-rose-600"
+                                  className="btn-soft-pill px-3 py-1.5 text-xs text-rose-600 disabled:opacity-60"
                                   title="移除该监控合约"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
-                                  <span>移除</span>
+                                  <span>{deletingSymbol === currentStrategy.symbol ? '移除中...' : '移除'}</span>
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={savingSymbol}
                                   onClick={() => handleSaveSymbol(currentStrategy)}
-                                  className={`btn-primary-pill px-4 py-1.5 text-xs ${
+                                  className={`btn-primary-pill px-4 py-1.5 text-xs disabled:opacity-60 ${
                                     hasUnsavedStrategyChanges ? 'ring-2 ring-amber-400/80 shadow-md' : ''
                                   }`}
                                 >
-                                  {hasUnsavedStrategyChanges ? `保存并生效 (${unsavedDiffLabels.length})` : '保存参数'}
+                                  {savingSymbol
+                                    ? '保存中...'
+                                    : hasUnsavedStrategyChanges
+                                    ? `保存并生效 (${unsavedDiffLabels.length})`
+                                    : '保存参数'}
                                 </button>
                               </div>
                             </div>
@@ -7055,10 +7266,11 @@ export default function App() {
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={savingSymbol}
                                   onClick={() => handleSaveSymbol(currentStrategy)}
-                                  className="btn-primary-pill px-3.5 py-1 text-[11px]"
+                                  className="btn-primary-pill px-3.5 py-1 text-[11px] disabled:opacity-60"
                                 >
-                                  保存生效
+                                  {savingSymbol ? '保存中...' : '保存生效'}
                                 </button>
                               </div>
                             </div>
@@ -8097,11 +8309,15 @@ export default function App() {
                                 </div>
                                 <button
                                   type="button"
+                                  disabled={recenteringSymbol === currentStrategy.symbol}
                                   onClick={() => handleRecenterGrid(currentStrategy.symbol)}
-                                  className="btn-soft-pill px-3 py-1 text-[11px]"
+                                  className="btn-soft-pill px-3 py-1 text-[11px] disabled:opacity-60"
                                 >
-                                  <RefreshCw className="w-3 h-3" strokeWidth={1.75} />
-                                  <span>重锚网格中枢</span>
+                                  <RefreshCw
+                                    className={`w-3 h-3 ${recenteringSymbol === currentStrategy.symbol ? 'animate-spin' : ''}`}
+                                    strokeWidth={1.75}
+                                  />
+                                  <span>{recenteringSymbol === currentStrategy.symbol ? '重锚中...' : '重锚网格中枢'}</span>
                                 </button>
                               </div>
                               {gSnap.regime_reason && (
@@ -8399,10 +8615,11 @@ export default function App() {
                           </button>
                           <button
                             type="button"
+                            disabled={savingSymbol}
                             onClick={() => handleSaveSymbol(currentStrategy)}
-                            className="btn-primary-pill px-5 py-2 text-xs"
+                            className="btn-primary-pill px-5 py-2 text-xs disabled:opacity-60"
                           >
-                            保存并应用到实盘
+                            {savingSymbol ? '保存中...' : '保存并应用到实盘'}
                           </button>
                         </div>
                       </div>
@@ -8489,13 +8706,35 @@ export default function App() {
                   <Check className="w-3.5 h-3.5" strokeWidth={2} />
                   <span>{preflightLoading ? '只读预检中...' : '实盘下单可行性预检 (只读)'}</span>
                 </button>
-                <button
-                  onClick={() => handleClearExchangeCredentials('ALL', '全部交易所')}
-                  className="btn-soft-pill px-3.5 sm:px-4 py-2 text-xs text-rose-600"
-                >
-                  <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  <span>清除全部 API</span>
-                </button>
+                {clearCredConfirmExId === 'ALL' ? (
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={Boolean(exchangeBusyId)}
+                      onClick={() => handleClearExchangeCredentials('ALL', '全部交易所')}
+                      className="px-3.5 py-2 rounded-full text-xs font-bold bg-rose-600 text-white hover:bg-rose-500 disabled:opacity-60 transition cursor-pointer"
+                    >
+                      {exchangeBusyId === 'clear:ALL' ? '清除中...' : '确认清除全部 API'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setClearCredConfirmExId('')}
+                      className="btn-soft-pill px-3 py-2 text-xs"
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={Boolean(exchangeBusyId)}
+                    onClick={() => setClearCredConfirmExId('ALL')}
+                    className="btn-soft-pill px-3.5 sm:px-4 py-2 text-xs text-rose-600 disabled:opacity-60"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    <span>清除全部 API</span>
+                  </button>
+                )}
                 <span className="btn-primary-pill px-4 sm:px-5 py-2 text-xs pointer-events-none">
                   <Lock className="w-3.5 h-3.5" strokeWidth={1.75} />
                   <span>AES-256-GCM 加密</span>
@@ -8697,10 +8936,13 @@ export default function App() {
                         {ex.exchange_id === 'okx' && authStatus === 'ACCOUNT_MODE_UNSUPPORTED' && (
                           <button
                             type="button"
+                            disabled={Boolean(exchangeBusyId)}
                             onClick={() => handleSwitchOkxAccountMode('okx', '2')}
-                            className="btn-primary-pill px-4 py-2 text-xs self-start whitespace-normal text-left"
+                            className="btn-primary-pill px-4 py-2 text-xs self-start whitespace-normal text-left disabled:opacity-60"
                           >
-                            一键切换单币种保证金模式 (修复51010)
+                            {exchangeBusyId === 'mode:okx'
+                              ? '切换中...'
+                              : '一键切换单币种保证金模式 (修复51010)'}
                           </button>
                         )}
                       </div>
@@ -8816,28 +9058,59 @@ export default function App() {
 
                     <div className="pt-4 border-t border-line flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {clearCredConfirmExId === ex.exchange_id ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={Boolean(exchangeBusyId)}
+                              onClick={() => handleClearExchangeCredentials(ex.exchange_id, ex.display_name)}
+                              className="px-3 py-1.5 rounded-full text-xs font-bold bg-rose-600 text-white hover:bg-rose-500 disabled:opacity-60 cursor-pointer"
+                            >
+                              {exchangeBusyId === `clear:${ex.exchange_id}` ? '清除中...' : '确认清除'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setClearCredConfirmExId('')}
+                              className="btn-soft-pill px-2.5 py-1.5 text-xs"
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={Boolean(exchangeBusyId)}
+                            onClick={() => setClearCredConfirmExId(ex.exchange_id)}
+                            className="btn-soft-pill px-3 py-1.5 text-xs text-rose-600 disabled:opacity-60"
+                            title="清除该交易所保存的 API 密钥"
+                          >
+                            清除
+                          </button>
+                        )}
                         <button
-                          onClick={() => handleClearExchangeCredentials(ex.exchange_id, ex.display_name)}
-                          className="btn-soft-pill px-3 py-1.5 text-xs text-rose-600"
-                          title="清除该交易所保存的 API 密钥"
-                        >
-                          清除
-                        </button>
-                        <button
+                          type="button"
+                          disabled={Boolean(exchangeBusyId)}
                           onClick={() => handleAutoFetchVipFee(ex, 'VIP 1')}
-                          className="btn-soft-pill px-3 py-1.5 text-xs"
+                          className="btn-soft-pill px-3 py-1.5 text-xs disabled:opacity-60"
                         >
                           同步费率
                         </button>
                         <button
+                          type="button"
+                          disabled={Boolean(exchangeBusyId)}
                           onClick={() => handleVerifyExchange(ex.exchange_id, ex.display_name)}
-                          className="btn-soft-pill px-3 py-1.5 text-xs"
+                          className="btn-soft-pill px-3 py-1.5 text-xs disabled:opacity-60"
                         >
-                          测试连接
+                          {exchangeBusyId === `verify:${ex.exchange_id}` ? '测试中...' : '测试连接'}
                         </button>
                       </div>
-                      <button onClick={() => handleSaveExchange(ex)} className="btn-primary-pill w-full sm:w-auto px-5 py-2 text-xs">
-                        验证并保存
+                      <button
+                        type="button"
+                        disabled={Boolean(exchangeBusyId)}
+                        onClick={() => handleSaveExchange(ex)}
+                        className="btn-primary-pill w-full sm:w-auto px-5 py-2 text-xs disabled:opacity-60"
+                      >
+                        {exchangeBusyId === `save:${ex.exchange_id}` ? '验证保存中...' : '验证并保存'}
                       </button>
                     </div>
                   </div>
@@ -8854,8 +9127,13 @@ export default function App() {
                       单日亏损熔断、连续亏损熔断、并发持仓上限、延迟熔断与对数正态网络延迟仿真参数
                     </p>
                   </div>
-                  <button onClick={handleSaveRisk} className="btn-primary-pill w-full sm:w-auto px-6 py-2.5 text-xs">
-                    保存全局风控配置
+                  <button
+                    type="button"
+                    disabled={savingRisk}
+                    onClick={handleSaveRisk}
+                    className="btn-primary-pill w-full sm:w-auto px-6 py-2.5 text-xs disabled:opacity-60"
+                  >
+                    {savingRisk ? '保存中...' : '保存全局风控配置'}
                   </button>
                 </div>
 
@@ -9268,35 +9546,59 @@ export default function App() {
                           </div>
                         </div>
 
-                        {/* Pause Running + Close All Positions & Cancel All Orders Button */}
+                        {/* Pause Running + Close All Positions & Cancel All Orders Button (Inline 2-click confirm, non-blocking) */}
                         {item.is_monitored && (
-                          <div className="mt-3 pt-2.5 border-t border-line">
+                          <div className="mt-3 pt-2.5 border-t border-line" onClick={(e) => e.stopPropagation()}>
                             {item.is_running || Number(item.open_positions_count || 0) > 0 || isHolding ? (
-                              <button
-                                type="button"
-                                disabled={pausingSymbol === item.symbol}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handlePauseAndCloseSymbol(item);
-                                }}
-                                className="w-full py-1.5 px-3 rounded-full text-xs font-bold transition flex items-center justify-center gap-1.5 bg-rose-500/12 text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 disabled:opacity-60 disabled:cursor-wait"
-                              >
-                                <PauseCircle className="w-3.5 h-3.5 shrink-0" />
-                                <span>
-                                  {pausingSymbol === item.symbol
-                                    ? '暂停中 · 平仓撤单...'
-                                    : !item.is_running
-                                    ? `全平并撤单 (${item.open_positions_count || 1}仓)`
-                                    : Number(item.open_positions_count || 0) > 0
-                                    ? `暂停运行 (平${item.open_positions_count}仓并撤单)`
-                                    : '暂停运行 (平仓并撤单)'}
-                                </span>
-                              </button>
+                              analyticsPauseConfirmSym === item.symbol ? (
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={pausingSymbol === item.symbol}
+                                    onClick={() => handlePauseAndCloseSymbol(item)}
+                                    className="flex-1 py-1.5 px-2.5 rounded-full text-xs font-bold transition flex items-center justify-center gap-1 bg-rose-600 text-white hover:bg-rose-500 disabled:opacity-60 disabled:cursor-wait cursor-pointer"
+                                  >
+                                    <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+                                    <span>
+                                      {pausingSymbol === item.symbol
+                                        ? '暂停中...'
+                                        : Number(item.open_positions_count || 0) > 0 || isHolding
+                                        ? '确认暂停并全平撤单'
+                                        : '确认暂停并撤单'}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={pausingSymbol === item.symbol}
+                                    onClick={() => setAnalyticsPauseConfirmSym('')}
+                                    className="px-3 py-1.5 rounded-full text-xs font-semibold surface-card text-sub hover:text-main transition cursor-pointer"
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={pausingSymbol === item.symbol}
+                                  onClick={() => setAnalyticsPauseConfirmSym(item.symbol)}
+                                  className="w-full py-1.5 px-3 rounded-full text-xs font-bold transition flex items-center justify-center gap-1.5 bg-rose-500/12 text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 disabled:opacity-60 disabled:cursor-wait cursor-pointer"
+                                >
+                                  <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+                                  <span>
+                                    {pausingSymbol === item.symbol
+                                      ? '暂停中 · 平仓撤单...'
+                                      : !item.is_running
+                                      ? `全平并撤单 (${item.open_positions_count || 1}仓)`
+                                      : Number(item.open_positions_count || 0) > 0
+                                      ? `暂停运行 (平${item.open_positions_count}仓并撤单)`
+                                      : '暂停运行 (平仓并撤单)'}
+                                  </span>
+                                </button>
+                              )
                             ) : (
                               <button
                                 type="button"
                                 disabled
-                                onClick={(e) => e.stopPropagation()}
                                 className="w-full py-1.5 px-3 rounded-full text-xs font-semibold surface-card text-dim opacity-75 cursor-default flex items-center justify-center gap-1.5"
                               >
                                 <PauseCircle className="w-3.5 h-3.5 shrink-0" />

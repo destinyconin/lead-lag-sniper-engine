@@ -9740,6 +9740,159 @@ def test_manual_dir_bbo_limit_entry_lifecycle_and_private_ws_fill():
     asyncio.run(_run())
 
 
+def test_monotonic_snapshot_state_rev_and_mutation_sync_endpoints():
+    """
+    Regression test for UI button state sync & anti-stale-WS reversion:
+    1) Every dashboard snapshot & manual_dir_pool_status exposes `engine_boot_id`, monotonic `state_rev`,
+       and strictly increasing `snapshot_seq`.
+    2) All mutation endpoints (`/api/symbol/update`, `/api/symbol/toggle-pause`, `/api/symbol/pause-close`,
+       `DELETE /api/symbol/{sym}`, `/api/risk/kill-switch`, `/api/exchanges/update`) bump `state_rev`
+       and include a fresh `snapshot` matching the post-mutation state so stale in-flight WS frames can
+       never revert Pause / Save / Delete / Kill-Switch clicks.
+    3) Snapshot payload trims redundant `stats.symbol_stats` and non-selected `telemetry[sym].grid.levels`
+       when `radar_symbol` is specified while preserving full `grid.levels` on the selected symbol.
+    """
+    import importlib
+    from fastapi.testclient import TestClient
+    import backend.main as main_mod
+    from backend.models import AdminGrantVipRequest
+    from backend.user_membership import rate_limiter
+
+    rate_limiter._buckets.clear()
+
+    with (
+        patch.object(main_mod.engine_manager.gateway, "start", new=AsyncMock(return_value=None)),
+        patch.object(main_mod.engine_manager.gateway, "stop", new=AsyncMock(return_value=None)),
+        patch.object(main_mod.engine_manager.gateway, "fetch_exchange_instruments", new=AsyncMock(return_value=True)),
+        patch.object(main_mod.engine_manager.gateway, "fetch_real_bbo_snapshot", new=AsyncMock(return_value=True)),
+        patch.object(main_mod.payment_monitor, "start", return_value=None),
+        patch.object(main_mod.payment_monitor, "stop", new=AsyncMock(return_value=None)),
+    ):
+        with TestClient(main_mod.app) as client:
+            uname = f"sync_rev_vip_{int(time.time() * 1000) % 1000000}"
+            reg = main_mod.user_manager.register_user(
+                uname, "StrongPass!99", f"{uname}@quant.io", client_ip="198.51.100.249"
+            )
+            assert reg["ok"] is True
+            uid = int(reg["user"]["id"])
+            hdr = {"Authorization": f"Bearer {reg['token']}"}
+            assert main_mod.user_manager.admin_grant_vip(
+                AdminGrantVipRequest(user_id=uid, add_days=30, vip_tier="测试会员")
+            )["ok"] is True
+
+            # Baseline /api/symbols + /api/stats
+            sym0 = client.get("/api/symbols", headers=hdr).json()
+            assert sym0.get("engine_boot_id")
+            assert isinstance(sym0.get("state_rev"), int)
+            boot_id = sym0["engine_boot_id"]
+            rev = sym0["state_rev"]
+
+            # 1) POST /api/symbol/update returns snapshot with bumped state_rev
+            upd_cfg = SymbolStrategy(
+                symbol="DOGE/USDT:USDT",
+                strategy_type="REVERSE_GRID",
+                is_running=True,
+                order_usdt=15.0,
+                leverage=5,
+            )
+            r_upd = client.post("/api/symbol/update", headers=hdr, json=upd_cfg.model_dump())
+            assert r_upd.status_code == 200, r_upd.text
+            d_upd = r_upd.json()
+            assert "snapshot" in d_upd
+            assert d_upd["snapshot"]["engine_boot_id"] == boot_id
+            assert d_upd["snapshot"]["state_rev"] > rev
+            rev = d_upd["snapshot"]["state_rev"]
+            seq = d_upd["snapshot"]["snapshot_seq"]
+
+            # Also add a second grid symbol to verify radar_symbol pruning
+            upd_cfg2 = SymbolStrategy(
+                symbol="XRP/USDT:USDT",
+                strategy_type="REVERSE_GRID",
+                is_running=True,
+                order_usdt=15.0,
+                leverage=5,
+            )
+            r_upd2 = client.post("/api/symbol/update", headers=hdr, json=upd_cfg2.model_dump())
+            assert r_upd2.status_code == 200
+            d_upd2 = r_upd2.json()
+            assert d_upd2["snapshot"]["state_rev"] > rev
+            assert d_upd2["snapshot"]["snapshot_seq"] > seq
+            rev = d_upd2["snapshot"]["state_rev"]
+            seq = d_upd2["snapshot"]["snapshot_seq"]
+
+            # 2) Verify snapshot trims redundant symbol_stats & non-selected grid.levels when radar_symbol set
+            r_stat = client.get("/api/stats?radar_symbol=DOGE%2FUSDT%3AUSDT", headers=hdr)
+            assert r_stat.status_code == 200
+            s_stat = r_stat.json()
+            assert "symbol_stats" not in s_stat["stats"]
+            assert "levels" in s_stat["telemetry"]["DOGE/USDT:USDT"]["grid"]
+            assert "levels" not in s_stat["telemetry"]["XRP/USDT:USDT"]["grid"]
+            assert s_stat["snapshot_seq"] > seq
+            seq = s_stat["snapshot_seq"]
+
+            # 3) POST /api/symbol/toggle-pause bumps state_rev & reflects is_running=False in both strategies & snapshot
+            r_tp = client.post(
+                "/api/symbol/toggle-pause",
+                headers=hdr,
+                json={"symbol": "DOGE/USDT:USDT", "is_running": False, "close_positions": False},
+            )
+            assert r_tp.status_code == 200, r_tp.text
+            d_tp = r_tp.json()
+            assert d_tp["snapshot"]["state_rev"] > rev
+            assert d_tp["snapshot"]["snapshot_seq"] > seq
+            rev = d_tp["snapshot"]["state_rev"]
+            seq = d_tp["snapshot"]["snapshot_seq"]
+            doge_row = next(x for x in d_tp["snapshot"]["stats"]["symbol_pnl_breakdown"] if x["symbol"] == "DOGE/USDT:USDT")
+            assert doge_row["is_running"] is False
+
+            # 4) POST /api/symbol/pause-close bumps state_rev & sets is_running=False
+            r_pc = client.post("/api/symbol/pause-close", headers=hdr, json={"symbol": "XRP/USDT:USDT"})
+            assert r_pc.status_code == 200, r_pc.text
+            d_pc = r_pc.json()
+            assert d_pc["snapshot"]["state_rev"] > rev
+            assert d_pc["snapshot"]["snapshot_seq"] > seq
+            rev = d_pc["snapshot"]["state_rev"]
+            seq = d_pc["snapshot"]["snapshot_seq"]
+            xrp_row = next(x for x in d_pc["snapshot"]["stats"]["symbol_pnl_breakdown"] if x["symbol"] == "XRP/USDT:USDT")
+            assert xrp_row["is_running"] is False
+
+            # 5) DELETE /api/symbol/{sym} returns snapshot with bumped state_rev and symbol removed
+            r_del = client.delete("/api/symbol/DOGE%2FUSDT%3AUSDT", headers=hdr)
+            assert r_del.status_code == 200, r_del.text
+            d_del = r_del.json()
+            assert "snapshot" in d_del
+            assert d_del["snapshot"]["state_rev"] > rev
+            assert d_del["snapshot"]["snapshot_seq"] > seq
+            assert all(s["symbol"] != "DOGE/USDT:USDT" for s in d_del["strategies"])
+            assert "DOGE/USDT:USDT" not in d_del["snapshot"]["telemetry"]
+            rev = d_del["snapshot"]["state_rev"]
+            seq = d_del["snapshot"]["snapshot_seq"]
+
+            # 6) POST /api/risk/kill-switch returns snapshot with bumped state_rev & exact kill_switch_active
+            r_ks1 = client.post("/api/risk/kill-switch?active=true", headers=hdr)
+            assert r_ks1.status_code == 200, r_ks1.text
+            d_ks1 = r_ks1.json()
+            assert "snapshot" in d_ks1
+            assert d_ks1["snapshot"]["state_rev"] > rev
+            assert d_ks1["snapshot"]["risk"]["kill_switch_active"] is True
+            rev = d_ks1["snapshot"]["state_rev"]
+
+            r_ks0 = client.post("/api/risk/kill-switch?active=false", headers=hdr)
+            assert r_ks0.status_code == 200, r_ks0.text
+            d_ks0 = r_ks0.json()
+            assert d_ks0["snapshot"]["state_rev"] > rev
+            assert d_ks0["snapshot"]["risk"]["kill_switch_active"] is False
+            rev = d_ks0["snapshot"]["state_rev"]
+
+            # 7) GET /api/manual-dir/pool includes engine_boot_id & matching state_rev
+            r_pool = client.get("/api/manual-dir/pool", headers=hdr)
+            assert r_pool.status_code == 200
+            d_pool = r_pool.json()
+            assert d_pool["engine_boot_id"] == boot_id
+            assert d_pool["state_rev"] >= rev
+
+
+
 
 
 
