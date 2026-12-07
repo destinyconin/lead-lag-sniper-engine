@@ -785,12 +785,13 @@ export default function ManualDirectionalPanel({
         </div>
       )}
 
-      {/* Main 1-Screen 2-Column Workbench */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        {/* LEFT COLUMN (7/12): Symbol Pool Selection & Management */}
-        <div className="lg:col-span-7 surface-card p-4 space-y-3">
+      {/* Main 1-Screen 2-Column Workbench — equal-height aligned left & right panels */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch lg:min-h-[640px]">
+        {/* LEFT COLUMN (7/12): Symbol Pool Selection & Management — stretches flush with right column */}
+        <div className="lg:col-span-7 surface-card lg:relative">
+          <div className="p-4 flex flex-col gap-3 lg:absolute lg:inset-0">
           {/* Add / Search bar */}
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="shrink-0 flex flex-wrap items-center gap-2">
             <div className="relative flex-1 min-w-[180px]">
               <Search className="w-3.5 h-3.5 text-dim absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -862,7 +863,7 @@ export default function ManualDirectionalPanel({
 
           {/* Inline Catalog Autocomplete */}
           {catalogOpen && (
-            <div className="rounded-xl border border-line surface-subtle p-2.5 max-h-48 overflow-y-auto space-y-1.5">
+            <div className="shrink-0 rounded-xl border border-line surface-subtle p-2.5 max-h-48 overflow-y-auto space-y-1.5">
               <div className="flex items-center justify-between text-[10px] text-dim px-1">
                 <span>{catalogLoading ? '检索中...' : `OKX 永续合约匹配 ${catalogItems.length} 个`}</span>
                 <button type="button" onClick={() => setCatalogOpen(false)} className="text-sub hover:text-main font-bold">
@@ -909,7 +910,7 @@ export default function ManualDirectionalPanel({
           )}
 
           {/* Filter pills + Multi-select strip */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pt-0.5">
             <div className="flex flex-wrap items-center gap-1">
               {[
                 { id: 'ALL', label: `全部 ${poolItems.length}` },
@@ -974,11 +975,11 @@ export default function ManualDirectionalPanel({
 
           {/* 2-Column Compact Selectable Symbol Grid */}
           {loading && !poolData ? (
-            <div className="py-12 text-center text-dim">正在加载 OKX 前 100 标的池...</div>
+            <div className="flex-1 flex items-center justify-center py-12 text-center text-dim">正在加载 OKX 前 100 标的池...</div>
           ) : filteredPool.length === 0 ? (
-            <div className="py-12 text-center text-dim">当前筛选条件下暂无标的</div>
+            <div className="flex-1 flex items-center justify-center py-12 text-center text-dim">当前筛选条件下暂无标的</div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[540px] overflow-y-auto pr-0.5">
+            <div className="flex-1 min-h-0 content-start grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[500px] lg:max-h-none overflow-y-auto pr-0.5">
               {filteredPool.map((item) => {
                 const checked = selectedSymbols.has(item.symbol);
                 const cm = CATEGORY_META[item.category] || CATEGORY_META.CRYPTO;
@@ -1077,10 +1078,11 @@ export default function ManualDirectionalPanel({
               })}
             </div>
           )}
+          </div>
         </div>
 
-        {/* RIGHT COLUMN (5/12, Sticky): Parameters + Live Estimate + One-Click Launch */}
-        <div className="lg:col-span-5 lg:sticky lg:top-20 surface-card p-4 space-y-3.5">
+        {/* RIGHT COLUMN (5/12): Parameters + Live Estimate + One-Click Launch */}
+        <div className="lg:col-span-5 surface-card p-4 space-y-3.5">
           <div className="flex items-center justify-between gap-2 pb-2 border-b border-line">
             <div className="flex items-center gap-1.5 font-bold text-main text-sm">
               <Sliders className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />

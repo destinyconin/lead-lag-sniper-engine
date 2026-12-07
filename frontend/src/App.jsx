@@ -6330,11 +6330,12 @@ export default function App() {
                   )}
 
                   {/* MAIN 1-SCREEN 2-COLUMN DEDICATED STRATEGY WORKBENCH */}
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-                    {/* LEFT COLUMN (5/12): SYMBOL POOL & SELECTION FOR THIS STRATEGY ONLY */}
-                    <div className="lg:col-span-5 surface-card p-4 space-y-3">
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch lg:min-h-[680px]">
+                    {/* LEFT COLUMN (5/12): SYMBOL POOL & SELECTION FOR THIS STRATEGY ONLY — stretches flush with right column */}
+                    <div className="lg:col-span-5 surface-card lg:relative">
+                      <div className="p-4 flex flex-col gap-3 lg:absolute lg:inset-0">
                       {/* Exchange / Broker Filter & Quick Add Directly into THIS Strategy */}
-                      <div className="space-y-2">
+                      <div className="shrink-0 space-y-2">
                         <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
                           {[
                             { id: 'ALL', label: '全部渠道' },
@@ -6392,7 +6393,7 @@ export default function App() {
 
                       {/* Status Filter Pills + Local List Filter + Multi-Select Controls */}
                       {tabStrategies.length > 0 && (
-                        <div className="space-y-2 pt-1 border-t border-line/70">
+                        <div className="shrink-0 space-y-2 pt-1 border-t border-line/70">
                           <div className="flex flex-wrap items-center justify-between gap-1.5">
                             <div className="flex flex-wrap items-center gap-1">
                               {[
@@ -6501,8 +6502,8 @@ export default function App() {
                         </div>
                       )}
 
-                      {/* THIS STRATEGY'S SYMBOL CARDS */}
-                      <div className="space-y-2 max-h-[520px] overflow-y-auto pr-1">
+                      {/* THIS STRATEGY'S SYMBOL CARDS — fills full remaining height flush with right column */}
+                      <div className="flex-1 min-h-0 space-y-2 max-h-[420px] sm:max-h-[480px] lg:max-h-none overflow-y-auto pr-1">
                         {filteredTabStrategies.length === 0 ? (
                           <div className="py-10 px-4 text-center rounded-2xl surface-subtle border border-dashed border-line space-y-1.5">
                             <div className="text-xs font-bold text-main">
@@ -6716,7 +6717,7 @@ export default function App() {
                       </div>
 
                       {/* Quick-Add Popular Contracts Footer (Adds Directly into THIS Strategy!) */}
-                      <div className="pt-3 border-t border-line space-y-2">
+                      <div className="shrink-0 pt-3 border-t border-line space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-1.5">
                           <span className="text-[11px] font-bold text-dim">
                             快捷加入「{activeTabMeta.shortLabel}」
@@ -6790,6 +6791,7 @@ export default function App() {
                             );
                           })}
                         </div>
+                      </div>
                       </div>
                     </div>
 
