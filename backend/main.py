@@ -49,6 +49,7 @@ from backend.models import (
     AdminReferralSettingsRequest,
     AdminUpdateUserRequest,
     BatchSymbolUpdateRequest,
+    BatchTogglePauseRequest,
     ChangePasswordRequest,
     CheckPaymentOrderRequest,
     ExchangeConfigModel,
@@ -63,6 +64,7 @@ from backend.models import (
     RedeemVipCodeRequest,
     RegisterRequest,
     SymbolStrategy,
+    SymbolTogglePauseRequest,
     UserFeedbackCreateRequest,
     is_grid_strategy,
     is_traditional_broker,
@@ -1019,6 +1021,51 @@ async def close_position(payload: Dict[str, Any], authorization: str = Header(de
         raise HTTPException(status_code=400, detail=res.get("message", "平仓失败"))
     return {
         **res,
+        "snapshot": eng.build_dashboard_snapshot(),
+    }
+
+
+@app.post("/api/symbol/toggle-pause")
+async def toggle_symbol_pause_api(
+    req: SymbolTogglePauseRequest,
+    authorization: str = Header(default=""),
+):
+    # Pausing is allowed for any authenticated user (including expired VIPs); resuming LIVE requires VIP
+    if req.is_running:
+        _, eng = await _require_vip_engine(authorization)
+    else:
+        _, eng = await _require_user_engine(authorization)
+    res = await eng.toggle_symbol_pause(
+        symbol=req.symbol,
+        is_running=req.is_running,
+        close_positions=req.close_positions,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message", "切换合约运行状态失败"))
+    return {
+        **res,
+        "strategies": [s.model_dump() for s in eng.strategies.values()],
+        "snapshot": eng.build_dashboard_snapshot(),
+    }
+
+
+@app.post("/api/symbols/batch-toggle-pause")
+async def batch_toggle_symbols_pause_api(
+    req: BatchTogglePauseRequest,
+    authorization: str = Header(default=""),
+):
+    if req.is_running:
+        _, eng = await _require_vip_engine(authorization)
+    else:
+        _, eng = await _require_user_engine(authorization)
+    res = await eng.batch_toggle_symbols_pause(
+        is_running=req.is_running,
+        close_positions=req.close_positions,
+        symbols=req.symbols,
+    )
+    return {
+        **res,
+        "strategies": [s.model_dump() for s in eng.strategies.values()],
         "snapshot": eng.build_dashboard_snapshot(),
     }
 

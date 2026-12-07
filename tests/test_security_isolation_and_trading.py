@@ -9218,6 +9218,189 @@ def test_manual_directional_grid_full_lifecycle_pool_launch_pause_and_migration(
     asyncio.run(_run_engine_e2e())
 
 
+def test_manual_dir_template_sync_paused_takeover_side_mode_and_watchlist_pause_controls():
+    """
+    Regression suite verifying:
+    1) MANUAL_DIR_GRID with stale `grid_side_mode='LONG_ONLY'` still builds both Q & QS and launches SHORT cleanly.
+    2) Pool launch passing custom `template` overrides immediately applies & persists ALL params to launched symbols
+       (`sync_template=True`), whereas single-symbol launch (`sync_template=False`) preserves per-symbol custom overrides.
+    3) PAUSED_OTHER vs CONFLICT_OTHER: paused+flat other-strategy symbols are cleanly taken over when
+       `takeover_paused_other=True` and skipped when `False`; running OR open-position other-strategy symbols
+       are ALWAYS strictly protected & skipped!
+    4) Watchlist single & batch pause/resume controls (`toggle_symbol_pause` & `batch_toggle_symbols_pause`),
+       verifying soft-pause preserves open slots while hard-pause closes them cleanly.
+    """
+    import asyncio
+    from backend.grid_engine import LongShortGridTracker
+    from backend.models import ManualDirLaunchRequest
+    from backend.sniper_engine import BidirectionalSniperEngine
+
+    # 1) Legacy LONG_ONLY grid_side_mode MUST NOT block SHORT launch in MANUAL_DIR_GRID
+    stale_cfg = SymbolStrategy(
+        symbol="XRP/USDT:USDT",
+        strategy_type="MANUAL_DIR_GRID",
+        grid_side_mode="LONG_ONLY",
+        grid_levels=4,
+        grid_step_pct=0.01,
+        grid_stop_loss_pct=0.04,
+        order_usdt=20.0,
+        leverage=5,
+        price_precision=4,
+    )
+    trk = LongShortGridTracker("XRP/USDT:USDT", strategy_type="MANUAL_DIR_GRID")
+    trk.sync_config(stale_cfg, current_mid=2.0)
+    assert "Q" in trk.levels and "QS" in trk.levels
+    en_qs, err_qs = trk.prepare_manual_launch("SHORT", bid=1.999, ask=2.001, mid=2.0, cfg=stale_cfg)
+    assert err_qs == "" and en_qs is not None and en_qs["slot_id"] == "QS"
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = AsyncDatabaseManager(db_path=os.path.join(tmpdir, "pause_takeover.db"))
+            adb.init_sync()
+            adb.ensure_user_workspace_sync(66)
+            eng = BidirectionalSniperEngine(adb, user_id=66, is_guest_preview=False)
+            eng.risk_config.trading_mode = "SHADOW"
+            eng.risk_config.max_exposure_usdt = 10000.0
+            eng.risk_config.shadow_adverse_selection_prob = 0.0
+            eng.trading_active_by_mode["SHADOW"] = True
+            eng._owner_is_admin = True
+
+            # Three REVERSE_GRID symbols in distinct states:
+            # - BTC: running & flat -> CONFLICT_OTHER (strictly protected)
+            # - ETH: paused & HAS OPEN SLOT -> CONFLICT_OTHER (strictly protected)
+            # - XRP: paused & flat -> PAUSED_OTHER (takeover-capable)
+            eng.add_or_update_symbol(SymbolStrategy(symbol="BTC/USDT:USDT", strategy_type="REVERSE_GRID", is_running=True, order_usdt=20.0))
+            eng.add_or_update_symbol(SymbolStrategy(symbol="ETH/USDT:USDT", strategy_type="REVERSE_GRID", is_running=False, order_usdt=20.0))
+            eng.grid_trackers["ETH/USDT:USDT"].sync_config(eng.strategies["ETH/USDT:USDT"], current_mid=3000.0)
+            eng.grid_trackers["ETH/USDT:USDT"].levels["Q"]["status"] = "OPEN"
+            eng.grid_trackers["ETH/USDT:USDT"].levels["Q"]["entry_price"] = 3000.0
+            eng.grid_trackers["ETH/USDT:USDT"].levels["Q"]["filled_qty"] = 0.01
+            eng.add_or_update_symbol(SymbolStrategy(symbol="XRP/USDT:USDT", strategy_type="REVERSE_GRID", is_running=False, order_usdt=15.0))
+
+            # Pool status classifies BTC & ETH as CONFLICT_OTHER, XRP as PAUSED_OTHER
+            ps = eng.get_manual_dir_pool_status()
+            by_sym = {r["symbol"]: r for r in ps["pool"]}
+            assert by_sym["BTC/USDT:USDT"]["status"] == "CONFLICT_OTHER"
+            assert by_sym["ETH/USDT:USDT"]["status"] == "CONFLICT_OTHER"
+            assert by_sym["XRP/USDT:USDT"]["status"] == "PAUSED_OTHER"
+            assert by_sym["XRP/USDT:USDT"]["eligible_now"] is True
+
+            # Dry-run with takeover_paused_other=False skips XRP; with True allows XRP (and STILL protects BTC & ETH!)
+            dr_no = await eng.launch_manual_directional(
+                ManualDirLaunchRequest(
+                    side="LONG",
+                    symbols=["BTC/USDT:USDT", "ETH/USDT:USDT", "XRP/USDT:USDT", "SOL/USDT:USDT"],
+                    takeover_paused_other=False,
+                    dry_run=True,
+                )
+            )
+            assert dr_no["eligible_count"] == 1 and dr_no["eligible"][0]["symbol"] == "SOL/USDT:USDT"
+            assert dr_no["skipped_count"] == 3
+
+            custom_tpl = {
+                "order_usdt": 33.0,
+                "leverage": 8,
+                "grid_levels": 4,
+                "grid_step_pct": 0.015,
+                "grid_stop_loss_pct": 0.055,
+                "rev_l_pcts": "100,50,30,0",
+                "rev_s_pcts": "50,50,50,50",
+                "rev_c_pct": 80.0,
+                "rev_trail_start_level": 3,
+                "rev_trail_retracement_pct": 0.012,
+                "rev_max_level_mode": "TRAIL_ONLY",
+                "rev_breakeven_start_level": 3,
+                "sl_trigger_px_type": "last",
+                "use_post_only_tp": False,
+            }
+            launch_res = await eng.launch_manual_directional(
+                ManualDirLaunchRequest(
+                    side="LONG",
+                    symbols=["BTC/USDT:USDT", "ETH/USDT:USDT", "XRP/USDT:USDT", "SOL/USDT:USDT"],
+                    template=custom_tpl,
+                    sync_template=True,
+                    takeover_paused_other=True,
+                    dry_run=False,
+                )
+            )
+            assert launch_res["ok"] is True
+            assert launch_res["filled_count"] == 2
+            assert launch_res["takeover_count"] == 1
+            assert launch_res["skipped_count"] == 2
+            # BTC & ETH untouched!
+            assert eng.strategies["BTC/USDT:USDT"].strategy_type == "REVERSE_GRID"
+            assert eng.strategies["ETH/USDT:USDT"].strategy_type == "REVERSE_GRID"
+            # XRP (taken over) & SOL (new) BOTH received ALL custom template parameters!
+            for s in ("XRP/USDT:USDT", "SOL/USDT:USDT"):
+                c = eng.strategies[s]
+                assert c.strategy_type == "MANUAL_DIR_GRID"
+                assert c.grid_side_mode == "LONG_SHORT"
+                assert c.order_usdt == 33.0
+                assert c.leverage == 8
+                assert c.grid_levels == 4
+                assert abs(c.grid_step_pct - 0.015) < 1e-6
+                assert abs(c.grid_stop_loss_pct - 0.055) < 1e-6
+                assert c.rev_l_pcts == "100,50,30,0"
+                assert c.rev_s_pcts == "50,50,50,50"
+                assert c.rev_c_pct == 80.0
+                assert c.rev_trail_start_level == 3
+                assert abs(c.rev_trail_retracement_pct - 0.012) < 1e-6
+                assert c.rev_max_level_mode == "TRAIL_ONLY"
+                assert c.rev_breakeven_start_level == 3
+                assert c.sl_trigger_px_type == "last"
+                assert c.use_post_only_tp is False
+            # Template was also persisted on engine
+            assert eng.manual_dir_template["order_usdt"] == 33.0
+            assert eng.manual_dir_template["leverage"] == 8
+
+            # Single-symbol launch with sync_template=False preserves per-symbol custom order_usdt
+            eng.add_or_update_symbol(
+                SymbolStrategy(symbol="ADA/USDT:USDT", strategy_type="MANUAL_DIR_GRID", is_running=True, order_usdt=77.0, leverage=3)
+            )
+            single_res = await eng.launch_manual_directional(
+                ManualDirLaunchRequest(side="SHORT", symbols=["ADA/USDT:USDT"], sync_template=False, dry_run=False)
+            )
+            assert single_res["ok"] is True and single_res["filled_count"] == 1
+            assert eng.strategies["ADA/USDT:USDT"].order_usdt == 77.0
+            assert eng.strategies["ADA/USDT:USDT"].leverage == 3
+
+            # 4) Watchlist single & batch pause/resume controls
+            # Soft pause on SOL (which has open Q slot) pauses is_running WITHOUT closing its Q slot!
+            sp = await eng.toggle_symbol_pause("SOL/USDT:USDT", is_running=False, close_positions=False)
+            assert sp["ok"] is True
+            assert eng.strategies["SOL/USDT:USDT"].is_running is False
+            assert eng.grid_trackers["SOL/USDT:USDT"].levels["Q"]["status"] == "OPEN"
+
+            # Hard pause on XRP closes its open Q slot AND sets is_running=False!
+            hp = await eng.toggle_symbol_pause("XRP/USDT:USDT", is_running=False, close_positions=True)
+            assert hp["ok"] is True
+            assert eng.strategies["XRP/USDT:USDT"].is_running is False
+            assert not eng.grid_trackers["XRP/USDT:USDT"]._has_active_slots()
+            assert not any(k.startswith("XRP/USDT:USDT:") for k in eng.active_grid_positions)
+
+            # Resume SOL cleanly clears manual pause reason
+            rs = await eng.toggle_symbol_pause("SOL/USDT:USDT", is_running=True)
+            assert rs["ok"] is True
+            assert eng.strategies["SOL/USDT:USDT"].is_running is True
+            assert eng.strategies["SOL/USDT:USDT"].auto_disabled_reason is None
+
+            # One-click Batch Pause All (soft) pauses all running symbols while preserving open slots
+            bp = await eng.batch_toggle_symbols_pause(is_running=False, close_positions=False)
+            assert bp["ok"] is True and bp["updated_count"] >= 2
+            assert all(not c.is_running for c in eng.strategies.values())
+            assert eng.grid_trackers["SOL/USDT:USDT"].levels["Q"]["status"] == "OPEN"
+
+            # One-click Batch Resume All re-enables all symbols cleanly
+            br = await eng.batch_toggle_symbols_pause(is_running=True)
+            assert br["ok"] is True and br["updated_count"] == len(eng.strategies)
+            assert all(c.is_running for c in eng.strategies.values())
+
+            await eng.executor.aclose()
+
+    asyncio.run(_run())
+
+
+
 
 
 

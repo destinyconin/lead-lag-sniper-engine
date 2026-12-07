@@ -248,11 +248,25 @@ class ManualDirLaunchRequest(BaseModel):
     side: Literal["LONG", "SHORT"] = "LONG"
     symbols: Optional[List[str]] = None
     template: Optional[Dict[str, Any]] = None
+    sync_template: bool = True
+    takeover_paused_other: bool = True
     auto_snap_min_notional: bool = False
     dry_run: bool = False
 
 
 class ManualDirCloseRequest(BaseModel):
+    symbols: Optional[List[str]] = None
+
+
+class SymbolTogglePauseRequest(BaseModel):
+    symbol: str
+    is_running: bool
+    close_positions: bool = False
+
+
+class BatchTogglePauseRequest(BaseModel):
+    is_running: bool
+    close_positions: bool = False
     symbols: Optional[List[str]] = None
 
 

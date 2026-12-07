@@ -18,6 +18,7 @@ import {
   Moon,
   PauseCircle,
   Percent,
+  PlayCircle,
   Plus,
   Power,
   Radar,
@@ -1101,6 +1102,102 @@ export default function App() {
 
   const [quickManualLaunchingKey, setQuickManualLaunchingKey] = useState('');
   const [showManualDirConsole, setShowManualDirConsole] = useState(false);
+  const [togglingSymbolKey, setTogglingSymbolKey] = useState('');
+  const [symbolPauseConfirmSym, setSymbolPauseConfirmSym] = useState('');
+  const [batchPauseLoading, setBatchPauseLoading] = useState(false);
+  const [batchPausePopover, setBatchPausePopover] = useState(null); // null | 'pause' | 'resume'
+
+  const handleToggleSymbolPause = useCallback(
+    async (symbol, nextIsRunning, closePositions = false) => {
+      if (!authToken || !currentUser) {
+        setAuthModalMode('login');
+        setAuthModalOpen(true);
+        return;
+      }
+      if (nextIsRunning && !currentUser.can_use_live) {
+        showToast('启用实盘策略运行需开通 VIP 会员', 'error');
+        setActiveTab('membership');
+        return;
+      }
+      setTogglingSymbolKey(symbol);
+      try {
+        const res = await fetch('/api/symbol/toggle-pause', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            symbol,
+            is_running: Boolean(nextIsRunning),
+            close_positions: Boolean(closePositions),
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data?.ok === false) {
+          showToast(data?.detail || data?.message || '操作失败', 'error');
+          return;
+        }
+        if (Array.isArray(data.strategies)) {
+          setStrategies(data.strategies);
+          // Sync draft's is_running if user is currently viewing this symbol so it doesn't show stale flag
+          setStrategyDraft((prev) =>
+            prev && prev.symbol === symbol ? { ...prev, is_running: Boolean(nextIsRunning) } : prev
+          );
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        setSymbolPauseConfirmSym('');
+        showToast(data.message || (nextIsRunning ? `${symbol} 已启用` : `${symbol} 已暂停`), 'success');
+      } catch (e) {
+        showToast(`操作异常: ${e.message}`, 'error');
+      } finally {
+        setTogglingSymbolKey('');
+      }
+    },
+    [authToken, currentUser, authHeaders, showToast]
+  );
+
+  const handleBatchTogglePause = useCallback(
+    async (nextIsRunning, closePositions = false) => {
+      if (!authToken || !currentUser) {
+        setAuthModalMode('login');
+        setAuthModalOpen(true);
+        return;
+      }
+      if (nextIsRunning && !currentUser.can_use_live) {
+        showToast('一键启用实盘策略需开通 VIP 会员', 'error');
+        setActiveTab('membership');
+        return;
+      }
+      setBatchPauseLoading(true);
+      try {
+        const res = await fetch('/api/symbols/batch-toggle-pause', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            is_running: Boolean(nextIsRunning),
+            close_positions: Boolean(closePositions),
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data?.ok === false) {
+          showToast(data?.detail || data?.message || '批量操作失败', 'error');
+          return;
+        }
+        if (Array.isArray(data.strategies)) {
+          setStrategies(data.strategies);
+          setStrategyDraft((prev) => (prev ? { ...prev, is_running: Boolean(nextIsRunning) } : prev));
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        setBatchPausePopover(null);
+        setSymbolPauseConfirmSym('');
+        showToast(data.message || (nextIsRunning ? '已一键全部启用' : '已一键全部暂停'), 'success');
+      } catch (e) {
+        showToast(`批量操作异常: ${e.message}`, 'error');
+      } finally {
+        setBatchPauseLoading(false);
+      }
+    },
+    [authToken, currentUser, authHeaders, showToast]
+  );
+
   const handleQuickManualDirLaunch = useCallback(
     async (symbol, side) => {
       if (!authToken || !currentUser) {
@@ -1119,7 +1216,14 @@ export default function App() {
         const res = await fetch('/api/manual-dir/launch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
-          body: JSON.stringify({ side, symbols: [symbol], dry_run: false, auto_snap_min_notional: false }),
+          body: JSON.stringify({
+            side,
+            symbols: [symbol],
+            sync_template: false,
+            takeover_paused_other: false,
+            dry_run: false,
+            auto_snap_min_notional: false,
+          }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data?.ok) {
@@ -2499,7 +2603,7 @@ export default function App() {
   const requestSelectSymbol = useCallback(
     (nextSym) => {
       if (!nextSym || nextSym === selectedSymbol) return;
-      if (activeTab === 'symbols' && hasUnsavedStrategyChanges) {
+      if (activeTab === 'watchlist' && hasUnsavedStrategyChanges) {
         setUnsavedNavPrompt({ kind: 'symbol', target: nextSym });
         return;
       }
@@ -2512,7 +2616,7 @@ export default function App() {
   const requestSwitchTab = useCallback(
     (nextTab) => {
       if (!nextTab || nextTab === activeTab) return;
-      if (activeTab === 'symbols' && hasUnsavedStrategyChanges) {
+      if (activeTab === 'watchlist' && hasUnsavedStrategyChanges) {
         setUnsavedNavPrompt({ kind: 'tab', target: nextTab });
         return;
       }
@@ -5101,13 +5205,15 @@ export default function App() {
               <ManualDirectionalPanel
                 authFetch={authFetch}
                 currentUser={currentUser}
-                currentStrategy={currentStrategy}
                 onSyncStrategiesAndSnapshot={(data) => {
                   if (Array.isArray(data?.strategies)) setStrategies(data.strategies);
                   if (data?.snapshot) setSnapshot(data.snapshot);
                 }}
                 showToast={showToast}
-                onSelectSymbol={(sym) => requestSelectSymbol(sym)}
+                onSelectSymbol={(sym) => {
+                  setShowManualDirConsole(false);
+                  requestSelectSymbol(sym);
+                }}
                 onOpenAuth={openAuthModal}
               />
             )}
@@ -5661,194 +5767,379 @@ export default function App() {
                   </div>
 
                   {/* Monitored Contracts List — fills remaining full height on desktop down to Quick-Add footer */}
-                  <div className="flex-1 min-h-0 flex flex-col pt-3.5 sm:pt-4">
-                    <div className="shrink-0 flex items-center justify-between text-xs font-bold text-dim mb-2 px-1">
-                      <span>当前监控中合约 ({strategies.length})</span>
-                      <span className="text-[11px] font-mono">
-                        持仓中{' '}
-                        {
-                          strategies.filter((s) => {
-                            const hasPos = (snapshot?.active_positions || []).some(
-                              (p) => p && p.symbol === s.symbol && Number(p.qty ?? p.contracts ?? 1) > 0
-                            );
-                            const tg = snapshot?.telemetry?.[s.symbol]?.grid;
-                            const gCnt = (Number(tg?.open_long_count) || 0) + (Number(tg?.open_short_count) || 0);
-                            return hasPos || gCnt > 0 || snapshot?.telemetry?.[s.symbol]?.state === 'HOLDING';
-                          }).length
-                        }{' '}
-                        / 空仓{' '}
-                        {
-                          strategies.filter((s) => {
-                            const hasPos = (snapshot?.active_positions || []).some(
-                              (p) => p && p.symbol === s.symbol && Number(p.qty ?? p.contracts ?? 1) > 0
-                            );
-                            const tg = snapshot?.telemetry?.[s.symbol]?.grid;
-                            const gCnt = (Number(tg?.open_long_count) || 0) + (Number(tg?.open_short_count) || 0);
-                            return !(hasPos || gCnt > 0 || snapshot?.telemetry?.[s.symbol]?.state === 'HOLDING');
-                          }).length
-                        }
-                      </span>
-                    </div>
-                    <div className="flex-1 min-h-0 space-y-2 max-h-[380px] sm:max-h-[440px] lg:max-h-none overflow-y-auto pr-1">
-                      {strategies.map((item) => {
-                        const active = item.symbol === currentStrategy.symbol;
-                        const st = item.strategy_type || 'LEAD_LAG';
-                        const isGrid = isGridStrategyType(st);
-                        const symPositions = (snapshot?.active_positions || []).filter(
-                          (p) => p && p.symbol === item.symbol && Number(p.qty ?? p.contracts ?? 1) > 0
-                        );
-                        const telGrid = snapshot?.telemetry?.[item.symbol]?.grid;
-                        const gridOpenCnt =
-                          (Number(telGrid?.open_long_count) || 0) + (Number(telGrid?.open_short_count) || 0);
-                        const hasOpenPosition =
-                          symPositions.length > 0 ||
-                          gridOpenCnt > 0 ||
-                          snapshot?.telemetry?.[item.symbol]?.state === 'HOLDING';
-                        const itemIsUsdEquity = isUsdEquityItem(item.symbol, item.exchange_id);
-                        const itemNativeSym = formatBrokerNativeSymbol(item.symbol, item.exchange_id);
-                        const itemAssetType =
-                          snapshot?.telemetry?.[item.symbol]?.asset_type ||
-                          (itemIsUsdEquity ? 'US_STOCK' : 'CRYPTO_PERP');
-                        return (
-                          <div
-                            key={item.symbol}
-                            onClick={() => requestSelectSymbol(item.symbol)}
-                            className={`cursor-pointer p-3 sm:p-3.5 rounded-2xl transition flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0 ${
-                              active
-                                ? 'bg-[#0f1419] text-white dark:bg-gradient-to-br dark:from-[#2f2518] dark:to-[#16130e] dark:text-[#fbf0dc] dark:border dark:border-[#e6c07d]/60 shadow-sm dark:shadow-[0_10px_24px_-8px_rgba(230,192,125,0.32)]'
-                                : 'surface-subtle text-main hover:opacity-90'
-                            }`}
-                          >
-                            <div className="min-w-0 flex-1 space-y-1">
-                              <div className="flex items-center justify-between gap-2 sm:block">
-                                <span className="inline-flex flex-wrap items-center gap-1.5 font-mono font-bold text-sm leading-snug break-words">
-                                  <span>{itemIsUsdEquity ? itemNativeSym : item.symbol.replace(':USDT', '')}</span>
-                                  {active && hasUnsavedStrategyChanges && (
-                                    <span className="px-1.5 py-0.5 rounded-full text-[9px] font-sans font-bold bg-amber-400 text-[#0f1419]">
-                                      草稿未保存
-                                    </span>
-                                  )}
-                                </span>
-                                <div className="flex sm:hidden items-center gap-1 shrink-0">
-                                  <span
-                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                      hasOpenPosition
-                                        ? active
-                                          ? 'bg-amber-500 text-white'
-                                          : 'bg-amber-500/15 text-amber-600'
-                                        : active
-                                        ? 'bg-white/15 text-white/80'
-                                        : 'bg-slate-500/15 text-dim'
-                                    }`}
-                                  >
-                                    {hasOpenPosition && (
-                                      <span
-                                        className={`w-1.5 h-1.5 rounded-full ${
-                                          active ? 'bg-white' : 'bg-amber-500'
-                                        } animate-pulse`}
-                                      />
-                                    )}
-                                    {hasOpenPosition ? '持仓中' : '空仓'}
-                                  </span>
-                                  <span
-                                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                      item.is_running
-                                        ? active
-                                          ? 'bg-emerald-500 text-white'
-                                          : 'bg-emerald-500/15 text-emerald-600'
-                                        : 'bg-slate-500/20 text-dim'
-                                    }`}
-                                  >
-                                    {item.is_running ? '运行中' : '已暂停'}
-                                  </span>
-                                </div>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span
-                                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
-                                    itemIsUsdEquity
-                                      ? active
-                                        ? 'bg-indigo-400/25 text-indigo-100'
-                                        : 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                                      : itemAssetType === 'STOCK_PERP'
-                                      ? active
-                                        ? 'bg-teal-400/25 text-teal-100'
-                                        : 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
-                                      : active
-                                      ? 'bg-white/15 text-white/90'
-                                      : 'bg-slate-500/12 text-sub'
-                                  }`}
-                                >
-                                  {itemIsUsdEquity ? '美股·USD' : itemAssetType === 'STOCK_PERP' ? '美股永续·USDT' : '加密·USDT'}
-                                </span>
-                                <span
-                                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
-                                    active
-                                      ? 'bg-white/15 text-white'
-                                      : TRADITIONAL_BROKER_IDS.has(item.exchange_id)
-                                      ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-                                      : 'bg-slate-500/15 text-sub'
-                                  }`}
-                                >
-                                  {EXCHANGE_SHORT_LABEL_MAP[item.exchange_id || 'okx'] || (item.exchange_id || 'OKX').toUpperCase()}
-                                </span>
-                                <span
-                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${strategyBadgeClass(
-                                    st,
-                                    active
-                                  )}`}
-                                >
-                                  {STRATEGY_LABEL_MAP[st] || st}
-                                </span>
-                              </div>
-                              <div className={`text-[11px] leading-snug break-words ${active ? 'text-white/75' : 'text-dim'}`}>
-                                {isGrid
-                                  ? `${GRID_MODE_LABEL_MAP[item.grid_side_mode || 'LONG_SHORT']} · ${item.grid_levels ?? 3}层 · ${
-                                      itemIsUsdEquity ? `$${item.order_usdt} USD` : `${item.order_usdt}U`
-                                    }`
-                                  : `${DIRECTION_LABEL_MAP[item.direction]} · ${
-                                      itemIsUsdEquity ? `$${item.order_usdt} USD` : `${item.order_usdt}U`
-                                    } · ${item.leverage}x`}
-                              </div>
-                            </div>
-                            <div className="hidden sm:flex items-center gap-1.5 shrink-0">
-                              <span
-                                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                                  hasOpenPosition
-                                    ? active
-                                      ? 'bg-amber-500 text-white'
-                                      : 'bg-amber-500/15 text-amber-600'
-                                    : active
-                                    ? 'bg-white/15 text-white/80'
-                                    : 'bg-slate-500/15 text-dim'
-                                }`}
-                              >
-                                {hasOpenPosition && (
-                                  <span
-                                    className={`w-1.5 h-1.5 rounded-full ${
-                                      active ? 'bg-white' : 'bg-amber-500'
-                                    } animate-pulse`}
-                                  />
-                                )}
-                                {hasOpenPosition ? '持仓中' : '空仓'}
-                              </span>
-                              <span
-                                className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                                  item.is_running
-                                    ? active
-                                      ? 'bg-emerald-500 text-white'
-                                      : 'bg-emerald-500/15 text-emerald-600'
-                                    : 'bg-slate-500/20 text-dim'
-                                }`}
-                              >
-                                {item.is_running ? '运行中' : '已暂停'}
-                              </span>
-                            </div>
+                  {(() => {
+                    const hasSymPos = (sym) => {
+                      const hasPos = (snapshot?.active_positions || []).some(
+                        (p) => p && p.symbol === sym && Number(p.qty ?? p.contracts ?? 1) > 0
+                      );
+                      const tg = snapshot?.telemetry?.[sym]?.grid;
+                      const gCnt = (Number(tg?.open_long_count) || 0) + (Number(tg?.open_short_count) || 0);
+                      return hasPos || gCnt > 0 || snapshot?.telemetry?.[sym]?.state === 'HOLDING';
+                    };
+                    const openPosCount = strategies.filter((s) => hasSymPos(s.symbol)).length;
+                    const flatCount = strategies.length - openPosCount;
+                    const runningCount = strategies.filter((s) => s.is_running).length;
+                    const pausedCount = strategies.length - runningCount;
+
+                    return (
+                      <div className="flex-1 min-h-0 flex flex-col pt-3.5 sm:pt-4">
+                        <div className="shrink-0 space-y-2 mb-2 px-1">
+                          <div className="flex items-center justify-between text-xs font-bold text-dim">
+                            <span>当前监控中合约 ({strategies.length})</span>
+                            <span className="text-[11px] font-mono">
+                              持仓中 {openPosCount} / 空仓 {flatCount}
+                            </span>
                           </div>
-                        );
-                      })}
-                    </div>
-                  </div>
+                          {strategies.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {runningCount > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={batchPauseLoading}
+                                  onClick={() =>
+                                    setBatchPausePopover((prev) => (prev === 'pause' ? null : 'pause'))
+                                  }
+                                  className={`flex-1 min-w-[105px] px-2.5 py-1.5 rounded-xl text-[11px] font-bold transition flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 ${
+                                    batchPausePopover === 'pause'
+                                      ? 'bg-amber-600 text-white shadow-sm'
+                                      : 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/30 hover:bg-amber-500/20'
+                                  }`}
+                                >
+                                  <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+                                  <span>一键暂停 ({runningCount})</span>
+                                </button>
+                              )}
+                              {pausedCount > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={batchPauseLoading}
+                                  onClick={() =>
+                                    setBatchPausePopover((prev) => (prev === 'resume' ? null : 'resume'))
+                                  }
+                                  className={`flex-1 min-w-[105px] px-2.5 py-1.5 rounded-xl text-[11px] font-bold transition flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 ${
+                                    batchPausePopover === 'resume'
+                                      ? 'bg-emerald-600 text-white shadow-sm'
+                                      : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/20'
+                                  }`}
+                                >
+                                  <PlayCircle className="w-3.5 h-3.5 shrink-0" />
+                                  <span>一键启用 ({pausedCount})</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {batchPausePopover === 'pause' && (
+                            <div className="p-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 space-y-2 text-[11px]">
+                              <div className="font-bold text-amber-800 dark:text-amber-200">
+                                确认一键暂停 {runningCount} 个运行中合约？
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={batchPauseLoading}
+                                  onClick={() => handleBatchTogglePause(false, false)}
+                                  className="px-2.5 py-1 rounded-lg font-bold bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50 cursor-pointer"
+                                >
+                                  {batchPauseLoading ? '处理中...' : '仅暂停新开仓(保留持仓)'}
+                                </button>
+                                {openPosCount > 0 && (
+                                  <button
+                                    type="button"
+                                    disabled={batchPauseLoading}
+                                    onClick={() => handleBatchTogglePause(false, true)}
+                                    className="px-2.5 py-1 rounded-lg font-bold bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {batchPauseLoading ? '处理中...' : `暂停并平仓撤单(${openPosCount}有仓)`}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setBatchPausePopover(null)}
+                                  className="px-2 py-1 rounded-lg surface-card text-sub hover:text-main cursor-pointer"
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {batchPausePopover === 'resume' && (
+                            <div className="p-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 space-y-2 text-[11px]">
+                              <div className="font-bold text-emerald-800 dark:text-emerald-200">
+                                确认一键恢复启用 {pausedCount} 个已暂停合约？
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={batchPauseLoading}
+                                  onClick={() => handleBatchTogglePause(true, false)}
+                                  className="px-2.5 py-1 rounded-lg font-bold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 cursor-pointer"
+                                >
+                                  {batchPauseLoading ? '处理中...' : `确认启用全部 (${pausedCount}个)`}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setBatchPausePopover(null)}
+                                  className="px-2 py-1 rounded-lg surface-card text-sub hover:text-main cursor-pointer"
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex-1 min-h-0 space-y-2 max-h-[380px] sm:max-h-[440px] lg:max-h-none overflow-y-auto pr-1">
+                          {strategies.map((item) => {
+                            const active = item.symbol === currentStrategy.symbol;
+                            const st = item.strategy_type || 'LEAD_LAG';
+                            const isGrid = isGridStrategyType(st);
+                            const hasOpenPosition = hasSymPos(item.symbol);
+                            const itemIsUsdEquity = isUsdEquityItem(item.symbol, item.exchange_id);
+                            const itemNativeSym = formatBrokerNativeSymbol(item.symbol, item.exchange_id);
+                            const itemAssetType =
+                              snapshot?.telemetry?.[item.symbol]?.asset_type ||
+                              (itemIsUsdEquity ? 'US_STOCK' : 'CRYPTO_PERP');
+                            const isTogglingThis = togglingSymbolKey === item.symbol;
+                            const showRowPauseConfirm = symbolPauseConfirmSym === item.symbol;
+
+                            const onQuickToggleClick = (e) => {
+                              e.stopPropagation();
+                              if (isTogglingThis) return;
+                              if (item.is_running && hasOpenPosition) {
+                                setSymbolPauseConfirmSym((prev) => (prev === item.symbol ? '' : item.symbol));
+                                return;
+                              }
+                              handleToggleSymbolPause(item.symbol, !item.is_running, false);
+                            };
+
+                            return (
+                              <div
+                                key={item.symbol}
+                                onClick={() => requestSelectSymbol(item.symbol)}
+                                className={`cursor-pointer p-3 sm:p-3.5 rounded-2xl transition flex flex-col gap-2 min-w-0 ${
+                                  active
+                                    ? 'bg-[#0f1419] text-white dark:bg-gradient-to-br dark:from-[#2f2518] dark:to-[#16130e] dark:text-[#fbf0dc] dark:border dark:border-[#e6c07d]/60 shadow-sm dark:shadow-[0_10px_24px_-8px_rgba(230,192,125,0.32)]'
+                                    : 'surface-subtle text-main hover:opacity-90'
+                                }`}
+                              >
+                                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    <div className="flex items-center justify-between gap-2 sm:block">
+                                      <span className="inline-flex flex-wrap items-center gap-1.5 font-mono font-bold text-sm leading-snug break-words">
+                                        <span>{itemIsUsdEquity ? itemNativeSym : item.symbol.replace(':USDT', '')}</span>
+                                        {active && hasUnsavedStrategyChanges && (
+                                          <span className="px-1.5 py-0.5 rounded-full text-[9px] font-sans font-bold bg-amber-400 text-[#0f1419]">
+                                            草稿未保存
+                                          </span>
+                                        )}
+                                      </span>
+                                      <div className="flex sm:hidden items-center gap-1 shrink-0">
+                                        <span
+                                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                            hasOpenPosition
+                                              ? active
+                                                ? 'bg-amber-500 text-white'
+                                                : 'bg-amber-500/15 text-amber-600'
+                                              : active
+                                              ? 'bg-white/15 text-white/80'
+                                              : 'bg-slate-500/15 text-dim'
+                                          }`}
+                                        >
+                                          {hasOpenPosition && (
+                                            <span
+                                              className={`w-1.5 h-1.5 rounded-full ${
+                                                active ? 'bg-white' : 'bg-amber-500'
+                                              } animate-pulse`}
+                                            />
+                                          )}
+                                          {hasOpenPosition ? '持仓中' : '空仓'}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          disabled={isTogglingThis}
+                                          onClick={onQuickToggleClick}
+                                          title={item.is_running ? '暂停该标的' : '启用该标的'}
+                                          className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10px] font-bold transition cursor-pointer disabled:opacity-50 ${
+                                            item.is_running
+                                              ? active
+                                                ? 'bg-amber-400/25 text-amber-200 hover:bg-amber-400/40'
+                                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25'
+                                              : active
+                                              ? 'bg-emerald-500/30 text-emerald-200 hover:bg-emerald-500/45'
+                                              : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
+                                          }`}
+                                        >
+                                          {item.is_running ? (
+                                            <>
+                                              <PauseCircle className="w-2.5 h-2.5" />
+                                              <span>{isTogglingThis ? '...' : '暂停'}</span>
+                                            </>
+                                          ) : (
+                                            <>
+                                              <PlayCircle className="w-2.5 h-2.5" />
+                                              <span>{isTogglingThis ? '...' : '启用'}</span>
+                                            </>
+                                          )}
+                                        </button>
+                                      </div>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                                          itemIsUsdEquity
+                                            ? active
+                                              ? 'bg-indigo-400/25 text-indigo-100'
+                                              : 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                                            : itemAssetType === 'STOCK_PERP'
+                                            ? active
+                                              ? 'bg-teal-400/25 text-teal-100'
+                                              : 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
+                                            : active
+                                            ? 'bg-white/15 text-white/90'
+                                            : 'bg-slate-500/12 text-sub'
+                                        }`}
+                                      >
+                                        {itemIsUsdEquity ? '美股·USD' : itemAssetType === 'STOCK_PERP' ? '美股永续·USDT' : '加密·USDT'}
+                                      </span>
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
+                                          active
+                                            ? 'bg-white/15 text-white'
+                                            : TRADITIONAL_BROKER_IDS.has(item.exchange_id)
+                                            ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
+                                            : 'bg-slate-500/15 text-sub'
+                                        }`}
+                                      >
+                                        {EXCHANGE_SHORT_LABEL_MAP[item.exchange_id || 'okx'] || (item.exchange_id || 'OKX').toUpperCase()}
+                                      </span>
+                                      <span
+                                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${strategyBadgeClass(
+                                          st,
+                                          active
+                                        )}`}
+                                      >
+                                        {STRATEGY_LABEL_MAP[st] || st}
+                                      </span>
+                                    </div>
+                                    <div className={`text-[11px] leading-snug break-words ${active ? 'text-white/75' : 'text-dim'}`}>
+                                      {isGrid
+                                        ? `${st === 'MANUAL_DIR_GRID' ? '手动方向选择' : GRID_MODE_LABEL_MAP[item.grid_side_mode || 'LONG_SHORT']} · ${item.grid_levels ?? 3}层 · ${
+                                            itemIsUsdEquity ? `$${item.order_usdt} USD` : `${item.order_usdt}U`
+                                          }`
+                                        : `${DIRECTION_LABEL_MAP[item.direction]} · ${
+                                            itemIsUsdEquity ? `$${item.order_usdt} USD` : `${item.order_usdt}U`
+                                          } · ${item.leverage}x`}
+                                    </div>
+                                  </div>
+                                  <div className="hidden sm:flex flex-col items-end gap-1.5 shrink-0">
+                                    <div className="flex items-center gap-1">
+                                      <span
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                          hasOpenPosition
+                                            ? active
+                                              ? 'bg-amber-500 text-white'
+                                              : 'bg-amber-500/15 text-amber-600'
+                                            : active
+                                            ? 'bg-white/15 text-white/80'
+                                            : 'bg-slate-500/15 text-dim'
+                                        }`}
+                                      >
+                                        {hasOpenPosition && (
+                                          <span
+                                            className={`w-1.5 h-1.5 rounded-full ${
+                                              active ? 'bg-white' : 'bg-amber-500'
+                                            } animate-pulse`}
+                                          />
+                                        )}
+                                        {hasOpenPosition ? '持仓中' : '空仓'}
+                                      </span>
+                                      <span
+                                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                          item.is_running
+                                            ? active
+                                              ? 'bg-emerald-500 text-white'
+                                              : 'bg-emerald-500/15 text-emerald-600'
+                                            : active
+                                            ? 'bg-white/10 text-white/60'
+                                            : 'bg-slate-500/20 text-dim'
+                                        }`}
+                                      >
+                                        {item.is_running ? '运行中' : '已暂停'}
+                                      </span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={isTogglingThis}
+                                      onClick={onQuickToggleClick}
+                                      title={item.is_running ? '单独暂停该标的' : '单独启用该标的'}
+                                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold transition cursor-pointer disabled:opacity-50 ${
+                                        item.is_running
+                                          ? active
+                                            ? 'bg-amber-400/25 text-amber-200 hover:bg-amber-400/40'
+                                            : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 border border-amber-500/25'
+                                          : active
+                                          ? 'bg-emerald-500/30 text-emerald-200 hover:bg-emerald-500/45'
+                                          : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25 border border-emerald-500/25'
+                                      }`}
+                                    >
+                                      {item.is_running ? (
+                                        <>
+                                          <PauseCircle className="w-3 h-3" />
+                                          <span>{isTogglingThis ? '处理中' : '暂停'}</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <PlayCircle className="w-3 h-3" />
+                                          <span>{isTogglingThis ? '处理中' : '启用'}</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {showRowPauseConfirm && (
+                                  <div
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="pt-2 border-t border-white/15 flex flex-wrap items-center justify-between gap-1.5 text-[10px]"
+                                  >
+                                    <span className={active ? 'text-amber-200 font-semibold' : 'text-amber-700 dark:text-amber-300 font-semibold'}>
+                                      该标的当前有持仓：
+                                    </span>
+                                    <div className="flex flex-wrap items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={isTogglingThis}
+                                        onClick={() => handleToggleSymbolPause(item.symbol, false, false)}
+                                        className="px-2 py-0.5 rounded-md font-bold bg-amber-600 text-white hover:bg-amber-500 cursor-pointer"
+                                      >
+                                        仅暂停新开仓
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isTogglingThis}
+                                        onClick={() => handleToggleSymbolPause(item.symbol, false, true)}
+                                        className="px-2 py-0.5 rounded-md font-bold bg-rose-600 text-white hover:bg-rose-500 cursor-pointer"
+                                      >
+                                        暂停并平仓
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setSymbolPauseConfirmSym('')}
+                                        className="px-1.5 py-0.5 rounded-md bg-slate-500/25 text-current cursor-pointer"
+                                      >
+                                        取消
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* Quick-Add Recommended Contract Chips */}
                   <div className="shrink-0 pt-4 mt-4 border-t border-line">
@@ -6013,7 +6304,11 @@ export default function App() {
                             ))}
                           </optgroup>
                         </select>
-                        {isGridStrategyType(currentStrategy.strategy_type || 'LEAD_LAG') ? (
+                        {currentStrategy.strategy_type === 'MANUAL_DIR_GRID' ? (
+                          <span className="inline-flex items-center px-3 py-2 rounded-xl surface-subtle text-xs font-bold text-indigo-600 dark:text-indigo-300 border border-indigo-500/25">
+                            手动一键选多/选空
+                          </span>
+                        ) : isGridStrategyType(currentStrategy.strategy_type || 'LEAD_LAG') ? (
                           <select
                             value={currentStrategy.grid_side_mode || 'LONG_SHORT'}
                             onChange={(e) => updateCurrentStrategyField({ grid_side_mode: e.target.value })}
@@ -6067,19 +6362,47 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Auto-Disabled Risk Notice Banner */}
-                    {!savedCurrentStrategy.is_running && savedCurrentStrategy.auto_disabled_reason && (
-                      <div className="p-3.5 rounded-2xl border border-rose-500/30 bg-rose-500/10 text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
-                        <div className="flex items-start gap-2 text-rose-700 dark:text-rose-300">
-                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                          <div className="leading-relaxed">
-                            <span className="font-bold">风控自动熔断暂停原因：</span>
-                            <span>{savedCurrentStrategy.auto_disabled_reason}</span>
-                            <span className="text-sub ml-1">（如需重新启用，请勾选下方「启用该合约策略运行」并点击保存）</span>
+                    {/* Paused / Auto-Disabled Notice Banner (distinguishes Manual Pause vs Risk Auto-Disable) */}
+                    {!savedCurrentStrategy.is_running && savedCurrentStrategy.auto_disabled_reason && (() => {
+                      const isManualPause = String(savedCurrentStrategy.auto_disabled_reason || '').includes('手动暂停') ||
+                        String(savedCurrentStrategy.auto_disabled_reason || '').includes('一键暂停');
+                      return (
+                        <div
+                          className={`p-3.5 rounded-2xl border text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 ${
+                            isManualPause
+                              ? 'border-slate-400/35 bg-slate-500/10'
+                              : 'border-rose-500/30 bg-rose-500/10'
+                          }`}
+                        >
+                          <div
+                            className={`flex items-start gap-2 ${
+                              isManualPause ? 'text-sub' : 'text-rose-700 dark:text-rose-300'
+                            }`}
+                          >
+                            {isManualPause ? (
+                              <PauseCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                            ) : (
+                              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                            )}
+                            <div className="leading-relaxed">
+                              <span className="font-bold text-main">
+                                {isManualPause ? '当前合约已手动暂停：' : '风控自动熔断暂停原因：'}
+                              </span>
+                              <span>{savedCurrentStrategy.auto_disabled_reason}</span>
+                            </div>
                           </div>
+                          <button
+                            type="button"
+                            disabled={togglingSymbolKey === savedCurrentStrategy.symbol}
+                            onClick={() => handleToggleSymbolPause(savedCurrentStrategy.symbol, true, false)}
+                            className="px-3.5 py-1.5 rounded-full text-[11px] font-bold bg-emerald-600 hover:bg-emerald-500 text-white shrink-0 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <PlayCircle className="w-3.5 h-3.5" />
+                            <span>立即恢复启用</span>
+                          </button>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     {/* Unsaved Draft Isolation Notice Banner */}
                     {hasUnsavedStrategyChanges && (
@@ -6282,20 +6605,66 @@ export default function App() {
                       ];
                       return (
                       <>
-                        {/* Manual Directional Choice Dedicated Symbol Pool & One-Click Launch Console */}
+                        {/* Single-Symbol Manual Directional Action Bar (decoupled from OKX Top-100 Pool Console!) */}
                         {isManualDirGrid && (
-                          <ManualDirectionalPanel
-                            authFetch={authFetch}
-                            currentUser={currentUser}
-                            currentStrategy={currentStrategy}
-                            onSyncStrategiesAndSnapshot={(data) => {
-                              if (Array.isArray(data?.strategies)) setStrategies(data.strategies);
-                              if (data?.snapshot) setSnapshot(data.snapshot);
-                            }}
-                            showToast={showToast}
-                            onSelectSymbol={(sym) => requestSelectSymbol(sym)}
-                            onOpenAuth={openAuthModal}
-                          />
+                          <div className="p-4 rounded-2xl border border-indigo-500/30 bg-indigo-500/[0.05] space-y-3 text-xs">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="font-bold text-main flex items-center gap-1.5">
+                                  <Activity className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                                  <span>
+                                    单标的手动方向控制 · 仅作用于 {currentStrategy.symbol.replace(':USDT', '')}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-dim mt-1 leading-relaxed">
+                                  当前页面仅修改 <strong>{currentStrategy.symbol.replace(':USDT', '')}</strong> 这一单个标的的参数（需点击右上角「保存并生效」后才生效）。如需操作 <strong>OKX 前 100 标的池一键多币种同时开多/开空</strong> 且不改动本标的设置，请打开独立标的池工作台：
+                                </div>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                {savedCurrentStrategy.strategy_type === 'MANUAL_DIR_GRID' && !hasUnsavedStrategyChanges && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={quickManualLaunchingKey === `${currentStrategy.symbol}:LONG`}
+                                      onClick={() => handleQuickManualDirLaunch(currentStrategy.symbol, 'LONG')}
+                                      className="px-3.5 py-2 rounded-full text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                                    >
+                                      <ArrowUpRight className="w-3.5 h-3.5" />
+                                      <span>一键开多 (仅本标的)</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={quickManualLaunchingKey === `${currentStrategy.symbol}:SHORT`}
+                                      onClick={() => handleQuickManualDirLaunch(currentStrategy.symbol, 'SHORT')}
+                                      className="px-3.5 py-2 rounded-full text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                                    >
+                                      <ArrowDownRight className="w-3.5 h-3.5" />
+                                      <span>一键开空 (仅本标的)</span>
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (hasUnsavedStrategyChanges && savedCurrentStrategy.strategy_type !== 'MANUAL_DIR_GRID') {
+                                      handleDiscardStrategyDraft();
+                                    }
+                                    setShowManualDirConsole(true);
+                                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                                  }}
+                                  className="px-3.5 py-2 rounded-full text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Layers className="w-3.5 h-3.5" />
+                                  <span>打开多标的池独立工作台 (不改本标的)</span>
+                                </button>
+                              </div>
+                            </div>
+                            {hasUnsavedStrategyChanges && (
+                              <div className="text-[11px] text-amber-700 dark:text-amber-300 font-medium">
+                                提示：如您只是想使用 OKX 前 100 标的池批量开多/开空，直接点击右侧蓝色「打开多标的池独立工作台 (不改本标的)」即可，系统会自动还原 {currentStrategy.symbol.replace(':USDT', '')} 的原策略，不会修改它的任何配置。
+                              </div>
+                            )}
+                          </div>
                         )}
                         {/* Auto-Linkage Control Bar */}
                         <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-2xl surface-subtle text-xs">

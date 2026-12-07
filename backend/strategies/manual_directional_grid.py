@@ -169,6 +169,12 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
     def get_entry_log_tags(self, side: str) -> Tuple[str, str]:
         return ("方向选择建仓", "顺势买多" if side == "LONG" else "顺势卖空")
 
+    def _build_levels(self, cfg: SymbolStrategy, *args, **kwargs):
+        # Direction is explicitly chosen via manual 「一键开多」 / 「一键开空」, so ALWAYS build both Q and QS
+        # regardless of any legacy `grid_side_mode` (`LONG_ONLY` / `SHORT_ONLY`).
+        eff_cfg = cfg if cfg.grid_side_mode == "LONG_SHORT" else cfg.model_copy(update={"grid_side_mode": "LONG_SHORT"})
+        super()._build_levels(eff_cfg, *args, **kwargs)
+
     def get_exit_log_tag(self) -> str:
         return "多空选择平仓"
 
