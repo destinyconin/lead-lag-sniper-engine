@@ -407,12 +407,49 @@ class LongShortGridTracker:
         ask: float,
         mid: float,
         cfg: SymbolStrategy,
+        entry_mode: str = "BBO_LIMIT",
     ) -> Tuple[Optional[dict], str]:
         self._ensure_strategy(cfg, current_mid=mid)
         fn = getattr(self._strategy, "prepare_manual_launch", None)
         if not callable(fn):
             return None, f"策略 {cfg.strategy_type} 不支持手动一键方向开仓"
-        return fn(side=side, bid=bid, ask=ask, mid=mid, cfg=cfg)
+        return fn(side=side, bid=bid, ask=ask, mid=mid, cfg=cfg, entry_mode=entry_mode)
+
+    def mark_entry_pending_limit(
+        self,
+        slot_id: str,
+        side: str,
+        order_id: str,
+        cl_ord_id: str,
+        limit_price: float,
+        contracts: float,
+        ct_val: float,
+        order_usdt: float,
+        cfg: SymbolStrategy,
+    ):
+        fn = getattr(self._strategy, "mark_entry_pending_limit", None)
+        if callable(fn):
+            fn(
+                slot_id=slot_id,
+                side=side,
+                order_id=order_id,
+                cl_ord_id=cl_ord_id,
+                limit_price=limit_price,
+                contracts=contracts,
+                ct_val=ct_val,
+                order_usdt=order_usdt,
+                cfg=cfg,
+            )
+
+    def clear_pending_entry_limit(
+        self,
+        outcome: str = "MANUAL_STANDBY",
+        current_mid: float = 0.0,
+        cfg: Optional[SymbolStrategy] = None,
+    ):
+        fn = getattr(self._strategy, "clear_pending_entry_limit", None)
+        if callable(fn):
+            fn(outcome=outcome, current_mid=current_mid, cfg=cfg)
 
     def pause_to_standby(
         self,

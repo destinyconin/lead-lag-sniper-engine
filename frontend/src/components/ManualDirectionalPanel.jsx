@@ -87,6 +87,20 @@ function renderStatusPill(item) {
       </span>
     );
   }
+  if (st === 'PENDING_LONG') {
+    return (
+      <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35 animate-pulse">
+        挂买一{item.pending_entry_price > 0 ? `·${item.pending_entry_price}` : ''}
+      </span>
+    );
+  }
+  if (st === 'PENDING_SHORT') {
+    return (
+      <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/35 animate-pulse">
+        挂卖一{item.pending_entry_price > 0 ? `·${item.pending_entry_price}` : ''}
+      </span>
+    );
+  }
   if (st === 'LAUNCHING') {
     return (
       <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 animate-pulse">
@@ -170,7 +184,8 @@ export default function ManualDirectionalPanel({
   const [showAdvancedWeights, setShowAdvancedWeights] = useState(false);
   const [savingTemplate, setSavingTemplate] = useState(false);
 
-  // Smart default-ON execution switches
+  // Smart default-ON execution switches + BBO Limit vs IOC entry mode
+  const [entryMode, setEntryMode] = useState('BBO_LIMIT'); // 'BBO_LIMIT' (买一/卖一挂单) | 'IOC' (对手价吃单)
   const [takeoverPaused, setTakeoverPaused] = useState(true);
   const [autoSnapMin, setAutoSnapMin] = useState(true);
 
@@ -285,7 +300,10 @@ export default function ManualDirectionalPanel({
     return poolItems.filter((it) => {
       if (categoryTab === 'CRYPTO' && it.category !== 'CRYPTO') return false;
       if (categoryTab === 'US_STOCK' && it.category !== 'US_STOCK' && it.category !== 'COMMODITY') return false;
-      if (categoryTab === 'RUNNING' && !['RUNNING_LONG', 'RUNNING_SHORT', 'LAUNCHING'].includes(it.status))
+      if (
+        categoryTab === 'RUNNING' &&
+        !['RUNNING_LONG', 'RUNNING_SHORT', 'PENDING_LONG', 'PENDING_SHORT', 'LAUNCHING'].includes(it.status)
+      )
         return false;
       if (categoryTab === 'PAUSED_AFTER' && !['TP_STANDBY', 'SL_STANDBY', 'MANUAL_STANDBY'].includes(it.status))
         return false;
@@ -405,6 +423,7 @@ export default function ManualDirectionalPanel({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           side,
+          entry_mode: entryMode,
           symbols: targetSyms,
           template: templateDraft,
           sync_template: true,
@@ -443,6 +462,7 @@ export default function ManualDirectionalPanel({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           side: launchModal.side,
+          entry_mode: entryMode,
           symbols: launchModal.symbols,
           template: templateDraft,
           sync_template: true,
@@ -559,7 +579,14 @@ export default function ManualDirectionalPanel({
     let count = 0;
     let notional = 0;
     for (const it of candidates) {
-      if (it.status === 'CONFLICT_OTHER' || it.status === 'RUNNING_LONG' || it.status === 'RUNNING_SHORT') continue;
+      if (
+        it.status === 'CONFLICT_OTHER' ||
+        it.status === 'RUNNING_LONG' ||
+        it.status === 'RUNNING_SHORT' ||
+        it.status === 'PENDING_LONG' ||
+        it.status === 'PENDING_SHORT'
+      )
+        continue;
       if (it.status === 'PAUSED_OTHER' && !takeoverPaused) continue;
       let eff = ordU * baseRatio;
       if (it.min_notional_usdt > 0 && eff < it.min_notional_usdt * 1.01) {
@@ -576,8 +603,12 @@ export default function ManualDirectionalPanel({
     };
   }, [poolItems, selectedSymbols, templateDraft.order_usdt, templateDraft.leverage, tplLPcts, takeoverPaused, autoSnapMin]);
 
+  const pendingLimitCount = Number(summary.pending_limit || 0);
   const runningTotal =
-    Number(summary.running_long || 0) + Number(summary.running_short || 0) + Number(summary.launching || 0);
+    Number(summary.running_long || 0) +
+    Number(summary.running_short || 0) +
+    pendingLimitCount +
+    Number(summary.launching || 0);
   const selectedCount = selectedSymbols.size;
   const availUsdt = Number(budget.usdt_avail_usdt || 0);
   const needsKillClear = Boolean(budget.kill_switch_active);
@@ -620,6 +651,11 @@ export default function ManualDirectionalPanel({
             <span className="text-line">|</span>
             <span className="text-emerald-600 dark:text-emerald-400 font-bold">{summary.running_long ?? 0} 多</span>
             <span className="text-rose-500 font-bold">{summary.running_short ?? 0} 空</span>
+            {pendingLimitCount > 0 && (
+              <span className="text-indigo-600 dark:text-indigo-300 font-bold animate-pulse">
+                {pendingLimitCount} 挂单
+              </span>
+            )}
             <span className="text-line">|</span>
             <span className="text-dim">
               剩余敞口 <strong className="text-main">{Number(budget.remaining_exposure_usdt || 0).toFixed(0)}U</strong>
@@ -657,7 +693,7 @@ export default function ManualDirectionalPanel({
                 className="btn-soft-pill px-3.5 py-2 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1"
               >
                 <PauseCircle className="w-3.5 h-3.5" />
-                <span>一键平仓回待命 ({runningTotal})</span>
+                <span>一键平仓/撤单回待命 ({runningTotal})</span>
               </button>
             ) : (
               <div className="flex items-center gap-1.5">
@@ -735,6 +771,8 @@ export default function ManualDirectionalPanel({
                 className={`px-2 py-0.5 rounded-lg text-[11px] font-mono ${
                   r.status === 'FILLED'
                     ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : r.status === 'PENDING_LIMIT'
+                    ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
                     : r.status === 'FAILED'
                     ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
                     : 'surface-subtle text-sub'
@@ -945,6 +983,7 @@ export default function ManualDirectionalPanel({
                 const checked = selectedSymbols.has(item.symbol);
                 const cm = CATEGORY_META[item.category] || CATEGORY_META.CRYPTO;
                 const isRunning = item.status === 'RUNNING_LONG' || item.status === 'RUNNING_SHORT';
+                const isPendingLimit = item.status === 'PENDING_LONG' || item.status === 'PENDING_SHORT';
                 return (
                   <div
                     key={item.symbol}
@@ -1011,15 +1050,15 @@ export default function ManualDirectionalPanel({
                           </button>
                         </>
                       )}
-                      {isRunning && (
+                      {(isRunning || isPendingLimit) && (
                         <button
                           type="button"
                           disabled={closingBatch}
                           onClick={() => handleCloseManualDir([item.symbol])}
                           className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/30 cursor-pointer"
-                          title={`平仓 ${item.base} 回待命`}
+                          title={isPendingLimit ? `撤销 ${item.base} 挂单回待命` : `平仓 ${item.base} 回待命`}
                         >
-                          平
+                          {isPendingLimit ? '撤单' : '平'}
                         </button>
                       )}
                       {item.in_pool && (
@@ -1352,6 +1391,41 @@ export default function ManualDirectionalPanel({
             </div>
           </div>
 
+          {/* Entry Execution Mode Selector: BBO Limit (买一/卖一立即挂单) vs IOC Taker */}
+          <div className="space-y-1.5 pt-0.5">
+            <div className="text-[10px] text-dim font-semibold">首单建仓方式（点击即刻发单，绝不等待网格巡航）</div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setEntryMode('BBO_LIMIT')}
+                className={`px-2.5 py-2 rounded-xl text-[11px] font-bold border transition text-left cursor-pointer ${
+                  entryMode === 'BBO_LIMIT'
+                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                    : 'surface-subtle border-line text-sub hover:text-main'
+                }`}
+              >
+                <div>买一 / 卖一价挂单</div>
+                <div className={`text-[9px] font-normal mt-0.5 ${entryMode === 'BBO_LIMIT' ? 'opacity-85' : 'text-dim'}`}>
+                  开多挂买一·开空挂卖一(Maker省费)
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setEntryMode('IOC')}
+                className={`px-2.5 py-2 rounded-xl text-[11px] font-bold border transition text-left cursor-pointer ${
+                  entryMode === 'IOC'
+                    ? 'bg-slate-800 dark:bg-amber-500 text-white dark:text-[#12100d] border-transparent shadow-sm'
+                    : 'surface-subtle border-line text-sub hover:text-main'
+                }`}
+              >
+                <div>对手价即时吃单 (IOC)</div>
+                <div className={`text-[9px] font-normal mt-0.5 ${entryMode === 'IOC' ? 'opacity-85' : 'text-dim'}`}>
+                  按卖一/买一加滑点立刻吃单成交
+                </div>
+              </button>
+            </div>
+          </div>
+
           {/* Primary One-Click LONG & SHORT Launch Buttons */}
           <div className="grid grid-cols-2 gap-2.5 pt-1">
             <button
@@ -1361,7 +1435,7 @@ export default function ManualDirectionalPanel({
               className="py-3 rounded-xl text-xs sm:text-sm font-bold bg-emerald-600 hover:bg-emerald-500 text-white shadow-md transition flex items-center justify-center gap-1.5 disabled:opacity-45 cursor-pointer"
             >
               <ArrowUpRight className="w-4 h-4" strokeWidth={2.4} />
-              <span>一键开多 ({liveEst.count})</span>
+              <span>{entryMode === 'BBO_LIMIT' ? '买一价一键开多' : '一键开多'} ({liveEst.count})</span>
             </button>
             <button
               type="button"
@@ -1370,7 +1444,7 @@ export default function ManualDirectionalPanel({
               className="py-3 rounded-xl text-xs sm:text-sm font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-md transition flex items-center justify-center gap-1.5 disabled:opacity-45 cursor-pointer"
             >
               <ArrowDownRight className="w-4 h-4" strokeWidth={2.4} />
-              <span>一键开空 ({liveEst.count})</span>
+              <span>{entryMode === 'BBO_LIMIT' ? '卖一价一键开空' : '一键开空'} ({liveEst.count})</span>
             </button>
           </div>
         </div>
@@ -1391,7 +1465,15 @@ export default function ManualDirectionalPanel({
                 ) : (
                   <ArrowDownRight className="w-4 h-4 text-rose-600" strokeWidth={2.4} />
                 )}
-                <span>确认一键{launchModal.side === 'LONG' ? '开多' : '开空'}建仓</span>
+                <span>
+                  确认{entryMode === 'BBO_LIMIT'
+                    ? launchModal.side === 'LONG'
+                      ? '立即挂买一价开多'
+                      : '立即挂卖一价开空'
+                    : launchModal.side === 'LONG'
+                    ? '一键开多建仓'
+                    : '一键开空建仓'}
+                </span>
               </div>
               <button
                 type="button"

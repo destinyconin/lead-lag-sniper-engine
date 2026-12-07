@@ -4246,6 +4246,381 @@ class ExecutionAdapter:
             raw_msg=f"实盘下单拦截：执行交易所 {ex_id} 暂未对接真实实盘下单接口（当前仅支持 OKX 实盘）",
         )
 
+    async def place_entry_bbo_limit(
+        self,
+        cfg: SymbolStrategy,
+        side: str,
+        qty: float,
+        limit_price: float,
+        exchange_cfg: dict,
+    ) -> OrderResult:
+        """
+        Immediately places a real passive BBO Limit entry order at Best Bid (LONG / 买一价)
+        or Best Ask (SHORT / 卖一价) without waiting for grid patrol triggers.
+        - LIVE (OKX): submits `ordType='limit'` at quantized bid1/ask1. If matched right away,
+          returns `status='FILLED'`; if resting live on the orderbook, keeps it live and returns
+          `status='PENDING_LIMIT'` so Private WS & periodic polling activate the grid on fill.
+        - SHADOW: simulates clean Maker execution at exact bid1 (LONG) / ask1 (SHORT).
+        """
+        await self.rate_limiter.acquire(1.0)
+        t0 = mono_ms()
+        risk = self._get_risk_cfg()
+        order_id = f"bbo-{uuid.uuid4().hex[:10]}"
+        px_label = "买一价" if side == "LONG" else "卖一价"
+
+        if risk.trading_mode == "SHADOW":
+            rtt_ms = self.sample_network_latency_ms()
+            await asyncio.sleep(min(0.05, rtt_ms / 1000.0))
+            if self._forced_miss_next.pop(cfg.symbol, False):
+                return OrderResult(
+                    order_id=order_id,
+                    status="MISSED",
+                    filled_qty=0.0,
+                    avg_price=0.0,
+                    latency_ms=round(mono_ms() - t0, 2),
+                    is_maker=True,
+                    raw_msg="模拟买一/卖一限价挂单被拦截",
+                )
+            m_state = self._get_math_state(cfg.symbol)
+            f_book = m_state.latest_follower if m_state else None
+            bbo_px = (
+                (f_book.bid if side == "LONG" else f_book.ask)
+                if (f_book and f_book.bid > 0 and f_book.ask > 0)
+                else float(limit_price or 0.0)
+            )
+            if bbo_px <= 0:
+                return OrderResult(order_id, "MISSED", 0.0, 0.0, round(mono_ms() - t0, 2), True, "无实时盘口报价")
+            fill_px = float(limit_price or bbo_px) if limit_price > 0 else bbo_px
+            eff_qty = float(cfg.order_usdt) / max(1e-12, fill_px)
+            maker_fee_rate = float(exchange_cfg.get("maker_fee", 0.0002))
+            return OrderResult(
+                order_id=order_id,
+                status="FILLED",
+                filled_qty=eff_qty,
+                avg_price=fill_px,
+                latency_ms=round(mono_ms() - t0, 2),
+                is_maker=True,
+                raw_msg=f"模拟{px_label}限价成交 @ {fill_px:.{cfg.price_precision}f} (Maker)",
+                fee_usdt=round(eff_qty * fill_px * maker_fee_rate, 6),
+                fee_ccy="USDT",
+            )
+
+        # LIVE mode
+        ex_id = (exchange_cfg.get("exchange_id") or "okx").lower()
+        target_ex = (getattr(cfg, "exchange_id", None) or ex_id or "okx").lower()
+        if target_ex != "okx" or is_usd_equity_symbol(cfg.symbol, target_ex):
+            native_sym = to_broker_native_symbol(cfg.symbol, target_ex)
+            return OrderResult(
+                order_id=order_id,
+                status="MISSED",
+                filled_qty=0.0,
+                avg_price=0.0,
+                latency_ms=round(mono_ms() - t0, 2),
+                is_maker=True,
+                raw_msg=f"实盘通道隔离拦截：{cfg.symbol} 绑定至 {target_ex.upper()} ({native_sym})，暂未对接真实实盘下单接口",
+            )
+
+        creds = self._extract_okx_creds(exchange_cfg) if ex_id == "okx" else None
+        if ex_id != "okx" or not creds:
+            return OrderResult(
+                order_id=order_id,
+                status="MISSED",
+                filled_qty=0.0,
+                avg_price=0.0,
+                latency_ms=round(mono_ms() - t0, 2),
+                is_maker=True,
+                raw_msg="OKX API 密钥/Passphrase 未配置完整，无法实盘挂单开仓",
+            )
+
+        api_key = creds[0]
+        inst_id = to_okx_inst_id(cfg.symbol)
+        spec = resolve_okx_spec(cfg.symbol)
+        eff_order_usdt = float(cfg.order_usdt)
+
+        avail_known = self.is_usdt_avail_known(api_key)
+        usdt_avail = self.get_usdt_avail(api_key)
+        acct_eq = (
+            usdt_avail
+            if (avail_known or usdt_avail > 0)
+            else float(exchange_cfg.get("account_equity_usdt") or 0.0)
+        )
+        sz_str, contracts, _, ct_val, size_err = self._calc_okx_entry_sz(
+            cfg.symbol, limit_price, eff_order_usdt, acct_eq, cfg.leverage, avail_known=avail_known
+        )
+        avail_age_ms = mono_ms() - self.get_usdt_avail_ts(api_key)
+        clamped_by_margin = (
+            not size_err
+            and (avail_known or usdt_avail > 0)
+            and contracts > 0
+            and (contracts * ct_val * limit_price) < eff_order_usdt * 0.75
+        )
+        if ((size_err and "账户可用保证金" in size_err) or clamped_by_margin) and avail_age_ms >= 5000.0:
+            bal_ref = await self.refresh_okx_account_balance(exchange_cfg)
+            if bal_ref.get("ok"):
+                avail_known = self.is_usdt_avail_known(api_key)
+                usdt_avail = self.get_usdt_avail(api_key)
+                acct_eq = (
+                    usdt_avail
+                    if (avail_known or usdt_avail > 0)
+                    else float(exchange_cfg.get("account_equity_usdt") or 0.0)
+                )
+                sz_str, contracts, _, ct_val, size_err = self._calc_okx_entry_sz(
+                    cfg.symbol, limit_price, eff_order_usdt, acct_eq, cfg.leverage, avail_known=avail_known
+                )
+        if size_err:
+            return OrderResult(
+                order_id=order_id,
+                status="MISSED",
+                filled_qty=0.0,
+                avg_price=0.0,
+                latency_ms=round(mono_ms() - t0, 2),
+                is_maker=True,
+                raw_msg=f"OKX 实盘下单元数据校验拦截: {size_err}",
+            )
+
+        # Quantize strictly on the passive BBO side: down for LONG bid1, up for SHORT ask1
+        px_round = "down" if side == "LONG" else "up"
+        px_str, q_px = quantize_decimal_step(limit_price, str(spec["tickSz_str"]), rounding=px_round)
+        proxy = get_system_proxy()
+        cl_ord_id = f"bl{uuid.uuid4().hex[:24]}"
+        order_submitted = False
+        okx_ord_id = ""
+        try:
+            async with self._borrow_http_client(proxy, timeout=4.0) as client:
+                meta = await self.ensure_okx_account_meta(client, creds)
+                if not meta.get("_verified", True):
+                    return OrderResult(
+                        order_id=order_id,
+                        status="MISSED",
+                        filled_qty=0.0,
+                        avg_price=0.0,
+                        latency_ms=round(mono_ms() - t0, 2),
+                        is_maker=True,
+                        raw_msg="OKX 账户持仓模式未确认(/account/config 失败)，已拦截本次实盘挂单防模式冲突",
+                    )
+                if meta.get("acctLv") == "1":
+                    return OrderResult(
+                        order_id=order_id,
+                        status="MISSED",
+                        filled_qty=0.0,
+                        avg_price=0.0,
+                        latency_ms=round(mono_ms() - t0, 2),
+                        is_maker=True,
+                        raw_msg="OKX 当前为「简单交易模式(acctLv=1)」(51010)，禁止交易永续合约，请在 OKX 切换为单币种/跨币种保证金模式",
+                    )
+                pos_mode = meta.get("posMode", "net_mode")
+                lev_ok, lev_err = await self.ensure_leverage(
+                    client, creds, inst_id, cfg.leverage, pos_mode, mgn_mode="cross", side=side
+                )
+                if not lev_ok:
+                    return OrderResult(
+                        order_id=order_id,
+                        status="MISSED",
+                        filled_qty=0.0,
+                        avg_price=0.0,
+                        latency_ms=round(mono_ms() - t0, 2),
+                        is_maker=True,
+                        raw_msg=f"实盘开仓拦截：{lev_err}",
+                    )
+                payload = {
+                    "instId": inst_id,
+                    "tdMode": "cross",
+                    "side": "buy" if side == "LONG" else "sell",
+                    "ordType": "limit",
+                    "px": px_str,
+                    "sz": sz_str,
+                    "clOrdId": cl_ord_id,
+                    **self._okx_entry_mode_fields(side, pos_mode),
+                }
+                order_submitted = True
+                res_json = await self._okx_request(client, creds, "POST", "/api/v5/trade/order", payload)
+                code = str(res_json.get("code", ""))
+                data_arr = res_json.get("data", [])
+                if code in _AMBIGUOUS_OKX_CODES:
+                    return OrderResult(
+                        order_id=order_id,
+                        status="UNCERTAIN",
+                        filled_qty=0.0,
+                        avg_price=q_px,
+                        latency_ms=round(mono_ms() - t0, 2),
+                        is_maker=True,
+                        raw_msg=f"OKX 限价报单返回未决错误 ({code}): {OKX_ERROR_MAP.get(code, res_json.get('msg', ''))}，需立即对账",
+                        contracts=contracts,
+                        ct_val=ct_val,
+                        cl_ord_id=cl_ord_id,
+                    )
+                if code != "0" or not data_arr or str(data_arr[0].get("sCode", "0")) != "0":
+                    s_code = str(data_arr[0].get("sCode", code)) if data_arr else code
+                    s_msg = (
+                        data_arr[0].get("sMsg", res_json.get("msg", "拒单"))
+                        if data_arr
+                        else res_json.get("msg", "拒单")
+                    )
+                    cn_err = OKX_ERROR_MAP.get(s_code, s_msg)
+                    if s_code == "51008":
+                        await self.refresh_okx_account_balance(exchange_cfg, client=client)
+                    return OrderResult(
+                        order_id=order_id,
+                        status="MISSED",
+                        filled_qty=0.0,
+                        avg_price=0.0,
+                        latency_ms=round(mono_ms() - t0, 2),
+                        is_maker=True,
+                        raw_msg=f"OKX {px_label}挂单被拒 ({s_code}): {cn_err}",
+                        cl_ord_id=cl_ord_id,
+                    )
+
+                okx_ord_id = str(data_arr[0].get("ordId", order_id))
+                await asyncio.sleep(0.06)
+                q_json = await self._okx_request(
+                    client, creds, "GET", f"/api/v5/trade/order?instId={inst_id}&ordId={okx_ord_id}"
+                )
+                q_data = q_json.get("data", []) if str(q_json.get("code", "")) == "0" else []
+                if q_data:
+                    row = q_data[0]
+                    state = str(row.get("state") or "")
+                    acc_contracts = float(row.get("accFillSz") or 0.0)
+                    filled_base_qty = acc_contracts * ct_val
+                    avg_px = float(row.get("avgPx") or q_px) if acc_contracts > 0 else q_px
+                    fee_u, fee_c = self._parse_okx_fee_usdt(row)
+                    if state == "filled" or (contracts > 0 and acc_contracts >= contracts - 1e-9):
+                        return OrderResult(
+                            order_id=okx_ord_id,
+                            status="FILLED",
+                            filled_qty=filled_base_qty,
+                            avg_price=avg_px,
+                            latency_ms=round(mono_ms() - t0, 2),
+                            is_maker=True,
+                            raw_msg=f"OKX {px_label}挂单立即成交 ({acc_contracts} 张 @ {avg_px}, ordId={okx_ord_id})",
+                            contracts=acc_contracts,
+                            ct_val=ct_val,
+                            cl_ord_id=cl_ord_id,
+                            fee_usdt=fee_u,
+                            fee_ccy=fee_c,
+                        )
+                    if state in ("live", "partially_filled"):
+                        return OrderResult(
+                            order_id=okx_ord_id,
+                            status="PENDING_LIMIT",
+                            filled_qty=filled_base_qty,
+                            avg_price=q_px,
+                            latency_ms=round(mono_ms() - t0, 2),
+                            is_maker=True,
+                            raw_msg=f"已挂{px_label} {px_str} 排队成交 (ordId={okx_ord_id})",
+                            contracts=contracts,
+                            ct_val=ct_val,
+                            cl_ord_id=cl_ord_id,
+                            fee_usdt=fee_u,
+                            fee_ccy=fee_c,
+                        )
+                    if acc_contracts > 0:
+                        return OrderResult(
+                            order_id=okx_ord_id,
+                            status="PARTIAL",
+                            filled_qty=filled_base_qty,
+                            avg_price=avg_px,
+                            latency_ms=round(mono_ms() - t0, 2),
+                            is_maker=True,
+                            raw_msg=f"OKX {px_label}挂单部分成交 ({acc_contracts} 张 @ {avg_px})",
+                            contracts=acc_contracts,
+                            ct_val=ct_val,
+                            cl_ord_id=cl_ord_id,
+                            fee_usdt=fee_u,
+                            fee_ccy=fee_c,
+                        )
+                    return OrderResult(
+                        order_id=okx_ord_id,
+                        status="MISSED",
+                        filled_qty=0.0,
+                        avg_price=0.0,
+                        latency_ms=round(mono_ms() - t0, 2),
+                        is_maker=True,
+                        raw_msg=f"OKX {px_label}挂单已撤单 (state={state})",
+                        cl_ord_id=cl_ord_id,
+                    )
+
+                # Order accepted by OKX (`sCode=='0'`), treat as resting PENDING_LIMIT and track via WS/poller
+                return OrderResult(
+                    order_id=okx_ord_id,
+                    status="PENDING_LIMIT",
+                    filled_qty=0.0,
+                    avg_price=q_px,
+                    latency_ms=round(mono_ms() - t0, 2),
+                    is_maker=True,
+                    raw_msg=f"已挂{px_label} {px_str} 排队成交 (ordId={okx_ord_id})",
+                    contracts=contracts,
+                    ct_val=ct_val,
+                    cl_ord_id=cl_ord_id,
+                )
+        except Exception as e:
+            if order_submitted:
+                return OrderResult(
+                    order_id=okx_ord_id or order_id,
+                    status="UNCERTAIN",
+                    filled_qty=0.0,
+                    avg_price=q_px,
+                    latency_ms=round(mono_ms() - t0, 2),
+                    is_maker=True,
+                    raw_msg=f"OKX {px_label}挂单已发出但网络异常 ({type(e).__name__})，待对账确认",
+                    contracts=contracts,
+                    ct_val=ct_val,
+                    cl_ord_id=cl_ord_id,
+                )
+            return OrderResult(
+                order_id=order_id,
+                status="MISSED",
+                filled_qty=0.0,
+                avg_price=0.0,
+                latency_ms=round(mono_ms() - t0, 2),
+                is_maker=True,
+                raw_msg=f"OKX {px_label}挂单前网络异常 ({type(e).__name__})",
+            )
+
+    async def cancel_entry_limit_order(
+        self,
+        symbol: str,
+        ord_id: str,
+        exchange_cfg: Optional[dict] = None,
+    ) -> Dict[str, Any]:
+        """
+        Cancels a live OKX BBO entry limit order and queries its exact final status so any
+        last-millisecond fill is detected and never orphaned.
+        """
+        risk = self._get_risk_cfg()
+        if risk.trading_mode == "SHADOW" or not ord_id:
+            return {"ok": True, "canceled": True, "acc_fill_ct": 0.0, "avg_px": 0.0, "fee_usdt": 0.0, "state": "canceled"}
+        creds = self._extract_okx_creds(exchange_cfg)
+        if not creds:
+            return {"ok": False, "canceled": False, "acc_fill_ct": 0.0, "avg_px": 0.0, "fee_usdt": 0.0, "state": "unknown"}
+        inst_id = to_okx_inst_id(symbol)
+        proxy = get_system_proxy()
+        try:
+            async with self._borrow_http_client(proxy, timeout=4.0) as client:
+                await self.ensure_okx_account_meta(client, creds)
+                await self._okx_request(
+                    client,
+                    creds,
+                    "POST",
+                    "/api/v5/trade/cancel-order",
+                    {"instId": inst_id, "ordId": str(ord_id)},
+                )
+        except Exception:
+            pass
+        st = await self.query_order_final_status(symbol, ord_id, exchange_cfg)
+        if st.get("ok"):
+            state_s = str(st.get("state") or "")
+            acc_ct = float(st.get("acc_fill_ct") or 0.0)
+            return {
+                "ok": state_s in ("canceled", "mmp_canceled", "filled"),
+                "canceled": state_s in ("canceled", "mmp_canceled"),
+                "filled": state_s == "filled" or acc_ct > 0,
+                "acc_fill_ct": acc_ct,
+                "avg_px": float(st.get("avg_px") or 0.0),
+                "fee_usdt": float(st.get("fee_usdt") or 0.0),
+                "state": state_s,
+            }
+        return {"ok": False, "canceled": False, "filled": False, "acc_fill_ct": 0.0, "avg_px": 0.0, "fee_usdt": 0.0, "state": "unknown"}
+
     async def preflight_check_symbols(
         self,
         exchange_cfg: Optional[dict],

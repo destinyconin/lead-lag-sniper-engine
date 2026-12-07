@@ -9031,12 +9031,15 @@ def test_manual_directional_grid_full_lifecycle_pool_launch_pause_and_migration(
         en, ex = trk.evaluate_tick(px - 0.05, px + 0.05, px, cfg, is_net_mode=True, round_trip_fee=0.0007)
         assert en == [] and ex == []
 
-    # Manual click LONG at 101.00 -> anchors center_price = 101.00 / 1.01 = 100.00 and returns Q immediately
+    # Manual click LONG (BBO_LIMIT default) -> submits exact bid1 (100.98) immediately, then fill at 101.00 re-anchors center=100.00!
     en_q, err_q = trk.prepare_manual_launch("LONG", bid=100.98, ask=101.00, mid=100.99, cfg=cfg)
     assert err_q == "" and en_q is not None and en_q["slot_id"] == "Q" and en_q["side"] == "LONG"
-    assert trk.center_price == 100.00
+    assert en_q["entry_mode"] == "BBO_LIMIT"
+    assert abs(en_q["reservation_price"] - 100.98) < 1e-6
+    assert abs(trk.center_price - 99.98) < 1e-6
     assert trk.get_snapshot()["cycle_phase"] == "LAUNCHING"
     trk.mark_entry_filled("Q", 101.00, 0.20, 2.0, 0.1, cfg, round_trip_fee=0.0007)
+    assert trk.center_price == 100.00
     assert trk.locked_mode == "LONG"
     assert trk.get_snapshot()["cycle_phase"] == "ACTIVE"
 
@@ -9483,7 +9486,7 @@ def test_okx_multi_currency_margin_parsing_and_launch_error_surfacing():
             specific_err = "OKX 实盘报单未成 (51008): 账户保证金不足"
             with patch.object(
                 eng.executor,
-                "place_entry_ioc",
+                "place_entry_bbo_limit",
                 new=AsyncMock(
                     return_value=OrderResult(
                         order_id="miss-1",
@@ -9491,7 +9494,7 @@ def test_okx_multi_currency_margin_parsing_and_launch_error_surfacing():
                         filled_qty=0.0,
                         avg_price=0.0,
                         latency_ms=12.0,
-                        is_maker=False,
+                        is_maker=True,
                         raw_msg=specific_err,
                     )
                 ),
@@ -9499,6 +9502,7 @@ def test_okx_multi_currency_margin_parsing_and_launch_error_surfacing():
                 res = await eng.launch_manual_directional(
                     ManualDirLaunchRequest(
                         side="LONG",
+                        entry_mode="BBO_LIMIT",
                         symbols=["SOL/USDT:USDT", "ETH/USDT:USDT"],
                         sync_template=False,
                         dry_run=False,
@@ -9588,6 +9592,153 @@ def test_scoped_batch_update_by_symbols_leverage_and_lead_lag():
             await eng.executor.aclose()
 
     asyncio.run(_run())
+
+
+def test_manual_dir_bbo_limit_entry_lifecycle_and_private_ws_fill():
+    """
+    Verifies immediate BBO Limit entry (买一价开多 / 卖一价开空) lifecycle:
+    1) LONG submits exact bid1 (买一价) and SHORT submits exact ask1 (卖一价) immediately without waiting for grid patrol.
+    2) Resting LIVE limit order enters `ENTRY_PENDING` (`PENDING_LONG`/`PENDING_SHORT`), never shows `GRID_WATCH`,
+       survives `evaluate_tick` and `export_state`/`restore_state`.
+    3) Private WS `filled` event activates grid cycle immediately, re-anchors levels to exact fill price, and places protective SL.
+    4) `close_manual_directional` cancels resting `PENDING_SHORT` order cleanly back to `STANDBY`.
+    """
+    from backend.sniper_engine import BidirectionalSniperEngine
+    from backend.executor import OrderResult
+    from backend.models import ManualDirLaunchRequest, ManualDirCloseRequest
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = AsyncDatabaseManager(db_path=os.path.join(tmpdir, "bbo_limit.db"))
+            adb.init_sync()
+            adb.ensure_user_workspace_sync(705)
+            eng = BidirectionalSniperEngine(adb, user_id=705)
+            eng.risk_config = GlobalRiskConfig(trading_mode="LIVE", feed_source="REAL_WS", max_exposure_usdt=2000.0)
+            eng.trading_active_by_mode["LIVE"] = True
+            eng.exchanges["okx"] = {
+                "exchange_id": "okx",
+                "role": "follower",
+                "is_active": True,
+                "api_key": "k_bbo",
+                "_decrypted_secret": "s_bbo",
+                "_decrypted_passphrase": "p_bbo",
+                "auth_status": "VERIFIED",
+                "taker_fee": 0.0005,
+                "maker_fee": 0.0002,
+            }
+            eng.manual_dir_pool = ["SOL/USDT:USDT", "ETH/USDT:USDT"]
+            for sym, bid, ask in (("SOL/USDT:USDT", 84.50, 84.55), ("ETH/USDT:USDT", 2100.0, 2100.5)):
+                eng.add_or_update_symbol(
+                    SymbolStrategy(symbol=sym, strategy_type="MANUAL_DIR_GRID", is_running=True, order_usdt=20.0, leverage=5, price_precision=2)
+                )
+                eng.math_states[sym].on_follower_tick(bid, ask, 50.0, 50.0)
+                eng.gateway.real_follower_bbo[sym] = (bid, ask, 50.0, 50.0)
+
+            # Standby telemetry MUST report MANUAL_STANDBY (NEVER GRID_WATCH!)
+            snap0 = eng.build_dashboard_snapshot()
+            assert snap0["telemetry"]["SOL/USDT:USDT"]["state"] == "MANUAL_STANDBY"
+
+            captured_calls = []
+
+            async def mock_place_bbo(cfg, side, qty, limit_price, exchange_cfg):
+                captured_calls.append((cfg.symbol, side, limit_price))
+                oid = f"okx-bbo-{cfg.symbol.split('/')[0].lower()}"
+                return OrderResult(
+                    order_id=oid,
+                    status="PENDING_LIMIT",
+                    filled_qty=0.0,
+                    avg_price=limit_price,
+                    latency_ms=15.0,
+                    is_maker=True,
+                    contracts=2.0,
+                    ct_val=0.1,
+                    cl_ord_id=f"cl-{oid}",
+                    raw_msg=f"已挂限价 {limit_price}",
+                )
+
+            with (
+                patch.object(eng, "is_owner_vip_valid_realtime", return_value=True),
+                patch.object(eng.executor, "place_entry_bbo_limit", side_effect=mock_place_bbo),
+                patch.object(eng.executor, "sync_symbol_leverage", new=AsyncMock(return_value=True)),
+                patch.object(eng.executor, "refresh_okx_account_balance", new=AsyncMock(return_value={"ok": True, "usdt_avail_usdt": 200.0})),
+            ):
+                eng.executor._store_okx_usdt_avail("k_bbo", 200.0, known=True)
+                # 1) One-click LONG on SOL -> MUST submit exact bid1 (84.50, 买一价)!
+                r_long = await eng.launch_manual_directional(
+                    ManualDirLaunchRequest(side="LONG", entry_mode="BBO_LIMIT", symbols=["SOL/USDT:USDT"], sync_template=False, dry_run=False)
+                )
+                assert r_long["ok"] is True
+                assert r_long["pending_limit_count"] == 1
+                assert captured_calls[-1] == ("SOL/USDT:USDT", "LONG", 84.50)
+
+                # 2) One-click SHORT on ETH -> MUST submit exact ask1 (2100.5, 卖一价)!
+                r_short = await eng.launch_manual_directional(
+                    ManualDirLaunchRequest(side="SHORT", entry_mode="BBO_LIMIT", symbols=["ETH/USDT:USDT"], sync_template=False, dry_run=False)
+                )
+                assert r_short["ok"] is True
+                assert r_short["pending_limit_count"] == 1
+                assert captured_calls[-1] == ("ETH/USDT:USDT", "SHORT", 2100.5)
+
+            sol_trk = eng.grid_trackers["SOL/USDT:USDT"]
+            eth_trk = eng.grid_trackers["ETH/USDT:USDT"]
+            assert sol_trk.strategy.cycle_phase == "ENTRY_PENDING"
+            assert eth_trk.strategy.cycle_phase == "ENTRY_PENDING"
+
+            # Telemetry shows ENTRY_PENDING (never GRID_WATCH), pool shows PENDING_LONG / PENDING_SHORT
+            snap1 = eng.build_dashboard_snapshot()
+            assert snap1["telemetry"]["SOL/USDT:USDT"]["state"] == "ENTRY_PENDING"
+            pool1 = eng.get_manual_dir_pool_status()
+            pool_map = {it["symbol"]: it for it in pool1["pool"]}
+            assert pool_map["SOL/USDT:USDT"]["status"] == "PENDING_LONG"
+            assert abs(pool_map["SOL/USDT:USDT"]["pending_entry_price"] - 84.50) < 1e-6
+            assert pool_map["ETH/USDT:USDT"]["status"] == "PENDING_SHORT"
+            assert pool1["summary"]["pending_limit"] == 2
+
+            # evaluate_tick must hold ENTRY_PENDING cleanly with zero duplicate entries
+            en_t, ex_t = sol_trk.evaluate_tick(84.60, 84.65, 84.625, eng.strategies["SOL/USDT:USDT"], is_net_mode=False)
+            assert en_t == [] and ex_t == []
+            assert sol_trk.strategy.cycle_phase == "ENTRY_PENDING"
+
+            # export_state / restore_state round-trip preserves pending_entry_order
+            exported = sol_trk.export_state()
+            assert exported["cycle_phase"] == "ENTRY_PENDING"
+            assert exported["pending_entry_order"]["order_id"] == "okx-bbo-sol"
+
+            # 3) Private WS delivers filled event for SOL -> grid activates + SL placed immediately!
+            with patch.object(eng.executor, "place_protective_orders", new=AsyncMock(return_value=None)):
+                await eng._handle_okx_private_order_event(
+                    {
+                        "instId": "SOL-USDT-SWAP",
+                        "ordId": "okx-bbo-sol",
+                        "state": "filled",
+                        "accFillSz": "2",
+                        "avgPx": "84.50",
+                        "fee": "-0.00338",
+                        "feeCcy": "USDT",
+                    }
+                )
+            assert sol_trk.locked_mode == "LONG"
+            assert sol_trk.strategy.cycle_phase == "ACTIVE"
+            assert sol_trk.levels["Q"]["status"] == "OPEN"
+            assert abs(sol_trk.levels["Q"]["entry_price"] - 84.50) < 1e-6
+            assert "SOL/USDT:USDT:Q" in eng.active_grid_positions
+
+            # 4) Cancel resting SHORT limit on ETH via close_manual_directional -> returns cleanly to STANDBY!
+            with patch.object(
+                eng.executor,
+                "cancel_entry_limit_order",
+                new=AsyncMock(return_value={"ok": True, "canceled": True, "filled": False, "acc_fill_ct": 0.0, "avg_px": 0.0, "fee_usdt": 0.0, "state": "canceled"}),
+            ):
+                c_res = await eng.close_manual_directional(ManualDirCloseRequest(symbols=["ETH/USDT:USDT"]))
+            assert c_res["ok"] is True
+            assert c_res["canceled_pending_count"] == 1
+            assert eth_trk.strategy.cycle_phase == "STANDBY"
+            assert eth_trk.strategy.pending_entry_order is None
+
+            await eng.executor.aclose()
+
+    asyncio.run(_run())
+
 
 
 

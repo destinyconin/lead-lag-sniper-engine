@@ -380,6 +380,8 @@ const STATE_LABEL_MAP = {
   COOLDOWN: '防抖冷却',
   GRID_WATCH: '网格巡航中',
   GRID_HOLDING: '网格持仓中',
+  ENTRY_PENDING: '买一/卖一挂单中',
+  MANUAL_STANDBY: '待命 · 手动开仓',
 };
 
 const STRATEGY_LABEL_MAP = {
@@ -1159,6 +1161,7 @@ export default function App() {
     [authHeaders]
   );
 
+  const [quickManualLaunchingKey, setQuickManualLaunchingKey] = useState('');
   const [togglingSymbolKey, setTogglingSymbolKey] = useState('');
   const [symbolPauseConfirmSym, setSymbolPauseConfirmSym] = useState('');
   const [batchPauseLoading, setBatchPauseLoading] = useState(false);
@@ -1276,6 +1279,78 @@ export default function App() {
       }
     },
     [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode]
+  );
+
+  const handleQuickManualDirLaunch = useCallback(
+    async (symbol, side) => {
+      if (!authToken || !currentUser) {
+        setAuthModalMode('login');
+        setAuthModalOpen(true);
+        return;
+      }
+      if (snapshot.risk?.trading_mode === 'LIVE' && !currentUser.can_use_live) {
+        showToast('实盘一键开仓需开通 VIP 会员', 'error');
+        setActiveTab('membership');
+        return;
+      }
+      const key = `${symbol}:${side}`;
+      setQuickManualLaunchingKey(key);
+      try {
+        const res = await fetch('/api/manual-dir/launch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            side,
+            symbols: [symbol],
+            entry_mode: 'BBO_LIMIT',
+            sync_template: false,
+            takeover_paused_other: false,
+            dry_run: false,
+            auto_snap_min_notional: true,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) {
+          showToast(data?.detail || data?.error || data?.message || '开仓失败', 'error');
+          return;
+        }
+        if (Array.isArray(data.strategies)) setStrategies(data.strategies);
+        if (data.snapshot) setSnapshot(data.snapshot);
+        showToast(data.message || `${symbol} 一键${side === 'LONG' ? '挂买一开多' : '挂卖一开空'}已触发`, 'success');
+      } catch (e) {
+        showToast(`请求失败: ${e.message}`, 'error');
+      } finally {
+        setQuickManualLaunchingKey('');
+      }
+    },
+    [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode]
+  );
+
+  const handleQuickManualDirCancel = useCallback(
+    async (symbol) => {
+      if (!authToken || !currentUser) {
+        setAuthModalMode('login');
+        setAuthModalOpen(true);
+        return;
+      }
+      setQuickManualLaunchingKey(`${symbol}:CANCEL`);
+      try {
+        const res = await fetch('/api/manual-dir/close', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ symbols: [symbol] }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (Array.isArray(data?.strategies)) setStrategies(data.strategies);
+        if (data?.snapshot) setSnapshot(data.snapshot);
+        showToast(data?.message || `已撤单 ${symbol}`, data?.ok === false ? 'error' : 'info');
+      } catch (e) {
+        showToast(`撤单失败: ${e.message}`, 'error');
+      } finally {
+        setQuickManualLaunchingKey('');
+      }
+    },
+    [authToken, currentUser, authHeaders, showToast]
   );
 
   const openAuthModal = useCallback((mode = 'login') => {
@@ -4518,6 +4593,15 @@ export default function App() {
                     } else if (lkMd === 'SHORT' || openShort > 0) {
                       statusText = `做空运行 (${openShort}格)`;
                       statusCls = 'bg-rose-500/15 text-rose-600 dark:text-rose-400';
+                    } else if (phMd === 'ENTRY_PENDING' && grid?.pending_entry_order) {
+                      const pOrd = grid.pending_entry_order;
+                      const pIsLong = pOrd.side === 'LONG';
+                      statusText = pIsLong
+                        ? `挂买一开多 @ ${fmtPx(pOrd.limit_price)}`
+                        : `挂卖一开空 @ ${fmtPx(pOrd.limit_price)}`;
+                      statusCls = pIsLong
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 animate-pulse'
+                        : 'bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30 animate-pulse';
                     } else if (phMd === 'PENDING_RECONCILE') {
                       statusText = '平仓对账中';
                       statusCls = 'bg-sky-500/15 text-sky-600 dark:text-sky-400';
@@ -4753,12 +4837,27 @@ export default function App() {
                               ) : (
                                 <div className="flex flex-col justify-between h-full gap-1.5 font-sans">
                                   <div className="text-[10px] text-dim leading-tight">
-                                    {outMd === 'TP_STANDBY'
+                                    {grid?.cycle_phase === 'ENTRY_PENDING' && grid?.pending_entry_order
+                                      ? `已挂${grid.pending_entry_order.side === 'LONG' ? '买一价' : '卖一价'} ${fmtPx(grid.pending_entry_order.limit_price)} 排队`
+                                      : outMd === 'TP_STANDBY'
                                       ? '已止盈暂停 · 手动再开'
                                       : outMd === 'SL_STANDBY'
                                       ? '已止损暂停 · 手动再开'
-                                      : '待命 · 手动一键开仓'}
+                                      : '待命 · 买一/卖一立即挂单'}
                                   </div>
+                                  {grid?.cycle_phase === 'ENTRY_PENDING' && grid?.pending_entry_order ? (
+                                    <button
+                                      type="button"
+                                      disabled={quickManualLaunchingKey === `${s.symbol}:CANCEL`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleQuickManualDirCancel(s.symbol);
+                                      }}
+                                      className="w-full py-1 rounded-md text-[10px] font-bold bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {quickManualLaunchingKey === `${s.symbol}:CANCEL` ? '撤单中...' : '撤销挂单'}
+                                    </button>
+                                  ) : (
                                   <div className="grid grid-cols-2 gap-1.5">
                                     <button
                                       type="button"
@@ -4769,7 +4868,7 @@ export default function App() {
                                       }}
                                       className="py-1 rounded-md text-[10px] font-bold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 cursor-pointer"
                                     >
-                                      {quickManualLaunchingKey === `${s.symbol}:LONG` ? '...' : '开多'}
+                                      {quickManualLaunchingKey === `${s.symbol}:LONG` ? '...' : '买一开多'}
                                     </button>
                                     <button
                                       type="button"
@@ -4780,9 +4879,10 @@ export default function App() {
                                       }}
                                       className="py-1 rounded-md text-[10px] font-bold bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-50 cursor-pointer"
                                     >
-                                      {quickManualLaunchingKey === `${s.symbol}:SHORT` ? '...' : '开空'}
+                                      {quickManualLaunchingKey === `${s.symbol}:SHORT` ? '...' : '卖一开空'}
                                     </button>
                                   </div>
+                                  )}
                                 </div>
                               )}
                             </div>

@@ -159,9 +159,10 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
 
     def __init__(self, symbol: str):
         super().__init__(symbol)
-        self.cycle_phase: str = "STANDBY"  # "STANDBY" | "LAUNCHING" | "ACTIVE" | "PENDING_RECONCILE"
+        self.cycle_phase: str = "STANDBY"  # "STANDBY" | "LAUNCHING" | "ENTRY_PENDING" | "ACTIVE" | "PENDING_RECONCILE"
         self.manual_launch_side: str = ""  # "" | "LONG" | "SHORT"
         self.manual_launch_deadline_mono: float = 0.0
+        self.pending_entry_order: Optional[dict] = None  # Resting BBO limit order on exchange
         self.last_cycle_outcome: str = ""  # "" | "TP_STANDBY" | "SL_STANDBY" | "MANUAL_STANDBY"
         self.last_launched_side: str = ""  # "" | "LONG" | "SHORT"
         self.last_regime_reason = self.default_regime_reason
@@ -197,6 +198,14 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
     def _update_regime_reason(self):
         if self.cycle_phase == "PENDING_RECONCILE":
             self.last_regime_reason = "平仓对账清零中 · 确认交易所零仓位与零挂单后自动进入暂停待命"
+            return
+        if self.cycle_phase == "ENTRY_PENDING" and isinstance(self.pending_entry_order, dict):
+            p_side = str(self.pending_entry_order.get("side") or self.manual_launch_side or "")
+            p_px = float(self.pending_entry_order.get("limit_price") or 0.0)
+            px_lbl = "买一价" if p_side == "LONG" else "卖一价"
+            dir_cn = "开多" if p_side == "LONG" else "开空"
+            px_txt = f" {p_px:g}" if p_px > 0 else ""
+            self.last_regime_reason = f"已立即挂单{px_lbl}{px_txt}等待{dir_cn}成交 · 成交后自动激活震荡网格"
             return
         if self.cycle_phase == "LAUNCHING" and self.manual_launch_side in ("LONG", "SHORT"):
             side_cn = "做多" if self.manual_launch_side == "LONG" else "做空"
@@ -272,6 +281,7 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         self.cycle_phase = "STANDBY"
         self.manual_launch_side = ""
         self.manual_launch_deadline_mono = 0.0
+        self.pending_entry_order = None
         self.needs_flat_reconcile = False
         self.reconcile_verified = True
         self.restart_cooldown_until_mono = 0.0
@@ -301,11 +311,16 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         ask: float,
         mid: float,
         cfg: SymbolStrategy,
+        entry_mode: str = "BBO_LIMIT",
     ) -> Tuple[Optional[dict], str]:
         """
-        Anchors levels around current live price so the base slot (`Q` for LONG or `QS` for SHORT)
-        triggers immediately at market, marks it `ENTERING`, and returns `(entry_item, "")`.
-        Returns `(None, reason)` if the symbol already holds open positions or awaits flat reconcile.
+        Anchors levels around current live BBO so the base slot (`Q` for LONG or `QS` for SHORT)
+        submits immediately without waiting for grid patrol:
+        - `BBO_LIMIT` (default): places a real resting limit order at Best Bid (`bid`, 买一价) for LONG
+          or Best Ask (`ask`, 卖一价) for SHORT.
+        - `IOC`: submits an aggressive IOC taker order at `ask*(1+slip)` / `bid*(1-slip)`.
+        Returns `(None, reason)` if the symbol already holds open positions, has a live pending limit entry,
+        or awaits flat reconcile.
         """
         target_side = str(side or "").upper()
         if target_side not in ("LONG", "SHORT"):
@@ -313,10 +328,19 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         if self._has_active_slots() or self.locked_mode in ("LONG", "SHORT"):
             cur_cn = "做多" if self.locked_mode == "LONG" else "做空"
             return None, f"当前已有{cur_cn}在途仓位，跳过重复开仓"
+        if self.cycle_phase == "ENTRY_PENDING" and isinstance(self.pending_entry_order, dict):
+            p_side = "做多" if self.pending_entry_order.get("side") == "LONG" else "做空"
+            p_px = float(self.pending_entry_order.get("limit_price") or 0.0)
+            return None, f"当前已有{p_side}挂单 (@ {p_px:g}) 等待成交，如需改单请先撤单"
         if self.needs_flat_reconcile or not self.reconcile_verified:
             return None, "平仓对账清零尚未完成，请稍后重试"
 
-        ref_exec = (ask if target_side == "LONG" else bid) or mid
+        eff_entry_mode = "IOC" if str(entry_mode or "").upper() == "IOC" else "BBO_LIMIT"
+        if eff_entry_mode == "BBO_LIMIT":
+            # Buy at Best Bid (买一价) for LONG; Sell at Best Ask (卖一价) for SHORT!
+            ref_exec = (bid if target_side == "LONG" else ask) or mid
+        else:
+            ref_exec = (ask if target_side == "LONG" else bid) or mid
         if ref_exec <= 0:
             return None, "暂未获取到实时盘口报价"
 
@@ -324,7 +348,7 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         self._sync_cfg_scalars(cfg)
         prec = self._calc_prec(cfg)
         step = max(0.0001, float(cfg.grid_step_pct))
-        # Anchor center_price exactly 1 step behind current price so L1(Q)==ask (LONG) or S1(QS)==bid (SHORT)!
+        # Anchor center_price 1 step behind launch price so L1(Q)==ref_exec (LONG) or S1(QS)==ref_exec (SHORT)
         if target_side == "LONG":
             self.center_price = round(ref_exec / (1.0 + step), prec)
         else:
@@ -334,6 +358,7 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         self.cycle_phase = "LAUNCHING"
         self.manual_launch_side = target_side
         self.manual_launch_deadline_mono = mono_ms() + MANUAL_LAUNCH_RETRY_WINDOW_MS
+        self.pending_entry_order = None
         self.last_launched_side = target_side
         self.last_cycle_outcome = ""
         self.restart_reason = ""
@@ -365,15 +390,75 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         base_lv["status"] = "ENTERING"
         base_lv["armed"] = True
         base_lv["cooldown_until_mono"] = 0.0
-        res_px = (
-            round(ref_exec * (1.0 + cfg.slippage_pct), prec)
-            if target_side == "LONG"
-            else round(ref_exec * max(0.05, 1.0 - cfg.slippage_pct), prec)
-        )
+        if eff_entry_mode == "BBO_LIMIT":
+            res_px = round(ref_exec, prec)
+        else:
+            res_px = (
+                round(ref_exec * (1.0 + cfg.slippage_pct), prec)
+                if target_side == "LONG"
+                else round(ref_exec * max(0.05, 1.0 - cfg.slippage_pct), prec)
+            )
         self._update_regime_reason()
-        return {**base_lv, "reservation_price": res_px, "trigger_exec_price": ref_exec}, ""
+        return {
+            **base_lv,
+            "reservation_price": res_px,
+            "trigger_exec_price": ref_exec,
+            "entry_mode": eff_entry_mode,
+        }, ""
+
+    def mark_entry_pending_limit(
+        self,
+        slot_id: str,
+        side: str,
+        order_id: str,
+        cl_ord_id: str,
+        limit_price: float,
+        contracts: float,
+        ct_val: float,
+        order_usdt: float,
+        cfg: SymbolStrategy,
+    ):
+        """Records a live resting OKX BBO limit order while waiting for Maker fill."""
+        self.cycle_phase = "ENTRY_PENDING"
+        self.manual_launch_side = str(side or "").upper()
+        self.manual_launch_deadline_mono = 0.0
+        self.last_launched_side = self.manual_launch_side
+        self.pending_entry_order = {
+            "slot_id": str(slot_id),
+            "side": self.manual_launch_side,
+            "order_id": str(order_id),
+            "cl_ord_id": str(cl_ord_id or ""),
+            "limit_price": float(limit_price),
+            "contracts": float(contracts or 0.0),
+            "ct_val": float(ct_val or 1.0),
+            "order_usdt": float(order_usdt or cfg.order_usdt),
+            "placed_mono": mono_ms(),
+        }
+        lv = self.levels.get(slot_id)
+        if lv is not None:
+            lv["status"] = "PENDING_LIMIT"
+            lv["entry_price"] = float(limit_price)
+            lv["contracts"] = float(contracts or 0.0)
+            lv["ct_val"] = float(ct_val or 1.0)
+        self._update_regime_reason()
+
+    def clear_pending_entry_limit(
+        self,
+        outcome: str = "MANUAL_STANDBY",
+        current_mid: float = 0.0,
+        cfg: Optional[SymbolStrategy] = None,
+    ):
+        self.pending_entry_order = None
+        if self.locked_mode == "NONE" and not self._has_active_slots():
+            self.pause_to_standby(outcome=outcome, current_mid=current_mid, cfg=cfg)
+        else:
+            self._update_regime_reason()
 
     def sync_config(self, cfg: SymbolStrategy, current_mid: float = 0.0, bbw_info: Optional[dict] = None):
+        if self.cycle_phase == "ENTRY_PENDING" and isinstance(self.pending_entry_order, dict):
+            self._sync_cfg_scalars(cfg)
+            self._update_regime_reason()
+            return
         was_standby = (self.locked_mode == "NONE" and not self._has_active_slots() and self.cycle_phase != "LAUNCHING")
         super().sync_config(cfg, current_mid=current_mid, bbw_info=bbw_info)
         if was_standby and self.locked_mode == "NONE" and not self._has_active_slots() and not self.needs_flat_reconcile:
@@ -381,6 +466,8 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
             self._update_regime_reason()
 
     def recenter(self, new_center: float, cfg: SymbolStrategy, bbw_info: Optional[dict] = None) -> bool:
+        if self.cycle_phase == "ENTRY_PENDING" and isinstance(self.pending_entry_order, dict):
+            return False
         ok = super().recenter(new_center, cfg, bbw_info=bbw_info)
         if ok and self.locked_mode == "NONE":
             self.cycle_phase = "STANDBY"
@@ -391,7 +478,7 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
 
     def clear_cooldowns(self):
         super().clear_cooldowns()
-        if self.locked_mode == "NONE" and not self._has_active_slots():
+        if self.locked_mode == "NONE" and not self._has_active_slots() and self.cycle_phase != "ENTRY_PENDING":
             self.cycle_phase = "STANDBY"
             self.manual_launch_side = ""
             self.manual_launch_deadline_mono = 0.0
@@ -402,6 +489,7 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         self.cycle_phase = "STANDBY"
         self.manual_launch_side = ""
         self.manual_launch_deadline_mono = 0.0
+        self.pending_entry_order = None
         self.last_cycle_outcome = ""
         self._update_regime_reason()
 
@@ -417,6 +505,17 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         exit_ref_price: float = 0.0,
     ):
         was_none = self.locked_mode == "NONE"
+        if was_none and slot_id in ("Q", "QS") and entry_price > 0:
+            self.pending_entry_order = None
+            self.active_grid_mode = "REVERSE_OSCILLATING"
+            self._sync_cfg_scalars(cfg)
+            prec = self._calc_prec(cfg)
+            step = max(0.0001, float(cfg.grid_step_pct))
+            if slot_id == "Q":
+                self.center_price = round(entry_price / (1.0 + step), prec)
+            else:
+                self.center_price = round(entry_price / max(0.05, 1.0 - step), prec)
+            self._build_levels(cfg)
         super().mark_entry_filled(
             slot_id=slot_id,
             entry_price=entry_price,
@@ -431,6 +530,7 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
             self.cycle_phase = "ACTIVE"
             self.manual_launch_side = ""
             self.manual_launch_deadline_mono = 0.0
+            self.pending_entry_order = None
             self.last_launched_side = self.locked_mode
             self.last_cycle_outcome = ""
             side_cn = "做多" if self.locked_mode == "LONG" else "做空"
@@ -498,7 +598,13 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
                 allow_recenter=allow_recenter,
             )
 
-        # Flat / NONE mode: ONLY enter when explicitly armed by a manual click (`cycle_phase == "LAUNCHING"`).
+        # Flat / NONE mode:
+        # 1) Resting BBO Limit order on exchange (`ENTRY_PENDING`): hold steady, wait for Private WS / poller fill!
+        if self.cycle_phase == "ENTRY_PENDING" and isinstance(self.pending_entry_order, dict):
+            self._sync_cfg_scalars(cfg)
+            return [], []
+
+        # 2) ONLY enter when explicitly armed by a manual click (`cycle_phase == "LAUNCHING"`).
         self._sync_cfg_scalars(cfg)
         prec = self._calc_prec(cfg)
         step = max(0.0001, float(cfg.grid_step_pct))
@@ -553,8 +659,12 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         data["strategy_type"] = self.strategy_type
         data["last_cycle_outcome"] = self.last_cycle_outcome
         data["last_launched_side"] = self.last_launched_side
-        if self.locked_mode == "NONE" and not data.get("open_slots"):
+        if self.cycle_phase == "ENTRY_PENDING" and isinstance(self.pending_entry_order, dict):
+            data["cycle_phase"] = "ENTRY_PENDING"
+            data["pending_entry_order"] = dict(self.pending_entry_order)
+        elif self.locked_mode == "NONE" and not data.get("open_slots"):
             data["cycle_phase"] = "STANDBY"
+            data["pending_entry_order"] = None
         return data
 
     def restore_state(self, data: dict, cfg: SymbolStrategy):
@@ -565,11 +675,28 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         self.last_launched_side = str(data.get("last_launched_side") or "")
         self.manual_launch_side = ""
         self.manual_launch_deadline_mono = 0.0
-        if self.locked_mode == "NONE" and not self._has_active_slots():
+        restored_pending = data.get("pending_entry_order")
+        if (
+            self.locked_mode == "NONE"
+            and not self._has_active_slots()
+            and data.get("cycle_phase") == "ENTRY_PENDING"
+            and isinstance(restored_pending, dict)
+            and str(restored_pending.get("order_id") or "").strip()
+        ):
+            self.cycle_phase = "ENTRY_PENDING"
+            self.manual_launch_side = str(restored_pending.get("side") or "").upper()
+            self.pending_entry_order = dict(restored_pending)
+            p_sid = str(restored_pending.get("slot_id") or ("Q" if self.manual_launch_side == "LONG" else "QS"))
+            if p_sid in self.levels:
+                self.levels[p_sid]["status"] = "PENDING_LIMIT"
+                self.levels[p_sid]["entry_price"] = float(restored_pending.get("limit_price") or 0.0)
+        elif self.locked_mode == "NONE" and not self._has_active_slots():
+            self.pending_entry_order = None
             self.cycle_phase = "STANDBY"
             self.restart_cooldown_until_mono = 0.0
             self._post_sl_cooldown_until_mono = 0.0
         elif self.cycle_phase == "COOLDOWN":
+            self.pending_entry_order = None
             self.cycle_phase = "STANDBY" if self.reconcile_verified else "PENDING_RECONCILE"
         self._update_regime_reason()
 
@@ -577,6 +704,7 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         snap = super().get_snapshot()
         snap["manual_only"] = True
         snap["manual_launch_side"] = self.manual_launch_side
+        snap["pending_entry_order"] = dict(self.pending_entry_order) if isinstance(self.pending_entry_order, dict) else None
         snap["last_cycle_outcome"] = self.last_cycle_outcome
         snap["last_launched_side"] = self.last_launched_side
         return snap

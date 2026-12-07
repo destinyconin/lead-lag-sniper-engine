@@ -780,8 +780,170 @@ class BidirectionalSniperEngine:
                 tracker.strategy._sync_breakeven_slot_tps(cfg)
         return rem_ct, rem_qty
 
+    async def _activate_pending_bbo_entry_fill(
+        self,
+        cfg: SymbolStrategy,
+        tracker: LongShortGridTracker,
+        pending_ord: dict,
+        acc_contracts: float,
+        avg_px: float,
+        fee_usdt: float,
+        exec_mode: str,
+        order_id: str,
+    ):
+        """
+        Atomically activates a Manual Directional Grid cycle when a resting BBO limit entry
+        (`买一价` for LONG / `卖一价` for SHORT) fills via Private WS or periodic order poll.
+        Caller MUST hold `self._get_symbol_exec_lock(cfg.symbol)`.
+        """
+        sym = cfg.symbol
+        slot_id = str(pending_ord.get("slot_id") or ("Q" if pending_ord.get("side") == "LONG" else "QS"))
+        side = str(pending_ord.get("side") or ("LONG" if slot_id == "Q" else "SHORT"))
+        ct_val = float(pending_ord.get("ct_val") or 1.0)
+        filled_qty = max(0.0, float(acc_contracts) * ct_val)
+        if filled_qty <= 0 or avg_px <= 0:
+            return
+        follower_ex = self.get_execution_exchange_cfg(cfg)
+        grid_rt_fee = self._get_grid_rt_fee(cfg, tracker.active_grid_mode, follower_ex)
+        mode_stats = self.stats_by_mode[exec_mode]
+        mode_stats["ioc_filled_count"] += 1
+        _get_or_init_symbol_stat(mode_stats, sym)["filled"] += 1
+        live_bbo = self.gateway.real_follower_bbo.get(sym)
+        exit_ref_px = 0.0
+        if live_bbo and live_bbo[0] > 0 and live_bbo[1] > 0:
+            exit_ref_px = float(live_bbo[0]) if side == "LONG" else float(live_bbo[1])
+
+        tracker.mark_entry_filled(
+            slot_id=slot_id,
+            entry_price=avg_px,
+            filled_qty=filled_qty,
+            contracts=acc_contracts,
+            ct_val=ct_val,
+            cfg=cfg,
+            round_trip_fee=grid_rt_fee,
+            exit_ref_price=exit_ref_px,
+        )
+        lv = tracker.levels.get(slot_id, {})
+        lv["entry_fee_usdt"] = float(fee_usdt or 0.0)
+        gk = f"{sym}:{slot_id}"
+        self._uncertain_grid_notional.pop(gk, None)
+        if not self.is_guest_preview and order_id:
+            self.db.update_order_status_async(
+                order_id, "FILLED", filled_qty=filled_qty, avg_price=avg_px, user_id=self.user_id
+            )
+
+        sl_breached_on_place = False
+        if exec_mode == "LIVE" and not self.risk_config.kill_switch_active:
+            slot_tp_px = (
+                float(lv.get("tp_price") or 0.0)
+                if tracker.should_place_maker_tp_for_slot(slot_id, cfg)
+                else 0.0
+            )
+            slot_sl_px = float(lv.get("sl_price") or 0.0)
+            if (slot_tp_px > 0) or slot_sl_px > 0:
+                await self.executor.place_protective_orders(
+                    cfg=cfg,
+                    side=side,
+                    qty=filled_qty,
+                    tp_price=slot_tp_px,
+                    sl_price=slot_sl_px,
+                    exchange_cfg=follower_ex,
+                    contracts=acc_contracts or None,
+                    ct_val=ct_val or None,
+                    order_key=gk,
+                    mgn_mode=str(lv.get("mgn_mode") or "cross"),
+                )
+                pstat = self.executor.get_slot_protective_status(gk)
+                lv["maker_tp_order_id"] = pstat["tp_order_id"]
+                lv["maker_tp_live"] = pstat["tp_is_live"]
+                if pstat["tp_is_live"] and slot_tp_px > 0:
+                    lv["maker_tp_placed_price"] = slot_tp_px
+                lv["maker_tp_touched_mono"] = 0.0
+                lv["cond_sl_algo_id"] = pstat["sl_order_id"]
+                lv["cond_sl_live"] = pstat["sl_is_live"]
+                lv.pop("sl_needs_amend", None)
+                sl_breached_on_place = bool(pstat.get("sl_breached", False))
+                if not self.is_guest_preview:
+                    close_dir = "SHORT" if side == "LONG" else "LONG"
+                    if pstat["tp_is_live"] and pstat["tp_order_id"]:
+                        self.db.record_order_async(
+                            order_id=pstat["tp_order_id"],
+                            symbol=sym,
+                            exchange_id=follower_ex["exchange_id"],
+                            purpose=f"GRID_TP_PO_{slot_id}",
+                            side=close_dir,
+                            order_type="POST_ONLY",
+                            price=slot_tp_px,
+                            requested_qty=filled_qty,
+                            filled_qty=0.0,
+                            avg_price=0.0,
+                            status="LIVE",
+                            latency_ms=0.0,
+                            user_id=self.user_id,
+                        )
+                    if pstat["sl_is_live"] and pstat["sl_order_id"]:
+                        self.db.record_order_async(
+                            order_id=pstat["sl_order_id"],
+                            symbol=sym,
+                            exchange_id=follower_ex["exchange_id"],
+                            purpose=f"GRID_SL_COND_{slot_id}",
+                            side=close_dir,
+                            order_type="CONDITIONAL_SL",
+                            price=slot_sl_px,
+                            requested_qty=filled_qty,
+                            filled_qty=0.0,
+                            avg_price=0.0,
+                            status="LIVE",
+                            latency_ms=0.0,
+                            user_id=self.user_id,
+                        )
+
+        self.active_grid_positions[gk] = {
+            "symbol": sym,
+            "strategy_type": cfg.strategy_type,
+            "grid_mode": tracker.active_grid_mode,
+            "grid_slot_id": slot_id,
+            "mode": exec_mode,
+            "side": side,
+            "qty": filled_qty,
+            "contracts": acc_contracts,
+            "ct_val": ct_val,
+            "notional_usdt": round(filled_qty * avg_px, 2),
+            "entry_price": avg_px,
+            "mark_price": avg_px,
+            "tp_price": lv.get("tp_price", avg_px),
+            "sl_price": lv.get("sl_price", 0.0),
+            "trail_stop_price": (
+                tracker.long_trail_stop_price if side == "LONG" else tracker.short_trail_stop_price
+            ),
+            "maker_tp_live": bool(lv.get("maker_tp_live", False)),
+            "cond_sl_live": bool(lv.get("cond_sl_live", False)),
+            "opened_mono_ms": mono_ms(),
+            "unrealized_net_pct": round(-grid_rt_fee, 6),
+            "unrealized_usdt": 0.0,
+            "recovered": False,
+            "managed_by_strategy": True,
+        }
+        if exec_mode == "LIVE":
+            self._sync_cached_exchange_position_from_slots(sym, side)
+        entry_regime_msg = tracker.consume_regime_log()
+        if entry_regime_msg:
+            self.append_log("INFO", sym, entry_regime_msg, mode=exec_mode)
+        self._save_open_strategy_state()
+        prot_suffix = f" | OKX条件止损({cfg.sl_trigger_px_type})已挂" if lv.get("cond_sl_live") else ""
+        px_lbl = "买一挂单" if side == "LONG" else "卖一挂单"
+        self.append_log(
+            "FILL",
+            sym,
+            f"[{px_lbl}成交] {sym} [{slot_id}] {side} 成交 @ {avg_px:.{cfg.price_precision}f} | 数量 {filled_qty:.6f}{prot_suffix}",
+            mode=exec_mode,
+        )
+        if sl_breached_on_place and lv.get("status") == "OPEN":
+            lv["status"] = "EXITING"
+            self._spawn_task(self._run_grid_exit(cfg, tracker, {**lv, "exit_reason": f"GRID_SL_BREACHED_{slot_id}"}, exec_mode))
+
     async def _handle_okx_private_order_event(self, row: dict):
-        """Real-time OKX Private WS `orders` handler: settles Maker Post-Only TP fills in milliseconds."""
+        """Real-time OKX Private WS `orders` handler: settles Maker Post-Only TP & BBO Limit Entry fills in milliseconds."""
         if self.is_guest_preview or self.risk_config.trading_mode != "LIVE":
             return
         ord_id = str(row.get("ordId") or "")
@@ -794,6 +956,45 @@ class BidirectionalSniperEngine:
         tracker = self.grid_trackers.get(sym)
         if not cfg or not tracker:
             return
+
+        # 1) Check if this matches a resting Manual Directional BBO Limit Entry order
+        p_ord_pre = getattr(tracker.strategy, "pending_entry_order", None)
+        if (
+            isinstance(p_ord_pre, dict)
+            and getattr(tracker.strategy, "cycle_phase", "") == "ENTRY_PENDING"
+            and str(p_ord_pre.get("order_id") or "") == ord_id
+        ):
+            async with self._get_symbol_exec_lock(sym):
+                p_ord = getattr(tracker.strategy, "pending_entry_order", None)
+                if (
+                    not isinstance(p_ord, dict)
+                    or getattr(tracker.strategy, "cycle_phase", "") != "ENTRY_PENDING"
+                    or str(p_ord.get("order_id") or "") != ord_id
+                ):
+                    return
+                acc_ct = float(row.get("accFillSz") or 0.0)
+                avg_px = float(row.get("avgPx") or p_ord.get("limit_price") or 0.0)
+                fee_u, _ = self.executor._parse_okx_fee_usdt(row)
+                if acc_ct > 0:
+                    await self._activate_pending_bbo_entry_fill(
+                        cfg=cfg,
+                        tracker=tracker,
+                        pending_ord=dict(p_ord),
+                        acc_contracts=acc_ct,
+                        avg_px=avg_px,
+                        fee_usdt=fee_u,
+                        exec_mode="LIVE",
+                        order_id=ord_id,
+                    )
+                else:
+                    _, _, mid_now = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=False)
+                    tracker.clear_pending_entry_limit(outcome="MANUAL_STANDBY", current_mid=mid_now, cfg=cfg)
+                    if not self.is_guest_preview:
+                        self.db.update_order_status_async(ord_id, "CANCELED", filled_qty=0.0, user_id=self.user_id)
+                    self._save_open_strategy_state()
+                    self.append_log("INFO", sym, f"[开仓挂单已撤] {sym} 买一/卖一限价开仓挂单已撤销，恢复待命", mode="LIVE")
+            return
+
         matched_sid = ""
         for sid, lv in list(tracker.levels.items()):
             if lv.get("status") == "OPEN" and lv.get("maker_tp_live") and str(lv.get("maker_tp_order_id") or "") == ord_id:
@@ -1172,7 +1373,15 @@ class BidirectionalSniperEngine:
         if self.is_guest_preview or self.risk_config.trading_mode != "LIVE":
             return 0
         tracked: List[tuple[str, str, str, str]] = []
+        pending_entries: List[tuple[str, str]] = []
         for sym, tracker in list(self.grid_trackers.items()):
+            p_ord = getattr(tracker.strategy, "pending_entry_order", None)
+            if (
+                isinstance(p_ord, dict)
+                and getattr(tracker.strategy, "cycle_phase", "") == "ENTRY_PENDING"
+                and str(p_ord.get("order_id") or "")
+            ):
+                pending_entries.append((sym, str(p_ord["order_id"])))
             for sid, lv in list(tracker.levels.items()):
                 if lv.get("status") != "OPEN":
                     continue
@@ -1180,7 +1389,7 @@ class BidirectionalSniperEngine:
                 sl_aid = str(lv.get("cond_sl_algo_id") or "") if lv.get("cond_sl_live") else ""
                 if tp_oid or sl_aid:
                     tracked.append((sym, sid, tp_oid, sl_aid))
-        if not tracked:
+        if not tracked and not pending_entries:
             return 0
 
         _, follower_ex = self.get_leader_And_follower_cfg()
@@ -1194,6 +1403,52 @@ class BidirectionalSniperEngine:
         state_changed = False
         failover_tasks: List[tuple[SymbolStrategy, LongShortGridTracker, dict]] = []
         cascade_triggers: Dict[tuple[str, str], tuple[SymbolStrategy, LongShortGridTracker, str, str, float]] = {}
+
+        # First reconcile any resting Manual Directional BBO Limit Entry orders that left OKX pending book
+        for sym, entry_oid in pending_entries:
+            if entry_oid in pending_ord_ids:
+                continue
+            cfg_e = self.strategies.get(sym)
+            trk_e = self.grid_trackers.get(sym)
+            if not cfg_e or not trk_e:
+                continue
+            async with self._get_symbol_exec_lock(sym):
+                p_ord = getattr(trk_e.strategy, "pending_entry_order", None)
+                if (
+                    not isinstance(p_ord, dict)
+                    or getattr(trk_e.strategy, "cycle_phase", "") != "ENTRY_PENDING"
+                    or str(p_ord.get("order_id") or "") != entry_oid
+                ):
+                    continue
+                st_e = await self.executor.query_order_final_status(sym, entry_oid, follower_ex)
+                if not st_e.get("ok"):
+                    continue
+                state_es = str(st_e.get("state") or "")
+                acc_ct_e = float(st_e.get("acc_fill_ct") or 0.0)
+                avg_px_e = float(st_e.get("avg_px") or p_ord.get("limit_price") or 0.0)
+                fee_u_e = float(st_e.get("fee_usdt") or 0.0)
+                if state_es in ("live", "partially_filled"):
+                    continue
+                if acc_ct_e > 0:
+                    await self._activate_pending_bbo_entry_fill(
+                        cfg=cfg_e,
+                        tracker=trk_e,
+                        pending_ord=dict(p_ord),
+                        acc_contracts=acc_ct_e,
+                        avg_px=avg_px_e,
+                        fee_usdt=fee_u_e,
+                        exec_mode="LIVE",
+                        order_id=entry_oid,
+                    )
+                    settled_count += 1
+                    state_changed = True
+                elif state_es in ("canceled", "mmp_canceled"):
+                    _, _, mid_now = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=False)
+                    trk_e.clear_pending_entry_limit(outcome="MANUAL_STANDBY", current_mid=mid_now, cfg=cfg_e)
+                    if not self.is_guest_preview:
+                        self.db.update_order_status_async(entry_oid, "CANCELED", filled_qty=0.0, user_id=self.user_id)
+                    state_changed = True
+                    self.append_log("INFO", sym, f"[开仓挂单已撤] {sym} 买一/卖一限价开仓挂单已撤销，恢复待命", mode="LIVE")
 
         for sym, sid, tp_oid, sl_aid in tracked:
             tp_missing = bool(tp_oid and tp_oid not in pending_ord_ids)
@@ -2646,9 +2901,11 @@ class BidirectionalSniperEngine:
                     st = lv.get("status")
                     if st == "OPEN":
                         lv["status"] = "EXITING"
-                    elif st == "ENTERING":
+                    elif st in ("ENTERING", "PENDING_LIMIT"):
                         lv["status"] = "IDLE"
                         lv["armed"] = False
+                if getattr(tracker.strategy, "cycle_phase", "") == "ENTRY_PENDING":
+                    tracker.clear_pending_entry_limit(outcome="MANUAL_STANDBY", cfg=cfg)
 
         # 2) Close open positions on both LONG and SHORT sides (canceling slot protective orders first)
         sides_to_close: List[str] = []
@@ -3707,6 +3964,7 @@ class BidirectionalSniperEngine:
             "commodity_count": 0,
             "running_long": 0,
             "running_short": 0,
+            "pending_limit": 0,
             "launching": 0,
             "pending_reconcile": 0,
             "tp_standby": 0,
@@ -3773,6 +4031,8 @@ class BidirectionalSniperEngine:
             cycle_phase = "STANDBY"
             last_cycle_outcome = ""
             last_launched_side = ""
+            pending_entry_price = 0.0
+            pending_entry_order_id = ""
 
             if cfg is not None and cfg.strategy_type != "MANUAL_DIR_GRID":
                 has_other_open = (
@@ -3793,10 +4053,16 @@ class BidirectionalSniperEngine:
                 cycle_phase = str(snap.get("cycle_phase") or "STANDBY")
                 last_cycle_outcome = str(snap.get("last_cycle_outcome") or "")
                 last_launched_side = str(snap.get("last_launched_side") or "")
+                p_ord_s = snap.get("pending_entry_order")
+                if isinstance(p_ord_s, dict) and cycle_phase == "ENTRY_PENDING":
+                    pending_entry_price = float(p_ord_s.get("limit_price") or 0.0)
+                    pending_entry_order_id = str(p_ord_s.get("order_id") or "")
                 if locked_mode == "LONG" or (open_slots > 0 and any(p.get("side") == "LONG" for p in self.active_grid_positions.values() if p.get("symbol") == sym)):
                     status = "RUNNING_LONG"
                 elif locked_mode == "SHORT" or (open_slots > 0 and any(p.get("side") == "SHORT" for p in self.active_grid_positions.values() if p.get("symbol") == sym)):
                     status = "RUNNING_SHORT"
+                elif cycle_phase == "ENTRY_PENDING" and isinstance(p_ord_s, dict):
+                    status = "PENDING_LONG" if str(p_ord_s.get("side") or "").upper() == "LONG" else "PENDING_SHORT"
                 elif cycle_phase == "LAUNCHING":
                     status = "LAUNCHING"
                 elif cycle_phase == "PENDING_RECONCILE" or tracker.needs_post_cycle_flat_reconcile():
@@ -3832,6 +4098,8 @@ class BidirectionalSniperEngine:
                 summary["running_long"] += 1
             elif status == "RUNNING_SHORT":
                 summary["running_short"] += 1
+            elif status in ("PENDING_LONG", "PENDING_SHORT"):
+                summary["pending_limit"] += 1
             elif status == "LAUNCHING":
                 summary["launching"] += 1
             elif status == "PENDING_RECONCILE":
@@ -3873,6 +4141,8 @@ class BidirectionalSniperEngine:
                     "eligible_now": eligible_now,
                     "locked_mode": locked_mode,
                     "cycle_phase": cycle_phase,
+                    "pending_entry_price": pending_entry_price,
+                    "pending_entry_order_id": pending_entry_order_id,
                     "last_cycle_outcome": last_cycle_outcome,
                     "last_launched_side": last_launched_side,
                     "open_slots": open_slots,
@@ -4247,6 +4517,18 @@ class BidirectionalSniperEngine:
 
             if existing is not None and existing.strategy_type == "MANUAL_DIR_GRID":
                 trk = self.grid_trackers.get(sym)
+                if trk and getattr(trk.strategy, "cycle_phase", "") == "ENTRY_PENDING" and isinstance(getattr(trk.strategy, "pending_entry_order", None), dict):
+                    p_o = trk.strategy.pending_entry_order
+                    p_dir = "买一开多" if p_o.get("side") == "LONG" else "卖一开空"
+                    skipped.append(
+                        {
+                            "symbol": sym,
+                            "name": cn_name,
+                            "category": cat,
+                            "reason": f"已有{p_dir}挂单(@ {float(p_o.get('limit_price') or 0):g})排队中，如需改向请先撤单",
+                        }
+                    )
+                    continue
                 if trk and (
                     trk._has_active_slots()
                     or trk.locked_mode in ("LONG", "SHORT")
@@ -4500,11 +4782,13 @@ class BidirectionalSniperEngine:
                 self.db.upsert_symbol_sync(cfg, user_id=self.user_id)
             prepared_items.append((cfg, self.grid_trackers[sym], it))
 
+        eff_entry_mode = "IOC" if str(getattr(req, "entry_mode", "BBO_LIMIT") or "").upper() == "IOC" else "BBO_LIMIT"
+        px_mode_cn = ("买一价挂单" if side == "LONG" else "卖一价挂单") if eff_entry_mode == "BBO_LIMIT" else "对手价吃单(IOC)"
         self._sync_gateway_subscription()
         self.append_log(
             "SIGNAL",
             "SYSTEM",
-            f"[多空方向一键{side_cn}] 正在同时启动 {len(prepared_items)} 个标的建仓（单格 {tpl['order_usdt']:g}U×{tpl['leverage']}x，步长 {tpl['grid_step_pct']*100:.2f}%，预计首单名义 {est_base_notional:.1f}U，跳过 {len(skipped)} 个）",
+            f"[多空方向一键{side_cn}·{px_mode_cn}] 正在同时启动 {len(prepared_items)} 个标的建仓（单格 {tpl['order_usdt']:g}U×{tpl['leverage']}x，步长 {tpl['grid_step_pct']*100:.2f}%，预计首单名义 {est_base_notional:.1f}U，跳过 {len(skipped)} 个）",
             mode=cur_mode,
         )
 
@@ -4522,7 +4806,8 @@ class BidirectionalSniperEngine:
 
                 mid_now = float(item["mid"])
                 last_base_sid = "Q" if side == "LONG" else "QS"
-                for attempt in range(3):
+                max_attempts = 1 if eff_entry_mode == "BBO_LIMIT" else 3
+                for attempt in range(max_attempts):
                     entry_item: Optional[dict] = None
                     err_msg = ""
                     async with self._get_symbol_exec_lock(sym):
@@ -4536,7 +4821,7 @@ class BidirectionalSniperEngine:
                             else cfg.model_copy(update={"slippage_pct": max(float(cfg.slippage_pct), 0.0025 * attempt)})
                         )
                         entry_item, err_msg = tracker.prepare_manual_launch(
-                            side=side, bid=bid_n, ask=ask_n, mid=mid_n, cfg=eff_launch_cfg
+                            side=side, bid=bid_n, ask=ask_n, mid=mid_n, cfg=eff_launch_cfg, entry_mode=eff_entry_mode
                         )
                         if entry_item is not None:
                             self.stats_by_mode[cur_mode]["total_signals"] += 1
@@ -4563,7 +4848,19 @@ class BidirectionalSniperEngine:
                             "entry_price": float(lv.get("entry_price") or 0.0),
                             "qty": float(lv.get("filled_qty") or 0.0),
                             "order_usdt": float(lv.get("order_usdt") or cfg.order_usdt),
-                            "message": f"已成交 @ {float(lv.get('entry_price') or 0.0):.{cfg.price_precision}f}",
+                            "message": f"{'买一' if side == 'LONG' else '卖一'}已成交 @ {float(lv.get('entry_price') or 0.0):.{cfg.price_precision}f}",
+                        }
+                    p_ord = getattr(tracker.strategy, "pending_entry_order", None)
+                    if getattr(tracker.strategy, "cycle_phase", "") == "ENTRY_PENDING" and isinstance(p_ord, dict):
+                        lim_px = float(p_ord.get("limit_price") or 0.0)
+                        return {
+                            "symbol": sym,
+                            "status": "PENDING_LIMIT",
+                            "side": side,
+                            "limit_price": lim_px,
+                            "order_id": str(p_ord.get("order_id") or ""),
+                            "order_usdt": float(p_ord.get("order_usdt") or cfg.order_usdt),
+                            "message": f"已挂{'买一价' if side == 'LONG' else '卖一价'} {lim_px:.{cfg.price_precision}f} 等待成交",
                         }
                     if gk in self._uncertain_grid_notional:
                         return {"symbol": sym, "status": "UNCERTAIN", "message": "实盘发单结果待 OKX 对账确认"}
@@ -4573,7 +4870,7 @@ class BidirectionalSniperEngine:
                     # Risk check failure or non-structural IOC miss: wait 150ms and retry with wider slippage
                     if not self._passes_grid_risk_checks(cfg, extra_order_usdt=float(entry_item.get("order_usdt") or cfg.order_usdt)):
                         break
-                    if attempt < 2:
+                    if attempt < max_attempts - 1:
                         await asyncio.sleep(0.15)
 
                 if not tracker._has_active_slots() and getattr(tracker.strategy, "cycle_phase", "") == "LAUNCHING":
@@ -4585,10 +4882,12 @@ class BidirectionalSniperEngine:
                     "message": exact_err or "首单未成交或触发风控/保证金拦截，已退回暂停待命",
                 }
 
-        # For <= 15 symbols, await exact fills inline; for larger waves (up to 100+), run tracked background wave
+        # For <= 15 symbols, await exact fills/resting limits inline; for larger waves (up to 100+), run tracked background wave
         if len(prepared_items) <= 15:
             res_list = await asyncio.gather(*[_execute_one(c, t, it) for c, t, it in prepared_items])
             filled_cnt = sum(1 for r in res_list if r["status"] == "FILLED")
+            pending_cnt = sum(1 for r in res_list if r["status"] == "PENDING_LIMIT")
+            ok_cnt = filled_cnt + pending_cnt
             failed_cnt = sum(1 for r in res_list if r["status"] == "FAILED")
             skipped_exec = sum(1 for r in res_list if r["status"] == "SKIPPED")
             uncertain_cnt = sum(1 for r in res_list if r["status"] == "UNCERTAIN")
@@ -4600,6 +4899,7 @@ class BidirectionalSniperEngine:
                 "total": len(prepared_items),
                 "done": len(res_list),
                 "filled": filled_cnt,
+                "pending_limit": pending_cnt,
                 "failed": failed_cnt,
                 "skipped": len(skipped) + skipped_exec,
                 "uncertain": uncertain_cnt,
@@ -4612,21 +4912,30 @@ class BidirectionalSniperEngine:
                 (str(r.get("message") or "") for r in res_list if r.get("status") == "FAILED" and r.get("message")),
                 "",
             )
-            msg = f"一键{side_cn}完成：成功建仓 {filled_cnt}/{len(prepared_items)} 个" + (
-                f"，失败/拦截 {failed_cnt} 个" if failed_cnt > 0 else ""
-            ) + (f"，待对账 {uncertain_cnt} 个" if uncertain_cnt > 0 else "") + (
-                f"，跳过 {len(skipped) + skipped_exec} 个" if (len(skipped) + skipped_exec) > 0 else ""
-            )
-            if filled_cnt == 0 and failed_cnt > 0 and first_fail_reason:
-                msg = f"一键{side_cn}未成功（0/{len(prepared_items)} 成交）：{first_fail_reason}"
-            all_failed = filled_cnt == 0 and uncertain_cnt == 0 and failed_cnt > 0
+            if pending_cnt > 0 and filled_cnt > 0:
+                msg = f"一键{side_cn}完成：已成交 {filled_cnt} 个，挂{'买一' if side == 'LONG' else '卖一'}排队 {pending_cnt} 个"
+            elif pending_cnt > 0:
+                msg = f"一键{side_cn}已立即挂单{'买一价' if side == 'LONG' else '卖一价'} {pending_cnt}/{len(prepared_items)} 个（成交后自动激活网格）"
+            else:
+                msg = f"一键{side_cn}完成：成功建仓 {filled_cnt}/{len(prepared_items)} 个"
+            if failed_cnt > 0:
+                msg += f"，失败/拦截 {failed_cnt} 个"
+            if uncertain_cnt > 0:
+                msg += f"，待对账 {uncertain_cnt} 个"
+            if (len(skipped) + skipped_exec) > 0:
+                msg += f"，跳过 {len(skipped) + skipped_exec} 个"
+            if ok_cnt == 0 and failed_cnt > 0 and first_fail_reason:
+                msg = f"一键{side_cn}未成功（0/{len(prepared_items)} 挂单/成交）：{first_fail_reason}"
+            all_failed = ok_cnt == 0 and uncertain_cnt == 0 and failed_cnt > 0
             return {
                 **preview_payload,
                 "ok": not all_failed,
                 "error": msg if all_failed else "",
                 "async_batch": False,
                 "batch_id": batch_id,
+                "entry_mode": eff_entry_mode,
                 "filled_count": filled_cnt,
+                "pending_limit_count": pending_cnt,
                 "failed_count": failed_cnt,
                 "uncertain_count": uncertain_cnt,
                 "results": list(res_list),
@@ -4640,6 +4949,7 @@ class BidirectionalSniperEngine:
             "total": len(prepared_items),
             "done": 0,
             "filled": 0,
+            "pending_limit": 0,
             "failed": 0,
             "skipped": len(skipped),
             "uncertain": 0,
@@ -4656,6 +4966,8 @@ class BidirectionalSniperEngine:
                     st["done"] = int(st.get("done", 0)) + 1
                     if r["status"] == "FILLED":
                         st["filled"] = int(st.get("filled", 0)) + 1
+                    elif r["status"] == "PENDING_LIMIT":
+                        st["pending_limit"] = int(st.get("pending_limit", 0)) + 1
                     elif r["status"] == "FAILED":
                         st["failed"] = int(st.get("failed", 0)) + 1
                     elif r["status"] == "UNCERTAIN":
@@ -4674,7 +4986,7 @@ class BidirectionalSniperEngine:
                 self.append_log(
                     "INFO",
                     "SYSTEM",
-                    f"[多空方向批量{side_cn}完成] 共执行 {st['total']} 个：成功建仓 {st['filled']} 个，失败/拦截 {st['failed']} 个，待对账 {st['uncertain']} 个",
+                    f"[多空方向批量{side_cn}完成] 共执行 {st['total']} 个：已成交 {st['filled']} 个，挂{'买一' if side == 'LONG' else '卖一'}排队 {st.get('pending_limit', 0)} 个，失败/拦截 {st['failed']} 个",
                     mode=cur_mode,
                 )
 
@@ -4684,8 +4996,9 @@ class BidirectionalSniperEngine:
             "ok": True,
             "async_batch": True,
             "batch_id": batch_id,
+            "entry_mode": eff_entry_mode,
             "queued_count": len(prepared_items),
-            "message": f"已并发派发 {len(prepared_items)} 个标的一键{side_cn}任务（并发度 6，实时进度可在控制台查看）",
+            "message": f"已并发派发 {len(prepared_items)} 个标的一键{side_cn}（{px_mode_cn}），实时进度可在控制台查看",
         }
 
     async def close_manual_directional(self, req: ManualDirCloseRequest) -> Dict[str, Any]:
@@ -4695,6 +5008,7 @@ class BidirectionalSniperEngine:
             else None
         )
         targets: List[Tuple[str, str]] = []
+        pending_cancels: List[Tuple[str, SymbolStrategy, LongShortGridTracker, dict]] = []
         aborted_launching: List[str] = []
 
         for sym, cfg in list(self.strategies.items()):
@@ -4705,6 +5019,9 @@ class BidirectionalSniperEngine:
             tracker = self.grid_trackers.get(sym)
             if not tracker:
                 continue
+            p_ord = getattr(tracker.strategy, "pending_entry_order", None)
+            if getattr(tracker.strategy, "cycle_phase", "") == "ENTRY_PENDING" and isinstance(p_ord, dict):
+                pending_cancels.append((sym, cfg, tracker, dict(p_ord)))
             open_sides = {
                 str(lv.get("side") or "")
                 for lv in tracker.levels.values()
@@ -4718,14 +5035,43 @@ class BidirectionalSniperEngine:
                 tracker.pause_to_standby(outcome="MANUAL_STANDBY", current_mid=mid, cfg=cfg)
                 aborted_launching.append(sym)
 
-        if not targets and not aborted_launching:
+        if not targets and not pending_cancels and not aborted_launching:
             return {
                 "ok": True,
                 "closed_count": 0,
                 "failed_count": 0,
                 "results": [],
-                "message": "当前没有运行中的多空方向选择持仓，所有标的均处于暂停待命状态",
+                "message": "当前没有运行中或挂单中的多空方向选择标的，所有标的均处于暂停待命状态",
             }
+
+        canceled_pending = 0
+        cancel_results: List[Dict[str, Any]] = []
+        for sym, cfg_p, trk_p, p_ord in pending_cancels:
+            ord_id = str(p_ord.get("order_id") or "")
+            p_side = str(p_ord.get("side") or "LONG")
+            follower_ex = self.get_execution_exchange_cfg(cfg_p)
+            c_res = await self.executor.cancel_entry_limit_order(sym, ord_id, follower_ex)
+            async with self._get_symbol_exec_lock(sym):
+                if c_res.get("filled") and float(c_res.get("acc_fill_ct") or 0.0) > 0:
+                    await self._activate_pending_bbo_entry_fill(
+                        cfg=cfg_p,
+                        tracker=trk_p,
+                        pending_ord=p_ord,
+                        acc_contracts=float(c_res["acc_fill_ct"]),
+                        avg_px=float(c_res.get("avg_px") or p_ord.get("limit_price") or 0.0),
+                        fee_usdt=float(c_res.get("fee_usdt") or 0.0),
+                        exec_mode=self.risk_config.trading_mode,
+                        order_id=ord_id,
+                    )
+                    if (sym, p_side) not in targets:
+                        targets.append((sym, p_side))
+                else:
+                    _, _, mid_p = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=False)
+                    trk_p.clear_pending_entry_limit(outcome="MANUAL_STANDBY", current_mid=mid_p, cfg=cfg_p)
+                    if not self.is_guest_preview and ord_id:
+                        self.db.update_order_status_async(ord_id, "CANCELED", filled_qty=0.0, user_id=self.user_id)
+                    canceled_pending += 1
+                    cancel_results.append({"symbol": sym, "side": p_side, "ok": True, "message": "已撤单并切回待命"})
 
         sem = asyncio.Semaphore(5)
 
@@ -4748,16 +5094,26 @@ class BidirectionalSniperEngine:
                     }
 
         res_list = await asyncio.gather(*[_close_one(sym, sd) for sym, sd in targets]) if targets else []
-        closed_cnt = sum(1 for r in res_list if r["ok"]) + len(aborted_launching)
+        closed_cnt = sum(1 for r in res_list if r["ok"]) + canceled_pending + len(aborted_launching)
         failed_cnt = sum(1 for r in res_list if not r["ok"])
         self._save_open_strategy_state()
-        msg = f"已平仓并切回暂停待命 {closed_cnt} 个标的" + (f"（失败 {failed_cnt} 个）" if failed_cnt > 0 else "")
+        parts = []
+        if sum(1 for r in res_list if r["ok"]) > 0:
+            parts.append(f"平仓 {sum(1 for r in res_list if r['ok'])} 个")
+        if canceled_pending > 0:
+            parts.append(f"撤单 {canceled_pending} 个")
+        if aborted_launching:
+            parts.append(f"中止 {len(aborted_launching)} 个")
+        msg = f"已处理并切回暂停待命（{'、'.join(parts) if parts else f'{closed_cnt} 个'}）" + (
+            f"，失败 {failed_cnt} 个" if failed_cnt > 0 else ""
+        )
         return {
             "ok": failed_cnt == 0,
             "closed_count": closed_cnt,
+            "canceled_pending_count": canceled_pending,
             "failed_count": failed_cnt,
             "aborted_launching": aborted_launching,
-            "results": list(res_list),
+            "results": cancel_results + list(res_list),
             "message": msg,
         }
 
@@ -5648,7 +6004,7 @@ class BidirectionalSniperEngine:
             s_cfg = self.strategies.get(s_sym)
             default_u = float(s_cfg.order_usdt) if s_cfg else 0.0
             for sid, lv in trk.levels.items():
-                if lv.get("status") == "ENTERING":
+                if lv.get("status") in ("ENTERING", "PENDING_LIMIT"):
                     if exclude_slot and exclude_slot == (s_sym, sid):
                         continue
                     if exclude_slots and (s_sym, sid) in exclude_slots:
@@ -5829,14 +6185,62 @@ class BidirectionalSniperEngine:
                     tracker.mark_entry_missed(slot_id, backoff_ms=3000.0)
                     return
 
-                entry_res = await self.executor.place_entry_ioc(
-                    cfg=exec_cfg,
-                    side=side,
-                    qty=est_qty,
-                    reservation_price=res_px,
-                    trigger_price=trig_px,
-                    exchange_cfg=follower_ex,
-                )
+                entry_mode = str(slot_info.get("entry_mode") or "IOC").upper()
+                if entry_mode == "BBO_LIMIT":
+                    entry_res = await self.executor.place_entry_bbo_limit(
+                        cfg=exec_cfg,
+                        side=side,
+                        qty=est_qty,
+                        limit_price=res_px,
+                        exchange_cfg=follower_ex,
+                    )
+                else:
+                    entry_res = await self.executor.place_entry_ioc(
+                        cfg=exec_cfg,
+                        side=side,
+                        qty=est_qty,
+                        reservation_price=res_px,
+                        trigger_price=trig_px,
+                        exchange_cfg=follower_ex,
+                    )
+                if entry_res.status == "PENDING_LIMIT":
+                    tracker.mark_entry_pending_limit(
+                        slot_id=slot_id,
+                        side=side,
+                        order_id=entry_res.order_id,
+                        cl_ord_id=entry_res.cl_ord_id,
+                        limit_price=entry_res.avg_price or res_px,
+                        contracts=entry_res.contracts,
+                        ct_val=entry_res.ct_val,
+                        order_usdt=slot_order_usdt,
+                        cfg=cfg,
+                    )
+                    entry_filled_done = True
+                    px_lbl = "买一价" if side == "LONG" else "卖一价"
+                    self.append_log(
+                        "SIGNAL",
+                        sym,
+                        f"[{px_lbl}挂单] {sym} [{slot_id}] 已立即挂单 {side} @ {(entry_res.avg_price or res_px):.{cfg.price_precision}f} | 下单额 {slot_order_usdt:.1f}U (ordId={entry_res.order_id})",
+                        mode=exec_mode,
+                    )
+                    if not self.is_guest_preview:
+                        self.db.record_order_async(
+                            order_id=entry_res.order_id,
+                            symbol=sym,
+                            exchange_id=follower_ex["exchange_id"],
+                            purpose=f"GRID_BBO_LIMIT_{slot_id}",
+                            side=side,
+                            order_type="BBO_LIMIT",
+                            price=entry_res.avg_price or res_px,
+                            requested_qty=est_qty,
+                            filled_qty=0.0,
+                            avg_price=0.0,
+                            status="LIVE",
+                            latency_ms=entry_res.latency_ms,
+                            user_id=self.user_id,
+                        )
+                    self._save_open_strategy_state()
+                    return
                 if entry_res.status == "UNCERTAIN":
                     mode_stats["reconciled_count"] += 1
                     entry_res = await self.executor.reconcile_order(
@@ -8426,6 +8830,10 @@ class BidirectionalSniperEngine:
                 cfg = self.strategies.get(sym)
                 if not cfg:
                     continue
+                if getattr(tracker.strategy, "cycle_phase", "") == "ENTRY_PENDING" and isinstance(
+                    getattr(tracker.strategy, "pending_entry_order", None), dict
+                ):
+                    self._spawn_task(self.close_manual_directional(ManualDirCloseRequest(symbols=[sym])))
                 if any(lv.get("status") == "OPEN" for lv in tracker.levels.values()):
                     self._spawn_task(self._kill_switch_close_symbol_grid(cfg, tracker, cur_mode))
             # Also sweep any UNMANAGED exchange live positions on OKX so Kill Switch closes 100% of exposure!
@@ -8572,11 +8980,16 @@ class BidirectionalSniperEngine:
             grid_snap = grid_tracker.get_snapshot() if (is_grid_strategy(cfg.strategy_type) and grid_tracker) else None
             eff_state = self.symbol_states.get(sym, SniperState.IDLE).value
             if is_grid_strategy(cfg.strategy_type) and grid_snap:
-                eff_state = (
-                    "GRID_HOLDING"
-                    if (grid_snap["open_long_count"] + grid_snap["open_short_count"]) > 0
-                    else "GRID_WATCH"
-                )
+                if (grid_snap["open_long_count"] + grid_snap["open_short_count"]) > 0:
+                    eff_state = "GRID_HOLDING"
+                elif cfg.strategy_type == "MANUAL_DIR_GRID":
+                    eff_state = (
+                        "ENTRY_PENDING"
+                        if grid_snap.get("cycle_phase") == "ENTRY_PENDING"
+                        else "MANUAL_STANDBY"
+                    )
+                else:
+                    eff_state = "GRID_WATCH"
 
             sym_base = sym.split("/")[0].replace(".", "").upper()
             asset_type = (

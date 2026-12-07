@@ -255,6 +255,7 @@ class ManualDirPoolUpdateRequest(BaseModel):
 
 class ManualDirLaunchRequest(BaseModel):
     side: Literal["LONG", "SHORT"] = "LONG"
+    entry_mode: Literal["BBO_LIMIT", "IOC"] = "BBO_LIMIT"
     symbols: Optional[List[str]] = None
     template: Optional[Dict[str, Any]] = None
     sync_template: bool = True
