@@ -165,7 +165,22 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         self.pending_entry_order: Optional[dict] = None  # Resting BBO limit order on exchange
         self.last_cycle_outcome: str = ""  # "" | "TP_STANDBY" | "SL_STANDBY" | "MANUAL_STANDBY"
         self.last_launched_side: str = ""  # "" | "LONG" | "SHORT"
+        self.cycle_realized_pnl: float = 0.0
+        self.last_cycle_exit_reason: str = ""
+        self.last_cycle_exit_price: float = 0.0
+        self.last_cycle_net_pnl: float = 0.0
+        self.last_cycle_closed_ts_ms: int = 0
         self.last_regime_reason = self.default_regime_reason
+
+    def record_cycle_slot_exit(self, net_pnl: float, exit_reason: str, exit_price: float, ts_ms: int = 0):
+        """Tracks cumulative realized PnL and final exit metadata for the current manual directional cycle."""
+        self.cycle_realized_pnl = round(float(self.cycle_realized_pnl or 0.0) + float(net_pnl or 0.0), 4)
+        self.last_cycle_exit_reason = str(exit_reason or "")
+        if float(exit_price or 0.0) > 0:
+            self.last_cycle_exit_price = float(exit_price)
+        self.last_cycle_net_pnl = self.cycle_realized_pnl
+        if int(ts_ms or 0) > 0:
+            self.last_cycle_closed_ts_ms = int(ts_ms)
 
     def get_entry_log_tags(self, side: str) -> Tuple[str, str]:
         return ("方向选择建仓", "顺势买多" if side == "LONG" else "顺势卖空")
@@ -361,6 +376,7 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         self.pending_entry_order = None
         self.last_launched_side = target_side
         self.last_cycle_outcome = ""
+        self.cycle_realized_pnl = 0.0
         self.restart_reason = ""
         self.restart_cooldown_until_mono = 0.0
         self._post_sl_cooldown_until_mono = 0.0
@@ -533,6 +549,7 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
             self.pending_entry_order = None
             self.last_launched_side = self.locked_mode
             self.last_cycle_outcome = ""
+            self.cycle_realized_pnl = 0.0
             side_cn = "做多" if self.locked_mode == "LONG" else "做空"
             self._pending_regime_log = (
                 f"[方向选择建仓] {self.symbol} 手动一键开{side_cn}成交底仓[{slot_id}] @ {entry_price:.{cfg.price_precision}f}，"
@@ -659,6 +676,11 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         data["strategy_type"] = self.strategy_type
         data["last_cycle_outcome"] = self.last_cycle_outcome
         data["last_launched_side"] = self.last_launched_side
+        data["cycle_realized_pnl"] = round(float(self.cycle_realized_pnl or 0.0), 4)
+        data["last_cycle_exit_reason"] = self.last_cycle_exit_reason
+        data["last_cycle_exit_price"] = float(self.last_cycle_exit_price or 0.0)
+        data["last_cycle_net_pnl"] = round(float(self.last_cycle_net_pnl or 0.0), 4)
+        data["last_cycle_closed_ts_ms"] = int(self.last_cycle_closed_ts_ms or 0)
         if self.cycle_phase == "ENTRY_PENDING" and isinstance(self.pending_entry_order, dict):
             data["cycle_phase"] = "ENTRY_PENDING"
             data["pending_entry_order"] = dict(self.pending_entry_order)
@@ -673,6 +695,11 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
             return
         self.last_cycle_outcome = str(data.get("last_cycle_outcome") or "")
         self.last_launched_side = str(data.get("last_launched_side") or "")
+        self.cycle_realized_pnl = round(float(data.get("cycle_realized_pnl") or 0.0), 4)
+        self.last_cycle_exit_reason = str(data.get("last_cycle_exit_reason") or "")
+        self.last_cycle_exit_price = float(data.get("last_cycle_exit_price") or 0.0)
+        self.last_cycle_net_pnl = round(float(data.get("last_cycle_net_pnl") or 0.0), 4)
+        self.last_cycle_closed_ts_ms = int(data.get("last_cycle_closed_ts_ms") or 0)
         self.manual_launch_side = ""
         self.manual_launch_deadline_mono = 0.0
         restored_pending = data.get("pending_entry_order")
@@ -707,4 +734,8 @@ class ManualDirectionalGridStrategy(ReverseOscillatingGridStrategy):
         snap["pending_entry_order"] = dict(self.pending_entry_order) if isinstance(self.pending_entry_order, dict) else None
         snap["last_cycle_outcome"] = self.last_cycle_outcome
         snap["last_launched_side"] = self.last_launched_side
+        snap["last_cycle_exit_reason"] = self.last_cycle_exit_reason
+        snap["last_cycle_exit_price"] = float(self.last_cycle_exit_price or 0.0)
+        snap["last_cycle_net_pnl"] = round(float(self.last_cycle_net_pnl or 0.0), 4)
+        snap["last_cycle_closed_ts_ms"] = int(self.last_cycle_closed_ts_ms or 0)
         return snap

@@ -244,6 +244,7 @@ class BidirectionalSniperEngine:
         # Per-user Manual Directional Grid (`MANUAL_DIR_GRID`) symbol pool & parameter template
         self.manual_dir_pool: List[str] = list(DEFAULT_MANUAL_DIR_POOL_100)
         self.manual_dir_template: Dict[str, Any] = dict(DEFAULT_MANUAL_DIR_TEMPLATE)
+        self.manual_dir_last_launched: List[str] = []
         self._manual_dir_batch_status: Dict[str, Any] = {
             "running": False,
             "batch_id": "",
@@ -999,6 +1000,7 @@ class BidirectionalSniperEngine:
                 else:
                     _, _, mid_now = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=False)
                     tracker.clear_pending_entry_limit(outcome="MANUAL_STANDBY", current_mid=mid_now, cfg=cfg)
+                    self._sync_manual_dir_paused_state(cfg, tracker)
                     if not self.is_guest_preview:
                         self.db.update_order_status_async(ord_id, "CANCELED", filled_qty=0.0, user_id=self.user_id)
                     self._save_open_strategy_state()
@@ -1280,6 +1282,8 @@ class BidirectionalSniperEngine:
                 if not cfg or not tracker or not is_grid_strategy(cfg.strategy_type):
                     continue
                 tracker.restore_state(gdata, cfg)
+                if cfg.strategy_type == "MANUAL_DIR_GRID":
+                    self._sync_manual_dir_paused_state(cfg, tracker)
                 for lv in tracker.levels.values():
                     if lv.get("status") == "OPEN" and float(lv.get("entry_price") or 0.0) > 0:
                         gk = f"{sym}:{lv['slot_id']}"
@@ -1327,6 +1331,10 @@ class BidirectionalSniperEngine:
                             )
                         restored_grid_slots += 1
 
+        if not self.manual_dir_last_launched:
+            seeded_mdg = [s for s, c in self.strategies.items() if c.strategy_type == "MANUAL_DIR_GRID"]
+            if seeded_mdg:
+                self.manual_dir_last_launched = seeded_mdg[:100]
         orphans = self.db.load_open_positions_sync(user_id=self.user_id)
         if restored_grid_slots > 0:
             self.append_log(
@@ -1456,6 +1464,7 @@ class BidirectionalSniperEngine:
                 elif state_es in ("canceled", "mmp_canceled"):
                     _, _, mid_now = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=False)
                     trk_e.clear_pending_entry_limit(outcome="MANUAL_STANDBY", current_mid=mid_now, cfg=cfg_e)
+                    self._sync_manual_dir_paused_state(cfg_e, trk_e)
                     if not self.is_guest_preview:
                         self.db.update_order_status_async(entry_oid, "CANCELED", filled_qty=0.0, user_id=self.user_id)
                     state_changed = True
@@ -2744,12 +2753,16 @@ class BidirectionalSniperEngine:
                             if cfg.strategy_type == "MANUAL_DIR_GRID":
                                 if not use_live_okx:
                                     tracker.pause_to_standby(outcome="MANUAL_STANDBY", current_mid=live_mid, cfg=cfg)
+                                    self._sync_manual_dir_paused_state(cfg, tracker)
                                 else:
                                     tracker.strategy.last_cycle_outcome = "MANUAL_STANDBY"
                                     tracker.strategy.restart_reason = "MANUAL_STANDBY"
                                     tracker.strategy.cycle_phase = "PENDING_RECONCILE"
                                     tracker.strategy.needs_flat_reconcile = True
                                     tracker.strategy.reconcile_verified = False
+                                    if sym not in self._flat_reconcile_inflight:
+                                        self._flat_reconcile_inflight.add(sym)
+                                        self._spawn_task(self._run_symbol_flat_reconcile(cfg, tracker, cur_mode))
                             else:
                                 if not use_live_okx:
                                     tracker.mark_reconcile_verified_clean()
@@ -3800,7 +3813,7 @@ class BidirectionalSniperEngine:
         int_bounds = {
             "leverage": (1, 100),
             "grid_levels": (1, 20),
-            "rev_trail_start_level": (1, 20),
+            "rev_trail_start_level": (0, 20),
             "rev_breakeven_start_level": (0, 20),
         }
         for k, (lo, hi) in int_bounds.items():
@@ -3841,9 +3854,20 @@ class BidirectionalSniperEngine:
             else:
                 self.manual_dir_pool = list(DEFAULT_MANUAL_DIR_POOL_100)
             self.manual_dir_template = self._sanitize_manual_dir_template(saved.get("template"))
+            raw_last = saved.get("last_launched_symbols")
+            if isinstance(raw_last, list):
+                seen_l: set[str] = set()
+                cleaned_l: List[str] = []
+                for s in raw_last:
+                    ns = self._normalize_okx_swap_input(str(s))
+                    if ns and ns not in seen_l:
+                        seen_l.add(ns)
+                        cleaned_l.append(ns)
+                self.manual_dir_last_launched = cleaned_l[:100]
         else:
             self.manual_dir_pool = list(DEFAULT_MANUAL_DIR_POOL_100)
             self.manual_dir_template = dict(DEFAULT_MANUAL_DIR_TEMPLATE)
+            self.manual_dir_last_launched = []
 
     def _save_manual_dir_pool_sync(self):
         self._bump_state_rev()
@@ -3855,12 +3879,55 @@ class BidirectionalSniperEngine:
                 {
                     "symbols": list(self.manual_dir_pool),
                     "template": dict(self.manual_dir_template),
+                    "last_launched_symbols": list(self.manual_dir_last_launched[:100]),
                     "updated_at": wall_ms(),
                 },
                 user_id=self.user_id,
             )
         except Exception:
             pass
+
+    def _sync_manual_dir_paused_state(
+        self,
+        cfg: Optional[SymbolStrategy],
+        tracker: Optional[LongShortGridTracker],
+    ):
+        """
+        Keeps `cfg.is_running` & `cfg.auto_disabled_reason` synchronized with `MANUAL_DIR_GRID`
+        STANDBY pauses (after TP, Global SL, manual close, cancel, or launch failure) so Analytics
+        cards, Watchlist, and Radar immediately show the symbol as paused (`is_running=False`).
+        """
+        if cfg is None or tracker is None or cfg.strategy_type != "MANUAL_DIR_GRID":
+            return
+        st_obj = tracker.strategy
+        phase = str(getattr(st_obj, "cycle_phase", "STANDBY") or "STANDBY")
+        locked = str(getattr(st_obj, "locked_mode", "NONE") or "NONE")
+        if (
+            phase == "STANDBY"
+            and locked == "NONE"
+            and not tracker._has_active_slots()
+            and not tracker.needs_post_cycle_flat_reconcile()
+            and not isinstance(getattr(st_obj, "pending_entry_order", None), dict)
+        ):
+            outcome = str(getattr(st_obj, "last_cycle_outcome", "") or "")
+            reason_map = {
+                "TP_STANDBY": "多空一键开仓已止盈自动暂停待命",
+                "SL_STANDBY": "多空一键开仓已全局止损自动暂停待命",
+                "MANUAL_STANDBY": "多空一键开仓已手动平仓/撤单暂停待命",
+                "LAUNCH_FAILED": "多空一键开仓首单未成，已退回暂停待命",
+                "LAUNCH_ABORTED": "多空一键开仓已中止，退回暂停待命",
+            }
+            target_reason = reason_map.get(outcome, "多空一键开仓暂停待命（等待手动点击开多/开空）")
+            changed = bool(cfg.is_running) or (cfg.auto_disabled_reason != target_reason)
+            cfg.is_running = False
+            cfg.auto_disabled_reason = target_reason
+            if changed:
+                if not self.is_guest_preview and self.user_id > 0:
+                    try:
+                        self.db.upsert_symbol_sync(cfg, user_id=self.user_id)
+                    except Exception:
+                        pass
+                self._bump_state_rev()
 
     @staticmethod
     def _infer_manual_dir_category_and_name(sym: str, spec: Optional[dict] = None) -> Tuple[str, str]:
@@ -4048,6 +4115,10 @@ class BidirectionalSniperEngine:
             cycle_phase = "STANDBY"
             last_cycle_outcome = ""
             last_launched_side = ""
+            last_cycle_exit_reason = ""
+            last_cycle_exit_price = 0.0
+            last_cycle_net_pnl = 0.0
+            last_cycle_closed_ts_ms = 0
             pending_entry_price = 0.0
             pending_entry_order_id = ""
 
@@ -4070,6 +4141,10 @@ class BidirectionalSniperEngine:
                 cycle_phase = str(snap.get("cycle_phase") or "STANDBY")
                 last_cycle_outcome = str(snap.get("last_cycle_outcome") or "")
                 last_launched_side = str(snap.get("last_launched_side") or "")
+                last_cycle_exit_reason = str(snap.get("last_cycle_exit_reason") or "")
+                last_cycle_exit_price = float(snap.get("last_cycle_exit_price") or 0.0)
+                last_cycle_net_pnl = round(float(snap.get("last_cycle_net_pnl") or 0.0), 4)
+                last_cycle_closed_ts_ms = int(snap.get("last_cycle_closed_ts_ms") or 0)
                 p_ord_s = snap.get("pending_entry_order")
                 if isinstance(p_ord_s, dict) and cycle_phase == "ENTRY_PENDING":
                     pending_entry_price = float(p_ord_s.get("limit_price") or 0.0)
@@ -4162,6 +4237,10 @@ class BidirectionalSniperEngine:
                     "pending_entry_order_id": pending_entry_order_id,
                     "last_cycle_outcome": last_cycle_outcome,
                     "last_launched_side": last_launched_side,
+                    "last_cycle_exit_reason": last_cycle_exit_reason,
+                    "last_cycle_exit_price": last_cycle_exit_price,
+                    "last_cycle_net_pnl": last_cycle_net_pnl,
+                    "last_cycle_closed_ts_ms": last_cycle_closed_ts_ms,
                     "open_slots": open_slots,
                     "notional_usdt": round(notional_usdt, 2),
                     "unrealized_usdt": round(unrealized_usdt, 4),
@@ -4183,6 +4262,7 @@ class BidirectionalSniperEngine:
             "engine_boot_id": self._boot_id,
             "state_rev": self._state_rev,
             "pool": items,
+            "last_launched_symbols": list(self.manual_dir_last_launched),
             "summary": summary,
             "template": tpl,
             "default_pool_size": len(DEFAULT_MANUAL_DIR_POOL_100),
@@ -4732,9 +4812,13 @@ class BidirectionalSniperEngine:
                 "error": "没有可执行开仓的标的（全部已有持仓、受其他策略保护或低于 OKX 最小开仓额）",
             }
 
-        # Persist any user-edited template passed with launch so subsequent views stay 100% consistent
+        # Persist any user-edited template AND remember this launch cohort for quick re-selection after pause
+        launched_order = [it["symbol"] for it in eligible]
+        if launched_order:
+            self.manual_dir_last_launched = list(dict.fromkeys(launched_order))[:100]
         if isinstance(req.template, dict):
             self.manual_dir_template = dict(tpl)
+        if launched_order or isinstance(req.template, dict):
             self._save_manual_dir_pool_sync()
 
         # Register / activate all eligible MANUAL_DIR_GRID configs BEFORE firing wave entries
@@ -4856,6 +4940,7 @@ class BidirectionalSniperEngine:
                     except Exception as exc:
                         if not tracker._has_active_slots():
                             tracker.pause_to_standby(outcome="LAUNCH_FAILED", current_mid=mid_now, cfg=cfg)
+                            self._sync_manual_dir_paused_state(cfg, tracker)
                         return {"symbol": sym, "status": "FAILED", "message": f"{type(exc).__name__}: {str(exc)[:80]}"}
 
                     lv = tracker.levels.get(last_base_sid) or {}
@@ -4894,6 +4979,7 @@ class BidirectionalSniperEngine:
 
                 if not tracker._has_active_slots() and getattr(tracker.strategy, "cycle_phase", "") == "LAUNCHING":
                     tracker.pause_to_standby(outcome="LAUNCH_FAILED", current_mid=mid_now, cfg=cfg)
+                    self._sync_manual_dir_paused_state(cfg, tracker)
                 exact_err = str(self._last_grid_entry_error.pop(sym, "") or "").strip()
                 return {
                     "symbol": sym,
@@ -5052,6 +5138,7 @@ class BidirectionalSniperEngine:
             elif getattr(tracker.strategy, "cycle_phase", "") == "LAUNCHING":
                 _, _, mid = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=False)
                 tracker.pause_to_standby(outcome="MANUAL_STANDBY", current_mid=mid, cfg=cfg)
+                self._sync_manual_dir_paused_state(cfg, tracker)
                 aborted_launching.append(sym)
 
         if not targets and not pending_cancels and not aborted_launching:
@@ -5087,6 +5174,7 @@ class BidirectionalSniperEngine:
                 else:
                     _, _, mid_p = self._resolve_live_bbo_for_symbol(sym, allow_default_fallback=False)
                     trk_p.clear_pending_entry_limit(outcome="MANUAL_STANDBY", current_mid=mid_p, cfg=cfg_p)
+                    self._sync_manual_dir_paused_state(cfg_p, trk_p)
                     if not self.is_guest_preview and ord_id:
                         self.db.update_order_status_async(ord_id, "CANCELED", filled_qty=0.0, user_id=self.user_id)
                     canceled_pending += 1
@@ -5854,10 +5942,11 @@ class BidirectionalSniperEngine:
             self.append_log("INFO", sym, regime_msg, mode=cur_mode)
             self._save_open_strategy_state()
 
-        # Post-cycle flat reconciliation & residual cleanup (REVERSE_GRID restart gate)
+        # Post-cycle flat reconciliation & residual cleanup (REVERSE_GRID / MANUAL_DIR_GRID restart gate)
         if tracker.needs_post_cycle_flat_reconcile():
             if cur_mode != "LIVE":
                 tracker.mark_reconcile_verified_clean()
+                self._sync_manual_dir_paused_state(cfg, tracker)
             else:
                 if not hasattr(self, "_flat_reconcile_inflight"):
                     self._flat_reconcile_inflight: set[str] = set()
@@ -6339,6 +6428,7 @@ class BidirectionalSniperEngine:
                         tracker.mark_entry_missed(slot_id, backoff_ms=60_000.0)
                         if cfg.strategy_type == "MANUAL_DIR_GRID" and getattr(tracker.strategy, "cycle_phase", "") == "LAUNCHING":
                             tracker.pause_to_standby(outcome="LAUNCH_ABORTED", cfg=cfg)
+                            self._sync_manual_dir_paused_state(cfg, tracker)
                         now_m = mono_ms()
                         if now_m - self._grid_block_log_ts.get(sym, 0.0) >= 300_000.0:
                             self._grid_block_log_ts[sym] = now_m
@@ -7405,6 +7495,7 @@ class BidirectionalSniperEngine:
                             self._accumulate_trade_into_stats(r_tr, is_historical=False, mode_override=exec_mode)
                             tracker.total_net_pnl = round(tracker.total_net_pnl + r_net, 4)
                     tracker.mark_reconcile_verified_clean()
+                    self._sync_manual_dir_paused_state(cfg, tracker)
                     self.exchange_live_positions.pop(f"{sym}:LONG", None)
                     self.exchange_live_positions.pop(f"{sym}:SHORT", None)
                     lvl = "WARN" if res.get("cleaned") else "INFO"
@@ -7584,6 +7675,8 @@ class BidirectionalSniperEngine:
             defer_check=has_other_active_legs,
         )
         tracker.mark_exited(slot_id, net_pnl, is_sl=is_sl_exit)
+        if hasattr(tracker.strategy, "record_cycle_slot_exit"):
+            tracker.strategy.record_cycle_slot_exit(net_pnl, exit_reason, exit_avg, int(trade_record.get("signal_ts_ms") or wall_ms()))
         self.active_grid_positions.pop(gk, None)
         self._uncertain_grid_notional.pop(gk, None)
         if exec_mode == "LIVE" and not self.is_guest_preview and self._has_running_loop():
@@ -7597,6 +7690,7 @@ class BidirectionalSniperEngine:
         if tracker.needs_post_cycle_flat_reconcile():
             if exec_mode != "LIVE":
                 tracker.mark_reconcile_verified_clean()
+                self._sync_manual_dir_paused_state(cfg, tracker)
             else:
                 if not hasattr(self, "_flat_reconcile_inflight"):
                     self._flat_reconcile_inflight: set[str] = set()
@@ -9226,6 +9320,7 @@ class BidirectionalSniperEngine:
                 4,
             )
             tel = symbols_telemetry.get(sym, {})
+            grid_tel = tel.get("grid") or {}
             symbol_pnl_breakdown.append(
                 {
                     "symbol": sym,
@@ -9234,6 +9329,11 @@ class BidirectionalSniperEngine:
                     "is_monitored": cfg is not None,
                     "is_running": bool(cfg.is_running) if cfg else False,
                     "auto_disabled_reason": (cfg.auto_disabled_reason or "") if cfg else "",
+                    "last_cycle_outcome": str(grid_tel.get("last_cycle_outcome") or ""),
+                    "last_cycle_exit_reason": str(grid_tel.get("last_cycle_exit_reason") or ""),
+                    "last_cycle_exit_price": float(grid_tel.get("last_cycle_exit_price") or 0.0),
+                    "last_cycle_net_pnl": round(float(grid_tel.get("last_cycle_net_pnl") or 0.0), 4),
+                    "last_cycle_closed_ts_ms": int(grid_tel.get("last_cycle_closed_ts_ms") or 0),
                     "direction": cfg.direction if cfg else "BOTH",
                     "order_usdt": float(cfg.order_usdt) if cfg else 300.0,
                     "leverage": int(cfg.leverage) if cfg else 5,

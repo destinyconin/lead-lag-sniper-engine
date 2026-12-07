@@ -880,6 +880,10 @@ const EXIT_BADGE_MAP = {
     text: '条件止损兜底平仓',
     cls: 'bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/40',
   },
+  GRID_RECONCILE_RESIDUAL: {
+    text: '对账残仓清零',
+    cls: 'bg-sky-500/15 text-sky-600 dark:text-sky-300 border-sky-500/35',
+  },
   TREND_TRAIL_TP: {
     text: '顺势追踪止盈',
     cls: 'bg-teal-500/15 text-teal-600 dark:text-teal-300 border-teal-500/30',
@@ -9433,6 +9437,10 @@ export default function App() {
                                   ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
                                   : item.is_running
                                   ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                                  : item.last_cycle_outcome === 'TP_STANDBY'
+                                  ? 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
+                                  : item.last_cycle_outcome === 'SL_STANDBY'
+                                  ? 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
                                   : 'surface-card text-dim'
                               }`}
                             >
@@ -9442,10 +9450,22 @@ export default function App() {
                                     ? 'bg-sky-500 animate-ping'
                                     : item.is_running
                                     ? 'bg-emerald-500'
+                                    : item.last_cycle_outcome === 'TP_STANDBY'
+                                    ? 'bg-teal-500'
+                                    : item.last_cycle_outcome === 'SL_STANDBY'
+                                    ? 'bg-amber-500'
                                     : 'bg-slate-400'
                                 }`}
                               />
-                              {item.is_running ? stateText : '已暂停'}
+                              {item.is_running
+                                ? stateText
+                                : item.last_cycle_outcome === 'TP_STANDBY'
+                                ? '已止盈暂停'
+                                : item.last_cycle_outcome === 'SL_STANDBY'
+                                ? '已止损暂停'
+                                : item.last_cycle_outcome === 'MANUAL_STANDBY'
+                                ? '已平仓暂停'
+                                : '已暂停'}
                             </span>
                           </div>
 
@@ -9596,14 +9616,37 @@ export default function App() {
                                 </button>
                               )
                             ) : (
-                              <button
-                                type="button"
-                                disabled
-                                className="w-full py-1.5 px-3 rounded-full text-xs font-semibold surface-card text-dim opacity-75 cursor-default flex items-center justify-center gap-1.5"
-                              >
-                                <PauseCircle className="w-3.5 h-3.5 shrink-0" />
-                                <span>已暂停运行</span>
-                              </button>
+                              <div className="space-y-1">
+                                <button
+                                  type="button"
+                                  disabled
+                                  className="w-full py-1.5 px-3 rounded-full text-xs font-semibold surface-card text-dim opacity-80 cursor-default flex items-center justify-center gap-1.5"
+                                >
+                                  <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+                                  <span>
+                                    {item.last_cycle_outcome === 'TP_STANDBY'
+                                      ? '已止盈自动暂停'
+                                      : item.last_cycle_outcome === 'SL_STANDBY'
+                                      ? '已止损自动暂停'
+                                      : item.last_cycle_outcome === 'MANUAL_STANDBY'
+                                      ? '已平仓暂停待命'
+                                      : '已暂停运行'}
+                                  </span>
+                                </button>
+                                {item.last_cycle_exit_reason && Number(item.last_cycle_exit_price || 0) > 0 && (
+                                  <div className="text-[10px] font-mono text-dim text-center truncate">
+                                    {(EXIT_BADGE_MAP[
+                                      String(item.last_cycle_exit_reason).replace(
+                                        /_(?:LONG|SHORT)?_?(?:Q|QS|C|CS|[LS]\d+)$/i,
+                                        ''
+                                      )
+                                    ]?.text || item.last_cycle_exit_reason)}{' '}
+                                    @ {item.last_cycle_exit_price} (
+                                    {Number(item.last_cycle_net_pnl || 0) >= 0 ? '+' : ''}
+                                    {Number(item.last_cycle_net_pnl || 0).toFixed(3)}U)
+                                  </div>
+                                )}
+                              </div>
                             )}
                           </div>
                         )}

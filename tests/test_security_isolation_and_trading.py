@@ -9892,6 +9892,137 @@ def test_monotonic_snapshot_state_rev_and_mutation_sync_endpoints():
             assert d_pool["state_rev"] >= rev
 
 
+def test_manual_dir_standby_is_running_sync_exit_summary_and_last_launched_persistence():
+    """
+    Regression test for MANUAL_DIR_GRID post-cycle pause visibility & convenience:
+    1) `_sanitize_manual_dir_template` preserves `rev_trail_start_level=0` (top-level trigger) instead of clamping to 1.
+    2) When a MANUAL_DIR_GRID symbol closes via TP/SL or manual close and enters STANDBY, `cfg.is_running`
+       automatically flips to `False` in memory, SQLite, and `symbol_pnl_breakdown` (so Analytics cards
+       immediately display paused / hide under '仅看运行中币种').
+    3) Cycle exit metadata (`last_cycle_exit_reason`, `last_cycle_exit_price`, `last_cycle_net_pnl`,
+       `last_cycle_closed_ts_ms`) and `last_launched_symbols` are persisted across engine restarts.
+    4) Startup reconcile auto-heals legacy rows stuck with `cycle_phase='STANDBY'` and `is_running=True`.
+    5) Re-clicking one-click launch on a paused STANDBY symbol cleanly re-enables `is_running=True`.
+    """
+    from backend.models import ManualDirCloseRequest, ManualDirLaunchRequest
+    from backend.sniper_engine import BidirectionalSniperEngine
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "manual_standby_sync.db")
+            adb = AsyncDatabaseManager(db_path=db_path)
+            adb.init_sync()
+            adb.ensure_user_workspace_sync(709)
+            eng = BidirectionalSniperEngine(adb, user_id=709)
+            eng.risk_config = GlobalRiskConfig(trading_mode="SHADOW", feed_source="REAL_WS", max_exposure_usdt=5000.0)
+            eng.risk_config.shadow_adverse_selection_prob = 0.0
+            eng.trading_active_by_mode["SHADOW"] = True
+            eng._owner_is_admin = True
+
+            # 1) rev_trail_start_level=0 MUST NOT be clamped to 1!
+            san = eng._sanitize_manual_dir_template({"rev_trail_start_level": 0, "rev_max_level_mode": "TRAIL_ONLY"})
+            assert san["rev_trail_start_level"] == 0
+            assert san["rev_max_level_mode"] == "TRAIL_ONLY"
+
+            # 2) Launch BTC & ETH LONG -> remembers last_launched_symbols in SQLite
+            for sym, px in (("BTC/USDT:USDT", 50000.0), ("ETH/USDT:USDT", 2000.0)):
+                eng.gateway.real_follower_bbo[sym] = (px - 1.0, px + 1.0, 10.0, 10.0)
+            l_res = await eng.launch_manual_directional(
+                ManualDirLaunchRequest(
+                    side="LONG",
+                    entry_mode="IOC",
+                    symbols=["BTC/USDT:USDT", "ETH/USDT:USDT"],
+                    template={"order_usdt": 20.0, "leverage": 5, "rev_trail_start_level": 0, "rev_max_level_mode": "TRAIL_ONLY"},
+                    dry_run=False,
+                )
+            )
+            assert l_res["ok"] is True and l_res["filled_count"] == 2
+            assert eng.strategies["BTC/USDT:USDT"].is_running is True
+            assert eng.manual_dir_last_launched == ["BTC/USDT:USDT", "ETH/USDT:USDT"]
+
+            # 3) Finalize BTC via GRID_TRAIL_TP -> enters TP_STANDBY -> cfg.is_running MUST flip to False!
+            btc_cfg = eng.strategies["BTC/USDT:USDT"]
+            btc_trk = eng.grid_trackers["BTC/USDT:USDT"]
+            q_lv = dict(btc_trk.levels["Q"])
+            btc_trk.levels["Q"]["status"] = "EXITING"
+            eng._finalize_grid_slot_trade(
+                cfg=btc_cfg,
+                tracker=btc_trk,
+                lv=q_lv,
+                exit_avg=50600.0,
+                is_maker=False,
+                exit_reason="GRID_TRAIL_TP",
+                order_id="trail-btc-1",
+                latency_ms=15.0,
+                exec_mode="SHADOW",
+            )
+            assert btc_trk.strategy.cycle_phase == "STANDBY"
+            assert btc_trk.strategy.last_cycle_outcome == "TP_STANDBY"
+            assert btc_cfg.is_running is False
+            assert "止盈" in (btc_cfg.auto_disabled_reason or "")
+            assert btc_trk.strategy.last_cycle_exit_reason == "GRID_TRAIL_TP"
+            assert abs(btc_trk.strategy.last_cycle_exit_price - 50600.0) < 1e-6
+            assert btc_trk.strategy.last_cycle_net_pnl > 0
+
+            # Verify dashboard snapshot Analytics card reflects is_running=False + TP_STANDBY metadata!
+            snap = eng.build_dashboard_snapshot()
+            btc_card = next(r for r in snap["stats"]["symbol_pnl_breakdown"] if r["symbol"] == "BTC/USDT:USDT")
+            assert btc_card["is_running"] is False
+            assert btc_card["last_cycle_outcome"] == "TP_STANDBY"
+            assert btc_card["last_cycle_exit_reason"] == "GRID_TRAIL_TP"
+            assert abs(btc_card["last_cycle_exit_price"] - 50600.0) < 1e-6
+
+            # Verify pool status exposes last_launched_symbols + exit details
+            ps = eng.get_manual_dir_pool_status()
+            assert ps["last_launched_symbols"] == ["BTC/USDT:USDT", "ETH/USDT:USDT"]
+            btc_pool_item = next(r for r in ps["pool"] if r["symbol"] == "BTC/USDT:USDT")
+            assert btc_pool_item["status"] == "TP_STANDBY"
+            assert btc_pool_item["eligible_now"] is True
+            assert btc_pool_item["last_cycle_exit_reason"] == "GRID_TRAIL_TP"
+            assert abs(btc_pool_item["last_cycle_exit_price"] - 50600.0) < 1e-6
+
+            # Close ETH manually -> MANUAL_STANDBY also sets is_running=False!
+            c_res = await eng.close_manual_directional(ManualDirCloseRequest(symbols=["ETH/USDT:USDT"]))
+            assert c_res["ok"] is True
+            assert eng.strategies["ETH/USDT:USDT"].is_running is False
+
+            # 4) Simulate legacy dirty DB row (BTC is_running=True while saved grid_state is TP_STANDBY)
+            eng._save_open_strategy_state(sync=True)
+            dirty_btc = btc_cfg.model_copy(update={"is_running": True, "auto_disabled_reason": None})
+            adb.upsert_symbol_sync(dirty_btc, user_id=709)
+
+            eng2 = BidirectionalSniperEngine(adb, user_id=709)
+            eng2._load_manual_dir_pool_sync()
+            for sc in adb.load_symbols_sync(user_id=709):
+                eng2._register_symbol_internal(sc)
+            assert eng2.strategies["BTC/USDT:USDT"].is_running is True
+            await eng2._reconcile_startup_positions()
+            # Startup reconcile auto-healed BTC to is_running=False and restored last_launched_symbols & exit metadata!
+            assert eng2.strategies["BTC/USDT:USDT"].is_running is False
+            assert eng2.manual_dir_last_launched == ["BTC/USDT:USDT", "ETH/USDT:USDT"]
+            assert eng2.grid_trackers["BTC/USDT:USDT"].strategy.last_cycle_exit_reason == "GRID_TRAIL_TP"
+            assert abs(eng2.grid_trackers["BTC/USDT:USDT"].strategy.last_cycle_exit_price - 50600.0) < 1e-6
+
+            # 5) Re-launching paused BTC cleanly re-enables is_running=True!
+            eng2.risk_config.trading_mode = "SHADOW"
+            eng2.risk_config.shadow_adverse_selection_prob = 0.0
+            eng2.trading_active_by_mode["SHADOW"] = True
+            eng2._owner_is_admin = True
+            eng2.gateway.real_follower_bbo["BTC/USDT:USDT"] = (50100.0, 50102.0, 10.0, 10.0)
+            relaunch = await eng2.launch_manual_directional(
+                ManualDirLaunchRequest(side="SHORT", entry_mode="IOC", symbols=["BTC/USDT:USDT"], dry_run=False)
+            )
+            assert relaunch["ok"] is True and relaunch["filled_count"] == 1
+            assert eng2.strategies["BTC/USDT:USDT"].is_running is True
+            assert eng2.strategies["BTC/USDT:USDT"].auto_disabled_reason is None
+
+            await eng.executor.aclose()
+            await eng2.executor.aclose()
+
+    asyncio.run(_run())
+
+
+
 
 
 
