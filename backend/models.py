@@ -213,9 +213,13 @@ class GlobalRiskConfig(BaseModel):
 
 class BatchSymbolUpdateRequest(BaseModel):
     action: Literal["validate", "apply"] = "validate"
-    strategy_filter: Literal["ALL_GRID", "MANUAL_DIR_GRID", "TREND_GRID", "LONG_SHORT_GRID", "REVERSE_GRID", "ALL"] = "ALL_GRID"
+    strategy_filter: Literal["ALL_GRID", "MANUAL_DIR_GRID", "TREND_GRID", "LONG_SHORT_GRID", "REVERSE_GRID", "LEAD_LAG", "ALL"] = "ALL_GRID"
+    symbols: Optional[List[str]] = None
     only_running: bool = False
     order_usdt: Optional[float] = Field(default=None, ge=5.0, le=500_000.0, allow_inf_nan=False)
+    leverage: Optional[int] = Field(default=None, ge=1, le=50)
+    grid_side_mode: Optional[Literal["LONG_SHORT", "LONG_ONLY", "SHORT_ONLY"]] = None
+    direction: Optional[Literal["BOTH", "LONG_ONLY", "SHORT_ONLY"]] = None
     grid_levels: Optional[int] = Field(default=None, ge=1, le=30)
     grid_step_pct: Optional[float] = Field(default=None, ge=0.0005, le=0.20, allow_inf_nan=False)
     grid_take_profit_pct: Optional[float] = Field(default=None, ge=0.0005, le=0.25, allow_inf_nan=False)
@@ -234,6 +238,11 @@ class BatchSymbolUpdateRequest(BaseModel):
     rev_trail_retracement_pct: Optional[float] = Field(default=None, ge=0.0005, le=0.50, allow_inf_nan=False)
     rev_max_level_mode: Optional[Literal["CAP_TP", "TRAIL_ONLY"]] = None
     rev_breakeven_start_level: Optional[int] = Field(default=None, ge=0, le=30)
+    window_ms: Optional[int] = Field(default=None, ge=20, le=5000)
+    min_jump_pct: Optional[float] = Field(default=None, ge=0.0005, le=0.20, allow_inf_nan=False)
+    adaptive_z_score: Optional[float] = Field(default=None, ge=0.5, le=20.0, allow_inf_nan=False)
+    take_profit_pct: Optional[float] = Field(default=None, ge=0.0002, le=0.25, allow_inf_nan=False)
+    stop_loss_pct: Optional[float] = Field(default=None, ge=0.0005, le=0.50, allow_inf_nan=False)
     auto_fix_anomalies: bool = True
 
 

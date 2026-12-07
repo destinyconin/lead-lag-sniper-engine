@@ -9516,6 +9516,81 @@ def test_okx_multi_currency_margin_parsing_and_launch_error_surfacing():
     asyncio.run(_run_fail_surface())
 
 
+def test_scoped_batch_update_by_symbols_leverage_and_lead_lag():
+    """
+    Verifies strategy-first workspace backend batch capabilities:
+    1) Passing explicit `symbols=[...]` updates ONLY those checked symbols inside the strategy.
+    2) `leverage` and `grid_side_mode` are applied cleanly on batch update.
+    3) `strategy_filter='LEAD_LAG'` updates ONLY LEAD_LAG symbols (`order_usdt`, `leverage`, `direction`, `take_profit_pct`, `stop_loss_pct`)
+       without touching any grid strategy symbols.
+    """
+    from backend.sniper_engine import BidirectionalSniperEngine
+    from backend.models import BatchSymbolUpdateRequest
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = AsyncDatabaseManager(db_path=os.path.join(tmpdir, "scoped_batch.db"))
+            adb.init_sync()
+            adb.ensure_user_workspace_sync(703)
+            eng = BidirectionalSniperEngine(adb, user_id=703)
+            eng.add_or_update_symbol(
+                SymbolStrategy(symbol="BTC/USDT:USDT", strategy_type="REVERSE_GRID", order_usdt=10.0, leverage=5, grid_side_mode="LONG_SHORT")
+            )
+            eng.add_or_update_symbol(
+                SymbolStrategy(symbol="ETH/USDT:USDT", strategy_type="REVERSE_GRID", order_usdt=10.0, leverage=5, grid_side_mode="LONG_SHORT")
+            )
+            eng.add_or_update_symbol(
+                SymbolStrategy(symbol="SOL/USDT:USDT", strategy_type="LEAD_LAG", order_usdt=25.0, leverage=3, direction="BOTH", take_profit_pct=0.0025, stop_loss_pct=0.0035)
+            )
+
+            # 1) Targeted symbols batch update inside REVERSE_GRID -> updates ONLY BTC, leaves ETH & SOL untouched!
+            r1 = eng.validate_and_batch_update_symbols(
+                BatchSymbolUpdateRequest(
+                    action="apply",
+                    strategy_filter="REVERSE_GRID",
+                    symbols=["BTC/USDT:USDT"],
+                    order_usdt=22.0,
+                    leverage=8,
+                    grid_side_mode="LONG_ONLY",
+                    auto_fix_anomalies=False,
+                )
+            )
+            assert r1["scanned_count"] == 1
+            assert r1["updated_count"] == 1
+            assert eng.strategies["BTC/USDT:USDT"].order_usdt == 22.0
+            assert eng.strategies["BTC/USDT:USDT"].leverage == 8
+            assert eng.strategies["BTC/USDT:USDT"].grid_side_mode == "LONG_ONLY"
+            assert eng.strategies["ETH/USDT:USDT"].order_usdt == 10.0
+            assert eng.strategies["ETH/USDT:USDT"].leverage == 5
+            assert eng.strategies["SOL/USDT:USDT"].order_usdt == 25.0
+
+            # 2) LEAD_LAG scoped batch update -> updates ONLY SOL, leaves BTC & ETH untouched!
+            r2 = eng.validate_and_batch_update_symbols(
+                BatchSymbolUpdateRequest(
+                    action="apply",
+                    strategy_filter="LEAD_LAG",
+                    order_usdt=40.0,
+                    leverage=6,
+                    direction="SHORT_ONLY",
+                    take_profit_pct=0.004,
+                    stop_loss_pct=0.006,
+                    auto_fix_anomalies=False,
+                )
+            )
+            assert r2["scanned_count"] == 1
+            assert r2["updated_count"] == 1
+            assert eng.strategies["SOL/USDT:USDT"].order_usdt == 40.0
+            assert eng.strategies["SOL/USDT:USDT"].leverage == 6
+            assert eng.strategies["SOL/USDT:USDT"].direction == "SHORT_ONLY"
+            assert abs(eng.strategies["SOL/USDT:USDT"].take_profit_pct - 0.004) < 1e-6
+            assert abs(eng.strategies["SOL/USDT:USDT"].stop_loss_pct - 0.006) < 1e-6
+            assert eng.strategies["BTC/USDT:USDT"].order_usdt == 22.0
+            await eng.executor.aclose()
+
+    asyncio.run(_run())
+
+
+
 
 
 

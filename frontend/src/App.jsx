@@ -390,6 +390,61 @@ const STRATEGY_LABEL_MAP = {
   MANUAL_DIR_GRID: '多空选择',
 };
 
+const STRATEGY_WORKSPACE_TABS = [
+  {
+    id: 'REVERSE_GRID',
+    label: '多空震荡网格',
+    shortLabel: '多空震荡',
+    tagline: '涨破锁多 · 跌破锁空',
+    desc: '涨破 L1 锁定多头、跌破 S1 锁定空头，逆向震荡逐格 Maker 挂单止盈 + 顺势加仓组移动止盈 + 深跌全局保本',
+    icon: Layers,
+    activeCls: 'bg-teal-600 text-white shadow-sm',
+    badgeCls: 'bg-teal-500/15 text-teal-700 dark:text-teal-300',
+  },
+  {
+    id: 'MANUAL_DIR_GRID',
+    label: '多空一键开仓',
+    shortLabel: '一键多空',
+    tagline: 'OKX前100池一键开多/空',
+    desc: '内置 OKX 市值前 100 合约池（美股 + 加密），仅手动一键开多/开空建仓，止盈/止损后自动暂停待命',
+    icon: Activity,
+    activeCls: 'bg-indigo-600 text-white shadow-sm',
+    badgeCls: 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300',
+  },
+  {
+    id: 'TREND_GRID',
+    label: '顺势突破网格',
+    shortLabel: '顺势突破',
+    tagline: '涨破追多 · 追踪止盈',
+    desc: '涨破死区/布林带上轨追多、跌破下轨追空，递减金字塔重底仓 + 利弗莫尔保本上移止损 + 移动追踪止盈',
+    icon: TrendingUp,
+    activeCls: 'bg-violet-600 text-white shadow-sm',
+    badgeCls: 'bg-violet-500/15 text-violet-700 dark:text-violet-300',
+  },
+  {
+    id: 'LONG_SHORT_GRID',
+    label: '传统震荡网格',
+    shortLabel: '传统网格',
+    tagline: '跌破接多 · 涨破开空',
+    desc: '中心价格上下对称铺网，跌破买多、涨破开空，逐格 Maker 挂单固定止盈捕获箱体震荡收益',
+    icon: Grid,
+    activeCls: 'bg-sky-600 text-white shadow-sm',
+    badgeCls: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
+  },
+  {
+    id: 'LEAD_LAG',
+    label: '跨所脉冲狙击',
+    shortLabel: '脉冲狙击',
+    tagline: '高频价差毫秒狙击',
+    desc: '监听领先交易所毫秒级瞬时脉冲，跟随所滑点保留价 IOC 狙击 + 动态收敛 β 退出',
+    icon: Zap,
+    activeCls: 'bg-[#0f1419] text-white dark:bg-gradient-to-r dark:from-[#ebd0a3] dark:to-[#c69854] dark:text-[#12100d] shadow-sm',
+    badgeCls: 'bg-slate-500/15 text-sub',
+  },
+];
+
+const STRATEGY_WORKSPACE_ID_SET = new Set(STRATEGY_WORKSPACE_TABS.map((t) => t.id));
+
 const EXCHANGE_SHORT_LABEL_MAP = {
   okx: 'OKX',
   binanceusdm: '币安',
@@ -1019,9 +1074,10 @@ export default function App() {
   const [batchReport, setBatchReport] = useState(null);
   const [autoLinkGridParams, setAutoLinkGridParams] = useState(true);
   const [batchForm, setBatchForm] = useState({
-    strategy_filter: 'ALL_GRID',
+    strategy_filter: 'REVERSE_GRID',
     only_running: false,
     order_usdt_str: '',
+    leverage_str: '',
     grid_levels_str: '',
     grid_step_pct_str: '',
     grid_take_profit_pct_str: '',
@@ -1033,6 +1089,9 @@ export default function App() {
     sl_trigger_px_type_mode: 'keep',
     rev_max_level_mode_mode: 'keep',
     rev_breakeven_start_level_mode: 'keep',
+    ll_take_profit_pct_str: '',
+    ll_stop_loss_pct_str: '',
+    ll_direction_mode: 'keep',
     auto_fix_anomalies: true,
     auto_link_batch: true,
   });
@@ -1100,11 +1159,23 @@ export default function App() {
     [authHeaders]
   );
 
-  const [quickManualLaunchingKey, setQuickManualLaunchingKey] = useState('');
   const [togglingSymbolKey, setTogglingSymbolKey] = useState('');
   const [symbolPauseConfirmSym, setSymbolPauseConfirmSym] = useState('');
   const [batchPauseLoading, setBatchPauseLoading] = useState(false);
   const [batchPausePopover, setBatchPausePopover] = useState(null); // null | 'pause' | 'resume'
+  const [activeStrategyTab, setActiveStrategyTab] = useState(() => {
+    try {
+      const saved = localStorage.getItem('sniper_active_strategy_tab');
+      if (saved && STRATEGY_WORKSPACE_ID_SET.has(saved)) return saved;
+    } catch {}
+    return 'REVERSE_GRID';
+  });
+  const [strategyListSearch, setStrategyListSearch] = useState('');
+  const [strategyStatusFilter, setStrategyStatusFilter] = useState('ALL'); // ALL | RUNNING | HOLDING | PAUSED
+  const [checkedStrategySymbols, setCheckedStrategySymbols] = useState(() => new Set());
+  const [showStrategyBatchDrawer, setShowStrategyBatchDrawer] = useState(false);
+  const [syncParamsConfirm, setSyncParamsConfirm] = useState(false);
+  const [syncingParamsToBatch, setSyncingParamsToBatch] = useState(false);
 
   const handleToggleSymbolPause = useCallback(
     async (symbol, nextIsRunning, closePositions = false) => {
@@ -1154,26 +1225,30 @@ export default function App() {
   );
 
   const handleBatchTogglePause = useCallback(
-    async (nextIsRunning, closePositions = false) => {
+    async (nextIsRunning, closePositions = false, targetSymbols = null) => {
       if (!authToken || !currentUser) {
         setAuthModalMode('login');
         setAuthModalOpen(true);
         return;
       }
-      if (nextIsRunning && !currentUser.can_use_live) {
+      if (nextIsRunning && snapshot.risk?.trading_mode === 'LIVE' && !currentUser.can_use_live) {
         showToast('一键启用实盘策略需开通 VIP 会员', 'error');
         setActiveTab('membership');
         return;
       }
       setBatchPauseLoading(true);
       try {
+        const bodyPayload = {
+          is_running: Boolean(nextIsRunning),
+          close_positions: Boolean(closePositions),
+        };
+        if (Array.isArray(targetSymbols) && targetSymbols.length > 0) {
+          bodyPayload.symbols = targetSymbols;
+        }
         const res = await fetch('/api/symbols/batch-toggle-pause', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHeaders },
-          body: JSON.stringify({
-            is_running: Boolean(nextIsRunning),
-            close_positions: Boolean(closePositions),
-          }),
+          body: JSON.stringify(bodyPayload),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data?.ok === false) {
@@ -1182,60 +1257,22 @@ export default function App() {
         }
         if (Array.isArray(data.strategies)) {
           setStrategies(data.strategies);
-          setStrategyDraft((prev) => (prev ? { ...prev, is_running: Boolean(nextIsRunning) } : prev));
+          setStrategyDraft((prev) => {
+            if (!prev) return prev;
+            if (!bodyPayload.symbols || bodyPayload.symbols.includes(prev.symbol)) {
+              return { ...prev, is_running: Boolean(nextIsRunning) };
+            }
+            return prev;
+          });
         }
         if (data.snapshot) setSnapshot(data.snapshot);
         setBatchPausePopover(null);
         setSymbolPauseConfirmSym('');
-        showToast(data.message || (nextIsRunning ? '已一键全部启用' : '已一键全部暂停'), 'success');
+        showToast(data.message || (nextIsRunning ? '已一键启用' : '已一键暂停'), 'success');
       } catch (e) {
         showToast(`批量操作异常: ${e.message}`, 'error');
       } finally {
         setBatchPauseLoading(false);
-      }
-    },
-    [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode]
-  );
-
-  const handleQuickManualDirLaunch = useCallback(
-    async (symbol, side) => {
-      if (!authToken || !currentUser) {
-        setAuthModalMode('login');
-        setAuthModalOpen(true);
-        return;
-      }
-      if (snapshot.risk?.trading_mode === 'LIVE' && !currentUser.can_use_live) {
-        showToast('实盘一键开仓需开通 VIP 会员', 'error');
-        setActiveTab('membership');
-        return;
-      }
-      const key = `${symbol}:${side}`;
-      setQuickManualLaunchingKey(key);
-      try {
-        const res = await fetch('/api/manual-dir/launch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...authHeaders },
-          body: JSON.stringify({
-            side,
-            symbols: [symbol],
-            sync_template: false,
-            takeover_paused_other: false,
-            dry_run: false,
-            auto_snap_min_notional: false,
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data?.ok) {
-          showToast(data?.detail || data?.error || '开仓失败', 'error');
-          return;
-        }
-        if (Array.isArray(data.strategies)) setStrategies(data.strategies);
-        if (data.snapshot) setSnapshot(data.snapshot);
-        showToast(data.message || `${symbol} 一键${side === 'LONG' ? '开多' : '开空'}已触发`, 'success');
-      } catch (e) {
-        showToast(`请求失败: ${e.message}`, 'error');
-      } finally {
-        setQuickManualLaunchingKey('');
       }
     },
     [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode]
@@ -1789,6 +1826,17 @@ export default function App() {
           setStrategies(data.strategies);
         }
         setStrategyDraft((prev) => (prev && prev.symbol === sanitizedCfg.symbol ? null : prev));
+        if (
+          activeTab === 'watchlist' &&
+          STRATEGY_WORKSPACE_ID_SET.has(sanitizedCfg.strategy_type) &&
+          sanitizedCfg.strategy_type !== activeStrategyTab &&
+          sanitizedCfg.strategy_type !== 'MANUAL_DIR_GRID'
+        ) {
+          setActiveStrategyTab(sanitizedCfg.strategy_type);
+          try {
+            localStorage.setItem('sniper_active_strategy_tab', sanitizedCfg.strategy_type);
+          } catch {}
+        }
         if (data.warning) {
           showToast(
             customSuccessMsg
@@ -1819,8 +1867,15 @@ export default function App() {
       const data = await res.json();
       setStrategies(data.strategies);
       setStrategyDraft((prev) => (prev && prev.symbol === sym ? null : prev));
+      setCheckedStrategySymbols((prev) => {
+        if (!prev.has(sym)) return prev;
+        const next = new Set(prev);
+        next.delete(sym);
+        return next;
+      });
       if (selectedSymbol === sym && data.strategies.length > 0) {
-        setSelectedSymbol(data.strategies[0].symbol);
+        const nextSameStrat = data.strategies.find((s) => (s.strategy_type || 'LEAD_LAG') === activeStrategyTab);
+        setSelectedSymbol((nextSameStrat || data.strategies[0]).symbol);
       }
       showToast(`已移除监控合约 ${sym}`, 'info');
     } else {
@@ -1829,13 +1884,32 @@ export default function App() {
     }
   };
 
-  const handleAddSymbolByCode = async (rawSymbolInput, explicitExchangeId = '') => {
+  const hasSymOpenPos = useCallback(
+    (sym) => {
+      if (!sym) return false;
+      const hasPos = (snapshot?.active_positions || []).some(
+        (p) => p && p.symbol === sym && Number(p.qty ?? p.contracts ?? 1) > 0
+      );
+      const tg = snapshot?.telemetry?.[sym]?.grid;
+      const gCnt = (Number(tg?.open_long_count) || 0) + (Number(tg?.open_short_count) || 0);
+      return hasPos || gCnt > 0 || snapshot?.telemetry?.[sym]?.state === 'HOLDING';
+    },
+    [snapshot?.active_positions, snapshot?.telemetry]
+  );
+
+  const handleAddSymbolByCode = async (rawSymbolInput, explicitExchangeId = '', targetStrategyType = '') => {
     const target = (rawSymbolInput || searchQuery).trim();
     if (!target) {
-      showToast('请输入或选择要添加的标的代号（如 SPY、SPX、AAPL、NVDA、SUI、ARB）', 'error');
+      showToast('请输入或选择要添加的标的代号（如 BTC、SOL、NVDA、TSLA、SPY）', 'error');
       return;
     }
     const effExId = explicitExchangeId || (selectedExchangeFilter !== 'ALL' ? selectedExchangeFilter : '');
+    const effTargetStrat =
+      targetStrategyType && STRATEGY_WORKSPACE_ID_SET.has(targetStrategyType)
+        ? targetStrategyType
+        : activeStrategyTab && activeStrategyTab !== 'MANUAL_DIR_GRID'
+        ? activeStrategyTab
+        : '';
     try {
       const qs = `/api/symbol/verify?symbol=${encodeURIComponent(target)}${
         effExId ? `&exchange_id=${encodeURIComponent(effExId)}` : ''
@@ -1853,19 +1927,48 @@ export default function App() {
       }
       if (vRes.already_monitored || strategies.some((s) => s.symbol === vRes.symbol)) {
         const existingCfg = strategies.find((s) => s.symbol === vRes.symbol);
-        if (existingCfg && effExId && existingCfg.exchange_id !== effExId) {
-          await handleSaveSymbol(
-            { ...existingCfg, exchange_id: effExId },
-            `已将 ${vRes.symbol} 的执行通道切换为 [${effExId.toUpperCase()}]`
-          );
-        } else {
-          showToast(`标的 ${vRes.symbol} 已在监控列表中，已为您直接定位并选中`, 'info');
+        if (existingCfg) {
+          const existingStrat = existingCfg.strategy_type || 'LEAD_LAG';
+          if (effTargetStrat && existingStrat !== effTargetStrat) {
+            const isProtected = Boolean(existingCfg.is_running) || hasSymOpenPos(vRes.symbol);
+            if (isProtected) {
+              showToast(
+                `${vRes.symbol.replace(':USDT', '')} 当前在「${STRATEGY_LABEL_MAP[existingStrat] || existingStrat}」运行或持仓中，为防策略冲突已保护跳过；如需迁移请先在原策略暂停并空仓`,
+                'error'
+              );
+              return;
+            }
+            const nextCfg = {
+              ...existingCfg,
+              strategy_type: effTargetStrat,
+              exchange_id: effExId || existingCfg.exchange_id || 'okx',
+              is_running: true,
+              auto_disabled_reason: null,
+            };
+            const moved = await handleSaveSymbol(
+              nextCfg,
+              `已将空仓暂停的 ${vRes.symbol.replace(':USDT', '')} 迁入「${STRATEGY_LABEL_MAP[effTargetStrat] || effTargetStrat}」并激活`
+            );
+            if (moved) {
+              setSelectedSymbol(vRes.symbol);
+              setSearchQuery('');
+            }
+            return;
+          }
+          if (effExId && existingCfg.exchange_id !== effExId) {
+            await handleSaveSymbol(
+              { ...existingCfg, exchange_id: effExId },
+              `已将 ${vRes.symbol} 的执行通道切换为 [${effExId.toUpperCase()}]`
+            );
+          } else {
+            showToast(`标的 ${vRes.symbol.replace(':USDT', '')} 已在本策略列表中，已为您直接定位并选中`, 'info');
+          }
         }
         setSelectedSymbol(vRes.symbol);
         setSearchQuery('');
         return;
       }
-      const defaultStrat = vRes.recommended_strategy_type || 'REVERSE_GRID';
+      const defaultStrat = effTargetStrat || vRes.recommended_strategy_type || 'REVERSE_GRID';
       const defaultOrderUsdt = Number(vRes.recommended_order_usdt) > 0 ? Number(vRes.recommended_order_usdt) : 10;
       const targetExId = vRes.recommended_exchange_id || effExId || 'okx';
       const defaultLeverage = Number(vRes.recommended_leverage) > 0 ? Number(vRes.recommended_leverage) : 5;
@@ -1905,7 +2008,7 @@ export default function App() {
         grid_step_pct: recGrid.grid_step_pct ?? 0.008,
         grid_take_profit_pct: recGrid.grid_take_profit_pct ?? 0.0085,
         grid_range_pct: recGrid.grid_range_pct ?? 0.046,
-        grid_stop_loss_pct: recGrid.grid_stop_loss_pct ?? 0.038,
+        grid_stop_loss_pct: defaultStrat === 'TREND_GRID' ? 0.03 : recGrid.grid_stop_loss_pct ?? 0.038,
         grid_recenter_enabled: recGrid.grid_recenter_enabled ?? true,
         trend_dead_zone_mult: 1.25,
         trend_trailing_mult: 1.25,
@@ -1924,9 +2027,12 @@ export default function App() {
         rev_breakeven_start_level: recGrid.rev_breakeven_start_level ?? 2,
         is_running: true,
       };
+      const stratCn = STRATEGY_LABEL_MAP[defaultStrat] || defaultStrat;
       const saved = await handleSaveSymbol(
         newCfg,
-        vRes.warning ? `已添加 ${vRes.symbol}（${vRes.warning}）` : `已成功添加并激活 ${vRes.symbol} 监控合约`
+        vRes.warning
+          ? `已添加 ${vRes.symbol} 到「${stratCn}」（${vRes.warning}）`
+          : `已成功添加 ${vRes.symbol.replace(':USDT', '')} 到「${stratCn}」并激活`
       );
       if (saved) {
         setSelectedSymbol(vRes.symbol);
@@ -2275,17 +2381,21 @@ export default function App() {
     return () => clearTimeout(t);
   }, [batchConfirmApply]);
 
-  const handleBatchSymbols = async (action = 'validate', overridePayload = null) => {
+  const handleBatchSymbols = async (action = 'validate', overridePayload = null, targetSymbols = null) => {
     if (!authToken || !currentUser) {
       openAuthModal('login');
       return;
     }
-    if (action === 'apply' && !currentUser.can_use_live) {
+    if (action === 'apply' && snapshot.risk?.trading_mode === 'LIVE' && !currentUser.can_use_live) {
       showToast('批量修改实盘策略参数需开通 VIP 会员', 'error');
       setActiveTab('membership');
       return;
     }
-    const bFilter = batchForm.strategy_filter || 'ALL_GRID';
+    const bFilter =
+      activeStrategyTab && activeStrategyTab !== 'MANUAL_DIR_GRID'
+        ? activeStrategyTab
+        : batchForm.strategy_filter || 'ALL_GRID';
+    const isLeadLagBatch = bFilter === 'LEAD_LAG';
     const isTrendOnlyBatch = bFilter === 'TREND_GRID';
     const isReverseOnlyBatch = bFilter === 'REVERSE_GRID' || bFilter === 'MANUAL_DIR_GRID';
     const isOscOnlyBatch = bFilter === 'LONG_SHORT_GRID' || isReverseOnlyBatch;
@@ -2293,7 +2403,7 @@ export default function App() {
     const payload = overridePayload
       ? {
           action,
-          strategy_filter: 'REVERSE_GRID',
+          strategy_filter: bFilter,
           only_running: Boolean(batchForm.only_running),
           auto_fix_anomalies: false,
           ...overridePayload,
@@ -2304,61 +2414,82 @@ export default function App() {
           only_running: Boolean(batchForm.only_running),
           auto_fix_anomalies: Boolean(batchForm.auto_fix_anomalies),
         };
+    if (Array.isArray(targetSymbols) && targetSymbols.length > 0 && !payload.symbols) {
+      payload.symbols = targetSymbols;
+    }
     if (action === 'apply' && !overridePayload) {
       const ordU = Number(batchForm.order_usdt_str);
       if (batchForm.order_usdt_str !== '' && Number.isFinite(ordU) && ordU >= 5) {
         payload.order_usdt = Number(ordU.toFixed(2));
       }
-      const lvls = Math.round(Number(batchForm.grid_levels_str));
-      if (batchForm.grid_levels_str !== '' && Number.isFinite(lvls) && lvls >= 1 && lvls <= 30) {
-        payload.grid_levels = lvls;
+      const levVal = Math.round(Number(batchForm.leverage_str));
+      if (batchForm.leverage_str !== '' && Number.isFinite(levVal) && levVal >= 1 && levVal <= 50) {
+        payload.leverage = levVal;
       }
-      const stepPct = Number(batchForm.grid_step_pct_str);
-      if (batchForm.grid_step_pct_str !== '' && Number.isFinite(stepPct) && stepPct > 0) {
-        payload.grid_step_pct = Number((stepPct / 100).toFixed(6));
-      }
-      if (!isTrendOnlyBatch && !isReverseOnlyBatch) {
-        const tpPct = Number(batchForm.grid_take_profit_pct_str);
-        if (batchForm.grid_take_profit_pct_str !== '' && Number.isFinite(tpPct) && tpPct > 0) {
-          payload.grid_take_profit_pct = Number((tpPct / 100).toFixed(6));
+      if (isLeadLagBatch) {
+        if (['BOTH', 'LONG_ONLY', 'SHORT_ONLY'].includes(batchForm.ll_direction_mode)) {
+          payload.direction = batchForm.ll_direction_mode;
         }
-      }
-      const rngPct = Number(batchForm.grid_range_pct_str);
-      if (batchForm.grid_range_pct_str !== '' && Number.isFinite(rngPct) && rngPct >= 0.1) {
-        payload.grid_range_pct = Number((rngPct / 100).toFixed(4));
-      }
-      const slPct = Number(batchForm.grid_stop_loss_pct_str);
-      if (batchForm.grid_stop_loss_pct_str !== '' && Number.isFinite(slPct) && slPct >= 0.2) {
-        payload.grid_stop_loss_pct = Number((slPct / 100).toFixed(6));
-      }
-      if (!isOscOnlyBatch) {
-        const dzMult = Number(batchForm.trend_dead_zone_mult_str);
-        if (batchForm.trend_dead_zone_mult_str !== '' && Number.isFinite(dzMult) && dzMult >= 0.5) {
-          payload.trend_dead_zone_mult = Number(dzMult.toFixed(3));
+        const llTp = Number(batchForm.ll_take_profit_pct_str);
+        if (batchForm.ll_take_profit_pct_str !== '' && Number.isFinite(llTp) && llTp > 0) {
+          payload.take_profit_pct = Number((llTp / 100).toFixed(6));
         }
-        const trailMult = Number(batchForm.trend_trailing_mult_str);
-        if (batchForm.trend_trailing_mult_str !== '' && Number.isFinite(trailMult) && trailMult >= 0.3) {
-          payload.trend_trailing_mult = Number(trailMult.toFixed(3));
+        const llSl = Number(batchForm.ll_stop_loss_pct_str);
+        if (batchForm.ll_stop_loss_pct_str !== '' && Number.isFinite(llSl) && llSl > 0) {
+          payload.stop_loss_pct = Number((llSl / 100).toFixed(6));
         }
-      }
-      if (!isTrendOnlyBatch) {
-        if (batchForm.use_post_only_tp_mode === 'on') {
-          payload.use_post_only_tp = true;
-        } else if (batchForm.use_post_only_tp_mode === 'off') {
-          payload.use_post_only_tp = false;
+      } else {
+        const lvls = Math.round(Number(batchForm.grid_levels_str));
+        if (batchForm.grid_levels_str !== '' && Number.isFinite(lvls) && lvls >= 1 && lvls <= 30) {
+          payload.grid_levels = lvls;
         }
-      }
-      if (batchForm.sl_trigger_px_type_mode === 'mark' || batchForm.sl_trigger_px_type_mode === 'last') {
-        payload.sl_trigger_px_type = batchForm.sl_trigger_px_type_mode;
-      }
-      if (showRevBatchFields) {
-        if (batchForm.rev_max_level_mode_mode === 'CAP_TP' || batchForm.rev_max_level_mode_mode === 'TRAIL_ONLY') {
-          payload.rev_max_level_mode = batchForm.rev_max_level_mode_mode;
+        const stepPct = Number(batchForm.grid_step_pct_str);
+        if (batchForm.grid_step_pct_str !== '' && Number.isFinite(stepPct) && stepPct > 0) {
+          payload.grid_step_pct = Number((stepPct / 100).toFixed(6));
         }
-        if (batchForm.rev_breakeven_start_level_mode !== 'keep') {
-          const beVal = Math.round(Number(batchForm.rev_breakeven_start_level_mode));
-          if (Number.isFinite(beVal) && beVal >= 0 && beVal <= 30) {
-            payload.rev_breakeven_start_level = beVal;
+        if (!isTrendOnlyBatch && !isReverseOnlyBatch) {
+          const tpPct = Number(batchForm.grid_take_profit_pct_str);
+          if (batchForm.grid_take_profit_pct_str !== '' && Number.isFinite(tpPct) && tpPct > 0) {
+            payload.grid_take_profit_pct = Number((tpPct / 100).toFixed(6));
+          }
+        }
+        const rngPct = Number(batchForm.grid_range_pct_str);
+        if (batchForm.grid_range_pct_str !== '' && Number.isFinite(rngPct) && rngPct >= 0.1) {
+          payload.grid_range_pct = Number((rngPct / 100).toFixed(4));
+        }
+        const slPct = Number(batchForm.grid_stop_loss_pct_str);
+        if (batchForm.grid_stop_loss_pct_str !== '' && Number.isFinite(slPct) && slPct >= 0.2) {
+          payload.grid_stop_loss_pct = Number((slPct / 100).toFixed(6));
+        }
+        if (!isOscOnlyBatch) {
+          const dzMult = Number(batchForm.trend_dead_zone_mult_str);
+          if (batchForm.trend_dead_zone_mult_str !== '' && Number.isFinite(dzMult) && dzMult >= 0.5) {
+            payload.trend_dead_zone_mult = Number(dzMult.toFixed(3));
+          }
+          const trailMult = Number(batchForm.trend_trailing_mult_str);
+          if (batchForm.trend_trailing_mult_str !== '' && Number.isFinite(trailMult) && trailMult >= 0.3) {
+            payload.trend_trailing_mult = Number(trailMult.toFixed(3));
+          }
+        }
+        if (!isTrendOnlyBatch) {
+          if (batchForm.use_post_only_tp_mode === 'on') {
+            payload.use_post_only_tp = true;
+          } else if (batchForm.use_post_only_tp_mode === 'off') {
+            payload.use_post_only_tp = false;
+          }
+        }
+        if (batchForm.sl_trigger_px_type_mode === 'mark' || batchForm.sl_trigger_px_type_mode === 'last') {
+          payload.sl_trigger_px_type = batchForm.sl_trigger_px_type_mode;
+        }
+        if (showRevBatchFields) {
+          if (batchForm.rev_max_level_mode_mode === 'CAP_TP' || batchForm.rev_max_level_mode_mode === 'TRAIL_ONLY') {
+            payload.rev_max_level_mode = batchForm.rev_max_level_mode_mode;
+          }
+          if (batchForm.rev_breakeven_start_level_mode !== 'keep') {
+            const beVal = Math.round(Number(batchForm.rev_breakeven_start_level_mode));
+            if (Number.isFinite(beVal) && beVal >= 0 && beVal <= 30) {
+              payload.rev_breakeven_start_level = beVal;
+            }
           }
         }
       }
@@ -2471,8 +2602,20 @@ export default function App() {
     }
   };
 
+  const strategyBySymbol = useMemo(() => {
+    const map = {};
+    for (const s of strategies) {
+      if (s?.symbol) map[s.symbol] = s;
+    }
+    return map;
+  }, [strategies]);
+
   const filteredCatalog = useMemo(() => {
-    const monitoredSet = new Set(strategies.map((s) => s.symbol));
+    const inCurrentTabSet = new Set(
+      strategies
+        .filter((s) => (s.strategy_type || 'LEAD_LAG') === activeStrategyTab)
+        .map((s) => s.symbol)
+    );
     const isTradFilter = ['futu', 'moomoo', 'ibkr', 'schwab'].includes(selectedExchangeFilter);
     const list = catalog.filter((item) => {
       const matchesSector = selectedSector === 'ALL' || item.sector === selectedSector;
@@ -2488,13 +2631,18 @@ export default function App() {
         item.base.includes(q) ||
         brokerCodesStr.includes(q) ||
         (item.name_cn && item.name_cn.toUpperCase().includes(q));
-      return matchesSector && matchesExchange && matchesQuery && !monitoredSet.has(item.symbol);
+      return matchesSector && matchesExchange && matchesQuery && !inCurrentTabSet.has(item.symbol);
     });
-    if (isTradFilter || selectedSector === '标普500') {
-      return [...list].sort((a, b) => (a.sector === '标普500' ? -1 : 1) - (b.sector === '标普500' ? -1 : 1));
-    }
-    return list;
-  }, [catalog, strategies, selectedSector, selectedExchangeFilter, searchQuery]);
+    return [...list].sort((a, b) => {
+      const aOther = strategyBySymbol[a.symbol] ? 1 : 0;
+      const bOther = strategyBySymbol[b.symbol] ? 1 : 0;
+      if (aOther !== bOther) return aOther - bOther;
+      if (isTradFilter || selectedSector === '标普500') {
+        return (a.sector === '标普500' ? -1 : 1) - (b.sector === '标普500' ? -1 : 1);
+      }
+      return 0;
+    });
+  }, [catalog, strategies, strategyBySymbol, activeStrategyTab, selectedSector, selectedExchangeFilter, searchQuery]);
 
   const currentStrategyIdx = strategies.findIndex((s) => s.symbol === selectedSymbol);
   const savedCurrentStrategy =
@@ -2625,6 +2773,153 @@ export default function App() {
     [activeTab, hasUnsavedStrategyChanges]
   );
 
+  const commitSwitchStrategyTab = useCallback(
+    (nextStrat) => {
+      if (!nextStrat || !STRATEGY_WORKSPACE_ID_SET.has(nextStrat)) return;
+      setActiveStrategyTab(nextStrat);
+      try {
+        localStorage.setItem('sniper_active_strategy_tab', nextStrat);
+      } catch {}
+      setCheckedStrategySymbols(new Set());
+      setStrategyListSearch('');
+      setStrategyStatusFilter('ALL');
+      setBatchPausePopover(null);
+      setSymbolPauseConfirmSym('');
+      setShowStrategyBatchDrawer(false);
+      setBatchReport(null);
+      setSyncParamsConfirm(false);
+      setBatchForm((prev) => ({ ...prev, strategy_filter: nextStrat }));
+      if (nextStrat !== 'MANUAL_DIR_GRID') {
+        const matching = strategies.filter((s) => (s.strategy_type || 'LEAD_LAG') === nextStrat);
+        if (matching.length > 0 && !matching.some((s) => s.symbol === selectedSymbolRef.current)) {
+          setSelectedSymbol(matching[0].symbol);
+        }
+      }
+    },
+    [strategies]
+  );
+
+  const requestSwitchStrategyTab = useCallback(
+    (nextStrat) => {
+      if (!nextStrat || nextStrat === activeStrategyTab) return;
+      if (activeTab === 'watchlist' && activeStrategyTab !== 'MANUAL_DIR_GRID' && hasUnsavedStrategyChanges) {
+        setUnsavedNavPrompt({ kind: 'strategy_tab', target: nextStrat });
+        return;
+      }
+      setStrategyDraft(null);
+      commitSwitchStrategyTab(nextStrat);
+    },
+    [activeTab, activeStrategyTab, hasUnsavedStrategyChanges, commitSwitchStrategyTab]
+  );
+
+  useEffect(() => {
+    if (activeTab !== 'watchlist' || activeStrategyTab === 'MANUAL_DIR_GRID') return;
+    if (hasUnsavedStrategyChanges) return;
+    const matching = strategies.filter((s) => (s.strategy_type || 'LEAD_LAG') === activeStrategyTab);
+    if (matching.length > 0 && !matching.some((s) => s.symbol === selectedSymbol)) {
+      setSelectedSymbol(matching[0].symbol);
+    }
+  }, [activeTab, activeStrategyTab, strategies, selectedSymbol, hasUnsavedStrategyChanges]);
+
+  useEffect(() => {
+    if (!syncParamsConfirm) return undefined;
+    const t = setTimeout(() => setSyncParamsConfirm(false), 6000);
+    return () => clearTimeout(t);
+  }, [syncParamsConfirm]);
+
+  const handleSyncCurrentParamsToTargets = async (targetSymbols = null) => {
+    if (!currentStrategy?.symbol) return;
+    if (!authToken || !currentUser) {
+      openAuthModal('login');
+      return;
+    }
+    if (snapshot.risk?.trading_mode === 'LIVE' && !currentUser.can_use_live) {
+      showToast('批量同步实盘参数需开通 VIP 会员', 'error');
+      setActiveTab('membership');
+      return;
+    }
+    const st = activeStrategyTab;
+    if (!st || st === 'MANUAL_DIR_GRID') return;
+    setSyncingParamsToBatch(true);
+    try {
+      const payload = {
+        action: 'apply',
+        strategy_filter: st,
+        only_running: false,
+        auto_fix_anomalies: false,
+        order_usdt: Math.max(5, Number(currentStrategy.order_usdt || 10)),
+        leverage: Math.max(1, Math.min(50, Math.round(Number(currentStrategy.leverage || 5)))),
+      };
+      if (Array.isArray(targetSymbols) && targetSymbols.length > 0) {
+        payload.symbols = Array.from(new Set([...targetSymbols, currentStrategy.symbol]));
+      }
+      if (isGridStrategyType(st)) {
+        payload.grid_side_mode = currentStrategy.grid_side_mode || 'LONG_SHORT';
+        payload.grid_levels = Math.max(1, Math.min(30, Math.round(Number(currentStrategy.grid_levels || 5))));
+        payload.grid_step_pct = Number(currentStrategy.grid_step_pct || 0.008);
+        payload.grid_range_pct = Number(currentStrategy.grid_range_pct || 0.046);
+        payload.grid_stop_loss_pct = Number(currentStrategy.grid_stop_loss_pct || 0.038);
+        payload.sl_trigger_px_type = currentStrategy.sl_trigger_px_type === 'last' ? 'last' : 'mark';
+        if (st !== 'TREND_GRID') {
+          payload.use_post_only_tp = Boolean(currentStrategy.use_post_only_tp ?? true);
+        }
+        if (st === 'LONG_SHORT_GRID') {
+          payload.grid_take_profit_pct = Number(currentStrategy.grid_take_profit_pct || 0.0085);
+        } else if (st === 'TREND_GRID') {
+          payload.trend_dead_zone_mult = Number(currentStrategy.trend_dead_zone_mult || 1.25);
+          payload.trend_trailing_mult = Number(currentStrategy.trend_trailing_mult || 1.25);
+        } else if (st === 'REVERSE_GRID') {
+          payload.rev_l_pcts = String(currentStrategy.rev_l_pcts || '100,70,40,100,0');
+          payload.rev_s_pcts = String(currentStrategy.rev_s_pcts || '40,40,40,40,40');
+          payload.rev_c_pct = Number(currentStrategy.rev_c_pct ?? 100);
+          payload.rev_tp_cooldown_min = Number(currentStrategy.rev_tp_cooldown_min ?? 30);
+          payload.rev_sl_cooldown_min = Number(currentStrategy.rev_sl_cooldown_min ?? 120);
+          payload.rev_trail_start_level = Math.round(Number(currentStrategy.rev_trail_start_level ?? 2));
+          payload.rev_trail_retracement_pct = Number(currentStrategy.rev_trail_retracement_pct ?? 0.008);
+          payload.rev_max_level_mode = currentStrategy.rev_max_level_mode === 'TRAIL_ONLY' ? 'TRAIL_ONLY' : 'CAP_TP';
+          payload.rev_breakeven_start_level = Math.round(Number(currentStrategy.rev_breakeven_start_level ?? 2));
+        }
+      } else {
+        payload.direction = currentStrategy.direction || 'BOTH';
+        payload.window_ms = Math.round(Number(currentStrategy.window_ms || 150));
+        payload.min_jump_pct = Number(currentStrategy.min_jump_pct || 0.006);
+        payload.adaptive_z_score = Number(currentStrategy.adaptive_z_score || 3.0);
+        payload.take_profit_pct = Number(currentStrategy.take_profit_pct || 0.0025);
+        payload.stop_loss_pct = Number(currentStrategy.stop_loss_pct || 0.0035);
+      }
+      const res = await fetch('/api/symbols/batch-update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok !== false) {
+        if (Array.isArray(data.strategies)) {
+          setStrategies(data.strategies);
+          setStrategyDraft(null);
+        }
+        if (data.snapshot) setSnapshot(data.snapshot);
+        setSyncParamsConfirm(false);
+        const scopeTxt =
+          Array.isArray(targetSymbols) && targetSymbols.length > 0
+            ? `已选 ${targetSymbols.length} 个标的`
+            : `本策略全部标的`;
+        showToast(
+          `已将当前参数同步至${scopeTxt}（更新 ${data.updated_count ?? 0} 个${
+            (data.open_deferred_count ?? 0) > 0 ? `，${data.open_deferred_count} 个持仓中待空仓生效` : ''
+          }）`,
+          'success'
+        );
+      } else {
+        showToast(data.detail || data.message || '参数同步失败', 'error');
+      }
+    } catch (e) {
+      showToast(`参数同步异常: ${e.message}`, 'error');
+    } finally {
+      setSyncingParamsToBatch(false);
+    }
+  };
+
   const handleConfirmPromptDiscardAndSwitch = useCallback(() => {
     if (!unsavedNavPrompt) return;
     const { kind, target } = unsavedNavPrompt;
@@ -2634,8 +2929,10 @@ export default function App() {
       setSelectedSymbol(target);
     } else if (kind === 'tab') {
       setActiveTab(target);
+    } else if (kind === 'strategy_tab') {
+      commitSwitchStrategyTab(target);
     }
-  }, [unsavedNavPrompt]);
+  }, [unsavedNavPrompt, commitSwitchStrategyTab]);
 
   const handleConfirmPromptSaveAndSwitch = async () => {
     if (!unsavedNavPrompt || savingDraftOnSwitch) return;
@@ -2650,6 +2947,8 @@ export default function App() {
           setSelectedSymbol(target);
         } else if (kind === 'tab') {
           setActiveTab(target);
+        } else if (kind === 'strategy_tab') {
+          commitSwitchStrategyTab(target);
         }
       }
     } finally {
@@ -3058,7 +3357,6 @@ export default function App() {
     () =>
       [
         { id: 'radar', label: '矩阵观察', shortLabel: '观察', icon: Radar, visible: true },
-        { id: 'manual_dir', label: '多空一键开仓', shortLabel: '一键多空', icon: Layers, visible: true },
         { id: 'watchlist', label: `策略参数矩阵 (${strategies.length})`, shortLabel: '策略', icon: Sliders, visible: true },
         { id: 'exchanges', label: '交易所与风控', shortLabel: '风控', icon: Shield, visible: Boolean(currentUser) },
         { id: 'analytics', label: '盈亏统计与诊断', shortLabel: '盈亏', icon: BarChart2, visible: true },
@@ -3082,8 +3380,8 @@ export default function App() {
 
   const mobileBottomTabs = useMemo(() => {
     const coreIds = currentUser
-      ? ['radar', 'manual_dir', 'watchlist', 'analytics']
-      : ['radar', 'manual_dir', 'watchlist', 'membership'];
+      ? ['radar', 'watchlist', 'analytics', 'exchanges']
+      : ['radar', 'watchlist', 'analytics', 'membership'];
     return coreIds.map((id) => navTabs.find((t) => t.id === id)).filter(Boolean);
   }, [navTabs, currentUser]);
 
@@ -4719,9 +5017,27 @@ export default function App() {
                           </span>
                         )}
                       </div>
-                      <span className="text-[11px] sm:text-xs text-dim font-mono">
-                        {sm.subtitle}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] sm:text-xs text-dim font-mono">
+                          {sm.subtitle}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const targetStrat = STRATEGY_WORKSPACE_ID_SET.has(sm.strategyType)
+                              ? sm.strategyType
+                              : 'REVERSE_GRID';
+                            commitSwitchStrategyTab(targetStrat);
+                            setSelectedSymbol(selectedSymbol);
+                            setActiveTab('watchlist');
+                          }}
+                          className="btn-soft-pill px-2.5 py-1 text-[11px] font-bold text-main flex items-center gap-1 cursor-pointer"
+                          title="直达该标的所属策略的独立工作台调整参数"
+                        >
+                          <Sliders className="w-3 h-3" />
+                          <span>调参</span>
+                        </button>
+                      </div>
                     </div>
 
                     {/* Strategy-Aware Stage Pipeline */}
@@ -5159,736 +5475,954 @@ export default function App() {
           </div>
         )}
 
-        {/* ==================== VIEW 1.5: TOP-LEVEL ONE-CLICK MANUAL DIRECTIONAL WORKBENCH ==================== */}
-        {activeTab === 'manual_dir' && (
-          <ManualDirectionalPanel
-            authFetch={authFetch}
-            currentUser={currentUser}
-            onSyncStrategiesAndSnapshot={(data) => {
-              if (Array.isArray(data?.strategies)) setStrategies(data.strategies);
-              if (data?.snapshot) setSnapshot(data.snapshot);
-            }}
-            showToast={showToast}
-            onOpenAuth={openAuthModal}
-            onStartTrading={handleStartTrading}
-            onClearKillSwitch={async () => {
-              if (snapshot.risk?.kill_switch_active) {
-                await handleKillSwitch();
-              }
-            }}
-            onRefreshBalance={handleRefreshBalance}
-          />
-        )}
-
-        {/* ==================== VIEW 2: WATCHLIST & STRATEGY CONFIG (Screenshot 3 Split Master-Detail Style) ==================== */}
+        {/* ==================== VIEW 2: UNIFIED STRATEGY-FIRST WORKSPACE MATRIX ==================== */}
         {activeTab === 'watchlist' && (
-          <div className="space-y-4 sm:space-y-5">
-            {/* Top Title Banner Card (Matching Screenshot 1 & 3) */}
-            <div className="surface-card p-4 sm:p-6 lg:p-7 flex flex-wrap items-center justify-between gap-3 sm:gap-4">
-              <div>
-                <h2 className="text-lg sm:text-xl font-bold text-main">策略参数矩阵与监控合约库</h2>
-                <p className="text-xs sm:text-sm text-dim mt-1">
-                  内置 {catalog.length} 个加密永续与标普500指数/成分股标的，支持按交易所或传统券商（富途/moomoo/IBKR/Schwab）选标的与独立配置策略参数
-                </p>
-              </div>
-              <div className="flex items-center gap-1.5 text-xs overflow-x-auto no-scrollbar sm:flex-wrap w-full sm:w-auto pb-0.5 sm:pb-0">
-                {[
-                  { id: 'ALL', label: '全部热门' },
-                  { id: '标普500', label: '标普500 (S&P 500)' },
-                  { id: 'AI与DeFi中小盘', label: 'AI与DeFi中小盘' },
-                  { id: '高弹性Meme与中小市值', label: '高弹性Meme' },
-                  { id: '公链生态', label: '主流公链' },
-                ].map((sec) => (
-                  <button
-                    key={sec.id}
-                    onClick={() => setSelectedSector(sec.id)}
-                    className={`px-3 sm:px-3.5 py-1.5 rounded-full font-semibold transition whitespace-nowrap shrink-0 ${
-                      selectedSector === sec.id ? 'btn-primary-pill' : 'btn-soft-pill'
-                    }`}
-                  >
-                    {sec.label}
-                  </button>
-                ))}
+          <div className="space-y-4">
+            {/* TOP HORIZONTAL STRATEGY SWITCHER RIBBON (All 5 Strategies) */}
+            <div className="surface-card p-2.5 sm:p-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                {STRATEGY_WORKSPACE_TABS.map((tab) => {
+                  const Icon = tab.icon;
+                  const isActive = activeStrategyTab === tab.id;
+                  const stratSyms = strategies.filter((s) => (s.strategy_type || 'LEAD_LAG') === tab.id);
+                  const stratRunning = stratSyms.filter((s) => s.is_running).length;
+                  const stratOpen = stratSyms.filter((s) => hasSymOpenPos(s.symbol)).length;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => requestSwitchStrategyTab(tab.id)}
+                      className={`text-left px-3 py-2.5 rounded-2xl transition flex flex-col justify-between gap-1.5 cursor-pointer border ${
+                        isActive
+                          ? `${tab.activeCls} border-transparent`
+                          : 'surface-subtle border-line/60 text-main hover:border-line'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <Icon className="w-4 h-4 shrink-0" strokeWidth={2} />
+                          <span className="font-bold text-xs sm:text-[13px] truncate">{tab.label}</span>
+                        </div>
+                        {stratOpen > 0 && (
+                          <span
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                              isActive
+                                ? 'bg-white/20 text-white'
+                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                            {stratOpen}仓
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                        <span className={`truncate ${isActive ? 'opacity-85' : 'text-dim'}`}>{tab.tagline}</span>
+                        <span
+                          className={`font-mono font-bold px-1.5 py-0.5 rounded-full shrink-0 ${
+                            isActive ? 'bg-black/20 text-white' : tab.badgeCls
+                          }`}
+                        >
+                          {tab.id === 'MANUAL_DIR_GRID'
+                            ? stratSyms.length > 0
+                              ? `池100·${stratSyms.length}入列`
+                              : '池100'
+                            : `${stratSyms.length}标的${stratRunning > 0 ? `·${stratRunning}运行` : ''}`}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
-            {/* Batch Audit & One-Click Bulk Update Panel */}
-            <div className="surface-card p-4 sm:p-5 space-y-3.5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Sliders className="w-4 h-4 text-main shrink-0" strokeWidth={1.9} />
-                    <h3 className="text-sm font-bold text-main">存量参数体检与一键批量更新</h3>
-                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-full surface-subtle text-sub">
-                      支持真实 Maker 挂单止盈省 60% 平仓费 · 价格止损 × 杠杆 = 保证金亏损%
-                    </span>
-                  </div>
-                  <p className="text-xs text-dim mt-1">
-                    一键检测并批量设置存量合约的名义金额、步长、止盈、止损、顺势追踪倍率与 Maker 挂单止盈开关；批量更新不强平在途持仓，空仓重锚后自动生效。
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleBatchSymbols('validate')}
-                    disabled={batchLoading}
-                    className="btn-soft-pill px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
-                  >
-                    <Shield className="w-3.5 h-3.5" strokeWidth={2} />
-                    <span>{batchLoading ? '校验中...' : '一键校验存量参数'}</span>
-                  </button>
-                  {!batchConfirmApply ? (
-                    <button
-                      type="button"
-                      onClick={() => setBatchConfirmApply(true)}
-                      disabled={batchLoading}
-                      className="btn-primary-pill px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
-                    >
-                      <Check className="w-3.5 h-3.5" strokeWidth={2} />
-                      <span>一键批量更新</span>
-                    </button>
-                  ) : (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handleBatchSymbols('apply')}
-                        disabled={batchLoading}
-                        className="px-3.5 py-2 rounded-full text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white transition flex items-center gap-1.5 disabled:opacity-50"
-                      >
-                        <Check className="w-3.5 h-3.5" strokeWidth={2} />
-                        <span>{batchLoading ? '更新中...' : '确认批量更新'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setBatchConfirmApply(false)}
-                        disabled={batchLoading}
-                        className="btn-soft-pill px-3 py-2 text-xs font-semibold"
-                      >
-                        取消
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {(() => {
-                const bFilter = batchForm.strategy_filter || 'ALL_GRID';
-                const showBatchFixedTp = bFilter !== 'TREND_GRID' && bFilter !== 'REVERSE_GRID' && bFilter !== 'MANUAL_DIR_GRID';
-                const showBatchTrendTrail = bFilter === 'ALL_GRID' || bFilter === 'TREND_GRID';
-                const showBatchMakerPo = bFilter !== 'TREND_GRID';
-                const showBatchRevControls = bFilter === 'ALL_GRID' || bFilter === 'REVERSE_GRID' || bFilter === 'MANUAL_DIR_GRID';
+            {/* DEDICATED PAGE A: MANUAL DIRECTIONAL ONE-CLICK WORKBENCH */}
+            {activeStrategyTab === 'MANUAL_DIR_GRID' ? (
+              <ManualDirectionalPanel
+                authFetch={authFetch}
+                currentUser={currentUser}
+                onSyncStrategiesAndSnapshot={(data) => {
+                  if (Array.isArray(data?.strategies)) setStrategies(data.strategies);
+                  if (data?.snapshot) setSnapshot(data.snapshot);
+                }}
+                showToast={showToast}
+                onOpenAuth={openAuthModal}
+                onStartTrading={handleStartTrading}
+                onClearKillSwitch={async () => {
+                  if (snapshot.risk?.kill_switch_active) {
+                    await handleKillSwitch();
+                  }
+                }}
+                onRefreshBalance={handleRefreshBalance}
+              />
+            ) : (() => {
+              const activeTabMeta =
+                STRATEGY_WORKSPACE_TABS.find((t) => t.id === activeStrategyTab) || STRATEGY_WORKSPACE_TABS[0];
+              const ActiveTabIcon = activeTabMeta.icon;
+              const tabStrategies = strategies.filter((s) => (s.strategy_type || 'LEAD_LAG') === activeStrategyTab);
+              const tabSymbolList = tabStrategies.map((s) => s.symbol);
+              const tabOpenCount = tabStrategies.filter((s) => hasSymOpenPos(s.symbol)).length;
+              const tabRunningCount = tabStrategies.filter((s) => s.is_running).length;
+              const tabPausedCount = tabStrategies.length - tabRunningCount;
+              const tabSymSet = new Set(tabSymbolList);
+              const checkedTabSymbols = Array.from(checkedStrategySymbols).filter((s) => tabSymSet.has(s));
+              const filteredTabStrategies = tabStrategies.filter((item) => {
+                if (strategyStatusFilter === 'RUNNING' && !item.is_running) return false;
+                if (strategyStatusFilter === 'PAUSED' && item.is_running) return false;
+                if (strategyStatusFilter === 'HOLDING' && !hasSymOpenPos(item.symbol)) return false;
+                const q = strategyListSearch.trim().toUpperCase();
+                if (!q) return true;
                 return (
-                  <>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 items-end">
-                      <div className="col-span-2 sm:col-span-1 min-w-0">
-                        <label className="block text-[11px] font-semibold text-dim mb-1">作用范围</label>
-                        <select
-                          value={batchForm.strategy_filter}
-                          onChange={(e) => setBatchForm((prev) => ({ ...prev, strategy_filter: e.target.value }))}
-                          className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-semibold text-main outline-none"
-                        >
-                          <option value="ALL_GRID">全部网格策略</option>
-                          <option value="LONG_SHORT_GRID">仅传统震荡网格</option>
-                          <option value="REVERSE_GRID">仅多空震荡网格</option>
-                          <option value="MANUAL_DIR_GRID">仅多空方向选择</option>
-                          <option value="TREND_GRID">仅顺势突破网格</option>
-                        </select>
-                      </div>
+                  item.symbol.toUpperCase().includes(q) ||
+                  String(item.exchange_id || '').toUpperCase().includes(q)
+                );
+              });
+              const activeTabHasSelection = Boolean(
+                currentStrategy?.symbol &&
+                  (savedCurrentStrategy?.strategy_type || 'LEAD_LAG') === activeStrategyTab
+              );
+              const bFilter = activeStrategyTab;
+              const isLeadLagTab = bFilter === 'LEAD_LAG';
+              const showBatchFixedTp = bFilter === 'LONG_SHORT_GRID';
+              const showBatchTrendTrail = bFilter === 'TREND_GRID';
+              const showBatchMakerPo = bFilter === 'LONG_SHORT_GRID' || bFilter === 'REVERSE_GRID';
+              const showBatchRevControls = bFilter === 'REVERSE_GRID';
+              const quickStarterSymbols = [
+                { sym: 'BTC/USDT:USDT', base: 'BTC', tag: '主流币' },
+                { sym: 'ETH/USDT:USDT', base: 'ETH', tag: '主流币' },
+                { sym: 'SOL/USDT:USDT', base: 'SOL', tag: '公链' },
+                { sym: 'XRP/USDT:USDT', base: 'XRP', tag: '主流币' },
+                { sym: 'DOGE/USDT:USDT', base: 'DOGE', tag: 'Meme' },
+                { sym: 'BNB/USDT:USDT', base: 'BNB', tag: '平台币' },
+                { sym: 'SUI/USDT:USDT', base: 'SUI', tag: '新公链' },
+                { sym: 'NVDA/USDT:USDT', base: 'NVDA', tag: '美股永续' },
+                { sym: 'TSLA/USDT:USDT', base: 'TSLA', tag: '美股永续' },
+                { sym: 'SPY/USDT:USDT', base: 'SPY', tag: '标普500' },
+              ];
+
+              return (
+                <div className="space-y-4">
+                  {/* DEDICATED STRATEGY HEADER STRIP (Matches ManualDirectionalPanel 1-Screen Elegance) */}
+                  <div className="surface-card p-4 sm:p-5 space-y-3">
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                       <div className="min-w-0">
-                        <label className="block text-[11px] font-semibold text-dim mb-1">名义金额 (USDT)</label>
-                        <input
-                          type="number"
-                          step="5"
-                          min="5"
-                          max="500000"
-                          placeholder="留空不改 (如 20)"
-                          value={batchForm.order_usdt_str}
-                          onChange={(e) => setBatchForm((prev) => ({ ...prev, order_usdt_str: e.target.value }))}
-                          className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
-                        />
-                      </div>
-                      <div className="min-w-0">
-                        <label className="block text-[11px] font-semibold text-dim mb-1">
-                          {bFilter === 'TREND_GRID' ? '单边金字塔层数 (N)' : '单边层数 (N)'}
-                        </label>
-                        <input
-                          type="number"
-                          step="1"
-                          min="1"
-                          max="30"
-                          placeholder="留空不改 (如 3 或 5)"
-                          value={batchForm.grid_levels_str}
-                          onChange={(e) => updateBatchFieldWithLinkage('grid_levels_str', e.target.value)}
-                          className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
-                        />
-                      </div>
-                      <div className="min-w-0">
-                        <label className="block text-[11px] font-semibold text-dim mb-1">
-                          {bFilter === 'TREND_GRID' ? '金字塔加仓间距 (%)' : '目标步长 (%)'}
-                        </label>
-                        <input
-                          type="number"
-                          step="0.05"
-                          min="0.05"
-                          max="20"
-                          placeholder="留空不改"
-                          value={batchForm.grid_step_pct_str}
-                          onChange={(e) => updateBatchFieldWithLinkage('grid_step_pct_str', e.target.value)}
-                          className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
-                        />
-                      </div>
-                      {showBatchFixedTp && (
-                        <div className="min-w-0">
-                          <label className="block text-[11px] font-semibold text-dim mb-1">单格止盈目标 (%)</label>
-                          <input
-                            type="number"
-                            step="0.05"
-                            min="0.05"
-                            max="25"
-                            placeholder="留空不改"
-                            value={batchForm.grid_take_profit_pct_str}
-                            onChange={(e) => setBatchForm((prev) => ({ ...prev, grid_take_profit_pct_str: e.target.value }))}
-                            className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
-                          />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="icon-box w-8 h-8 shrink-0">
+                            <ActiveTabIcon className="w-4 h-4 text-main" strokeWidth={2} />
+                          </div>
+                          <h2 className="text-base sm:text-lg font-bold text-main">{activeTabMeta.label}</h2>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${activeTabMeta.badgeCls}`}>
+                            本策略独立工作台 · 互不干扰其他策略
+                          </span>
                         </div>
-                      )}
-                      <div className="min-w-0">
-                        <label className="block text-[11px] font-semibold text-dim mb-1">
-                          {bFilter === 'TREND_GRID' ? '空仓重锚跨度 ±(%)' : '区间总跨度 ±(%)'}
-                        </label>
-                        <input
-                          type="number"
-                          step="0.1"
-                          min="0.5"
-                          max="80"
-                          placeholder="留空按层数自动匹配"
-                          value={batchForm.grid_range_pct_str}
-                          onChange={(e) => setBatchForm((prev) => ({ ...prev, grid_range_pct_str: e.target.value }))}
-                          className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
-                        />
+                        <p className="text-[11px] text-dim mt-1">{activeTabMeta.desc}</p>
                       </div>
-                      <div className="min-w-0">
-                        <label className="block text-[11px] font-semibold text-dim mb-1 leading-snug">
-                          {bFilter === 'TREND_GRID'
-                            ? '首格硬止损 (%)'
-                            : bFilter === 'REVERSE_GRID' || bFilter === 'MANUAL_DIR_GRID'
-                            ? '全局止损距离 (%)'
-                            : '价格止损 (%)'}
-                          {batchForm.grid_stop_loss_pct_str !== '' && Number(batchForm.grid_stop_loss_pct_str) > 0 && (
-                            <span className="ml-1 text-amber-600 dark:text-amber-300 font-mono">
-                              5x≈{(Number(batchForm.grid_stop_loss_pct_str) * 5).toFixed(1)}%
-                            </span>
-                          )}
-                        </label>
-                        <input
-                          type="number"
-                          step="0.2"
-                          min="0.2"
-                          max="90"
-                          placeholder="留空不改 (如 3.8)"
-                          value={batchForm.grid_stop_loss_pct_str}
-                          onChange={(e) => updateBatchFieldWithLinkage('grid_stop_loss_pct_str', e.target.value)}
-                          className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
-                        />
-                      </div>
-                      {showBatchTrendTrail && (
-                        <>
-                          <div className="min-w-0">
-                            <label className="block text-[11px] font-semibold text-dim mb-1">顺势死区倍率 (x)</label>
-                            <input
-                              type="number"
-                              step="0.25"
-                              min="0.5"
-                              max="10"
-                              placeholder="留空不改 (建议 1.25)"
-                              value={batchForm.trend_dead_zone_mult_str}
-                              onChange={(e) => setBatchForm((prev) => ({ ...prev, trend_dead_zone_mult_str: e.target.value }))}
-                              className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
-                            />
-                          </div>
-                          <div className="min-w-0">
-                            <label className="block text-[11px] font-semibold text-dim mb-1">顺势追踪倍率 (x)</label>
-                            <input
-                              type="number"
-                              step="0.1"
-                              min="0.3"
-                              max="10"
-                              placeholder="留空不改 (如 1.25)"
-                              value={batchForm.trend_trailing_mult_str}
-                              onChange={(e) => setBatchForm((prev) => ({ ...prev, trend_trailing_mult_str: e.target.value }))}
-                              className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
-                            />
-                          </div>
-                        </>
-                      )}
-                      {showBatchMakerPo && (
-                        <div className="min-w-0">
-                          <label className="block text-[11px] font-semibold text-dim mb-1">Maker挂单止盈</label>
-                          <select
-                            value={batchForm.use_post_only_tp_mode}
-                            onChange={(e) => setBatchForm((prev) => ({ ...prev, use_post_only_tp_mode: e.target.value }))}
-                            className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-semibold text-main outline-none"
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl surface-subtle font-mono text-[11px]">
+                          <span className="text-dim">本策略</span>
+                          <strong className="text-main">{tabStrategies.length} 标的</strong>
+                          <span className="text-line">|</span>
+                          <span className="text-emerald-600 dark:text-emerald-400 font-bold">{tabRunningCount} 运行</span>
+                          <span className="text-dim">{tabPausedCount} 暂停</span>
+                          <span className="text-line">|</span>
+                          <span className={tabOpenCount > 0 ? 'text-amber-600 dark:text-amber-300 font-bold' : 'text-dim'}>
+                            {tabOpenCount} 持仓
+                          </span>
+                        </div>
+
+                        {tabStrategies.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowStrategyBatchDrawer((v) => !v)}
+                            className={`px-3.5 py-2 rounded-full text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                              showStrategyBatchDrawer
+                                ? 'btn-primary-pill'
+                                : 'btn-soft-pill text-main'
+                            }`}
                           >
-                            <option value="keep">保持原状</option>
-                            <option value="on">一键开启 (省费)</option>
-                            <option value="off">关闭 (仅Taker)</option>
-                          </select>
-                        </div>
-                      )}
-                      <div className="min-w-0">
-                        <label className="block text-[11px] font-semibold text-dim mb-1">条件止损触发价</label>
-                        <select
-                          value={batchForm.sl_trigger_px_type_mode}
-                          onChange={(e) => setBatchForm((prev) => ({ ...prev, sl_trigger_px_type_mode: e.target.value }))}
-                          className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-semibold text-main outline-none"
-                        >
-                          <option value="keep">保持原状</option>
-                          <option value="mark">标记价 Mark (抗插针推荐)</option>
-                          <option value="last">最新价 Last</option>
-                        </select>
+                            <Sliders className="w-3.5 h-3.5" />
+                            <span>{showStrategyBatchDrawer ? '收起批量调参' : '本策略批量调参 / 体检'}</span>
+                          </button>
+                        )}
+
+                        {tabRunningCount > 0 && (
+                          <button
+                            type="button"
+                            disabled={batchPauseLoading}
+                            onClick={() => setBatchPausePopover((prev) => (prev === 'pause' ? null : 'pause'))}
+                            className={`px-3.5 py-2 rounded-full text-xs font-bold transition flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                              batchPausePopover === 'pause'
+                                ? 'bg-amber-600 text-white shadow-sm'
+                                : 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/30 hover:bg-amber-500/20'
+                            }`}
+                          >
+                            <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+                            <span>一键暂停本策略 ({tabRunningCount})</span>
+                          </button>
+                        )}
+
+                        {tabPausedCount > 0 && (
+                          <button
+                            type="button"
+                            disabled={batchPauseLoading}
+                            onClick={() => setBatchPausePopover((prev) => (prev === 'resume' ? null : 'resume'))}
+                            className={`px-3.5 py-2 rounded-full text-xs font-bold transition flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                              batchPausePopover === 'resume'
+                                ? 'bg-emerald-600 text-white shadow-sm'
+                                : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/20'
+                            }`}
+                          >
+                            <PlayCircle className="w-3.5 h-3.5 shrink-0" />
+                            <span>一键启用本策略 ({tabPausedCount})</span>
+                          </button>
+                        )}
                       </div>
-                      {showBatchRevControls && (
-                        <>
-                          <div className="min-w-0">
-                            <label className="block text-[11px] font-semibold text-dim mb-1">
-                              顶格 L5 / S5 止盈模式 (多空震荡)
-                            </label>
-                            <select
-                              value={batchForm.rev_max_level_mode_mode}
-                              onChange={(e) =>
-                                setBatchForm((prev) => ({ ...prev, rev_max_level_mode_mode: e.target.value }))
-                              }
-                              className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-semibold text-main outline-none"
-                            >
-                              <option value="keep">保持原状</option>
-                              <option value="CAP_TP">触及顶格 Ln/Sn 立即全平</option>
-                              <option value="TRAIL_ONLY">突破顶格不封顶·移动追踪</option>
-                            </select>
-                          </div>
-                          <div className="min-w-0">
-                            <label className="block text-[11px] font-semibold text-dim mb-1">
-                              全局保本启动档位 (多空震荡)
-                            </label>
-                            <select
-                              value={batchForm.rev_breakeven_start_level_mode}
-                              onChange={(e) =>
-                                setBatchForm((prev) => ({ ...prev, rev_breakeven_start_level_mode: e.target.value }))
-                              }
-                              className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-semibold text-main outline-none"
-                            >
-                              <option value="keep">保持原状</option>
-                              <option value="0">关闭全局保本止盈</option>
-                              <option value="1">穿过 S1 / L1 启动</option>
-                              <option value="2">穿过 S2 / L2 启动 (默认)</option>
-                              <option value="3">穿过 S3 / L3 启动</option>
-                              <option value="4">穿过 S4 / L4 启动</option>
-                              <option value="5">穿过 S5 / L5 启动</option>
-                            </select>
-                          </div>
-                        </>
-                      )}
                     </div>
 
-                    {showBatchRevControls && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-teal-500/[0.06] border border-teal-500/20 text-xs">
-                        <div className="flex items-center gap-1.5 text-main font-semibold">
-                          <Zap className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" strokeWidth={2} />
-                          <span>一键批量修改顶格 L5 / S5 止盈模式</span>
-                          <span className="text-[11px] font-normal text-dim hidden sm:inline">
-                            （仅修改多空震荡标的的顶格止盈模式，不改动其他参数{batchForm.only_running ? ' · 仅运行中' : ' · 全部多空震荡'}）
-                          </span>
+                    {/* Scoped Strategy-Only Pause / Resume Confirmation Strip */}
+                    {batchPausePopover === 'pause' && (
+                      <div className="p-3 rounded-xl border border-amber-500/35 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="font-bold text-amber-800 dark:text-amber-200">
+                          仅暂停「{activeTabMeta.label}」下的 {tabRunningCount} 个运行中合约（不影响其他策略）：
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={batchPauseLoading}
+                            onClick={() => handleBatchTogglePause(false, false, tabSymbolList)}
+                            className="px-3 py-1.5 rounded-full font-bold bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50 cursor-pointer"
+                          >
+                            {batchPauseLoading ? '处理中...' : '仅暂停新开仓(保留持仓)'}
+                          </button>
+                          {tabOpenCount > 0 && (
+                            <button
+                              type="button"
+                              disabled={batchPauseLoading}
+                              onClick={() => handleBatchTogglePause(false, true, tabSymbolList)}
+                              className="px-3 py-1.5 rounded-full font-bold bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-50 cursor-pointer"
+                            >
+                              {batchPauseLoading ? '处理中...' : `暂停并平仓撤单 (${tabOpenCount}有仓)`}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setBatchPausePopover(null)}
+                            className="btn-soft-pill px-3 py-1.5 text-xs"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {batchPausePopover === 'resume' && (
+                      <div className="p-3 rounded-xl border border-emerald-500/35 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="font-bold text-emerald-800 dark:text-emerald-200">
+                          确认一键恢复启用「{activeTabMeta.label}」下的 {tabPausedCount} 个已暂停合约？
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={batchPauseLoading}
+                            onClick={() => handleBatchTogglePause(true, false, tabSymbolList)}
+                            className="px-3 py-1.5 rounded-full font-bold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 cursor-pointer"
+                          >
+                            {batchPauseLoading ? '处理中...' : `确认启用全部 (${tabPausedCount}个)`}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setBatchPausePopover(null)}
+                            className="btn-soft-pill px-3 py-1.5 text-xs"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* COLLAPSIBLE SCOPED BATCH AUDIT & BULK UPDATE DRAWER (Only Shown on Demand!) */}
+                  {showStrategyBatchDrawer && tabStrategies.length > 0 && (
+                    <div className="surface-card p-4 sm:p-5 space-y-3.5 border border-line">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Sliders className="w-4 h-4 text-main shrink-0" strokeWidth={1.9} />
+                            <h3 className="text-sm font-bold text-main">
+                              {activeTabMeta.label} · 批量参数体检与一键更新
+                            </h3>
+                            <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${activeTabMeta.badgeCls}`}>
+                              {checkedTabSymbols.length > 0
+                                ? `作用于左侧已勾选 ${checkedTabSymbols.length} 个标的`
+                                : `作用于本策略全部 ${tabStrategies.length} 个标的`}
+                            </span>
+                          </div>
+                          <p className="text-xs text-dim mt-1">
+                            仅展示「{activeTabMeta.label}」生效的参数，绝不影响其他策略；批量更新不强平在途持仓，空仓重锚后自动生效。
+                          </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
+                            onClick={() =>
+                              handleBatchSymbols(
+                                'validate',
+                                null,
+                                checkedTabSymbols.length > 0 ? checkedTabSymbols : null
+                              )
+                            }
                             disabled={batchLoading}
-                            onClick={() => handleBatchSymbols('apply', { rev_max_level_mode: 'CAP_TP' })}
-                            className="btn-soft-pill px-3 py-1 text-[11px] font-semibold text-teal-700 dark:text-teal-300 disabled:opacity-50"
+                            className="btn-soft-pill px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
                           >
-                            一键设为「触及顶格全平」
+                            <Shield className="w-3.5 h-3.5" strokeWidth={2} />
+                            <span>{batchLoading ? '校验中...' : '一键体检参数'}</span>
                           </button>
+                          {!batchConfirmApply ? (
+                            <button
+                              type="button"
+                              onClick={() => setBatchConfirmApply(true)}
+                              disabled={batchLoading}
+                              className="btn-primary-pill px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                            >
+                              <Check className="w-3.5 h-3.5" strokeWidth={2} />
+                              <span>
+                                批量更新 ({checkedTabSymbols.length > 0 ? `已选${checkedTabSymbols.length}` : `全${tabStrategies.length}`})
+                              </span>
+                            </button>
+                          ) : (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleBatchSymbols(
+                                    'apply',
+                                    null,
+                                    checkedTabSymbols.length > 0 ? checkedTabSymbols : null
+                                  )
+                                }
+                                disabled={batchLoading}
+                                className="px-3.5 py-2 rounded-full text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white transition flex items-center gap-1.5 disabled:opacity-50"
+                              >
+                                <Check className="w-3.5 h-3.5" strokeWidth={2} />
+                                <span>{batchLoading ? '更新中...' : '确认批量更新'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setBatchConfirmApply(false)}
+                                disabled={batchLoading}
+                                className="btn-soft-pill px-3 py-2 text-xs font-semibold"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 items-end">
+                        <div className="min-w-0">
+                          <label className="block text-[11px] font-semibold text-dim mb-1">
+                            {isLeadLagTab ? '单笔名义金额 (USDT)' : '单格名义金额 (USDT)'}
+                          </label>
+                          <input
+                            type="number"
+                            step="5"
+                            min="5"
+                            max="500000"
+                            placeholder="留空不改 (如 20)"
+                            value={batchForm.order_usdt_str}
+                            onChange={(e) => setBatchForm((prev) => ({ ...prev, order_usdt_str: e.target.value }))}
+                            className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <label className="block text-[11px] font-semibold text-dim mb-1">合约杠杆倍数 (x)</label>
+                          <input
+                            type="number"
+                            step="1"
+                            min="1"
+                            max="50"
+                            placeholder="留空不改 (如 5)"
+                            value={batchForm.leverage_str}
+                            onChange={(e) => setBatchForm((prev) => ({ ...prev, leverage_str: e.target.value }))}
+                            className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
+                          />
+                        </div>
+
+                        {isLeadLagTab ? (
+                          <>
+                            <div className="min-w-0">
+                              <label className="block text-[11px] font-semibold text-dim mb-1">狙击方向</label>
+                              <select
+                                value={batchForm.ll_direction_mode}
+                                onChange={(e) => setBatchForm((prev) => ({ ...prev, ll_direction_mode: e.target.value }))}
+                                className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-semibold text-main outline-none"
+                              >
+                                <option value="keep">保持原状</option>
+                                <option value="BOTH">多空双向狙击</option>
+                                <option value="LONG_ONLY">仅限做多</option>
+                                <option value="SHORT_ONLY">仅限做空</option>
+                              </select>
+                            </div>
+                            <div className="min-w-0">
+                              <label className="block text-[11px] font-semibold text-dim mb-1">目标净止盈 (%)</label>
+                              <input
+                                type="number"
+                                step="0.05"
+                                min="0.02"
+                                max="25"
+                                placeholder="留空不改 (如 0.25)"
+                                value={batchForm.ll_take_profit_pct_str}
+                                onChange={(e) => setBatchForm((prev) => ({ ...prev, ll_take_profit_pct_str: e.target.value }))}
+                                className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <label className="block text-[11px] font-semibold text-dim mb-1">最大硬性止损 (%)</label>
+                              <input
+                                type="number"
+                                step="0.05"
+                                min="0.05"
+                                max="50"
+                                placeholder="留空不改 (如 0.35)"
+                                value={batchForm.ll_stop_loss_pct_str}
+                                onChange={(e) => setBatchForm((prev) => ({ ...prev, ll_stop_loss_pct_str: e.target.value }))}
+                                className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
+                              />
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="min-w-0">
+                              <label className="block text-[11px] font-semibold text-dim mb-1">
+                                {bFilter === 'TREND_GRID' ? '单边金字塔层数 (N)' : '单边层数 (N)'}
+                              </label>
+                              <input
+                                type="number"
+                                step="1"
+                                min="1"
+                                max="30"
+                                placeholder="留空不改 (如 5)"
+                                value={batchForm.grid_levels_str}
+                                onChange={(e) => updateBatchFieldWithLinkage('grid_levels_str', e.target.value)}
+                                className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <label className="block text-[11px] font-semibold text-dim mb-1">
+                                {bFilter === 'TREND_GRID' ? '金字塔加仓间距 (%)' : '每格步长 (%)'}
+                              </label>
+                              <input
+                                type="number"
+                                step="0.05"
+                                min="0.05"
+                                max="20"
+                                placeholder="留空不改"
+                                value={batchForm.grid_step_pct_str}
+                                onChange={(e) => updateBatchFieldWithLinkage('grid_step_pct_str', e.target.value)}
+                                className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
+                              />
+                            </div>
+                            {showBatchFixedTp && (
+                              <div className="min-w-0">
+                                <label className="block text-[11px] font-semibold text-dim mb-1">单格止盈目标 (%)</label>
+                                <input
+                                  type="number"
+                                  step="0.05"
+                                  min="0.05"
+                                  max="25"
+                                  placeholder="留空不改"
+                                  value={batchForm.grid_take_profit_pct_str}
+                                  onChange={(e) => setBatchForm((prev) => ({ ...prev, grid_take_profit_pct_str: e.target.value }))}
+                                  className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
+                                />
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <label className="block text-[11px] font-semibold text-dim mb-1">
+                                {bFilter === 'TREND_GRID' ? '空仓重锚跨度 ±(%)' : '区间总跨度 ±(%)'}
+                              </label>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min="0.5"
+                                max="80"
+                                placeholder="留空自动匹配"
+                                value={batchForm.grid_range_pct_str}
+                                onChange={(e) => setBatchForm((prev) => ({ ...prev, grid_range_pct_str: e.target.value }))}
+                                className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <label className="block text-[11px] font-semibold text-dim mb-1 leading-snug">
+                                {bFilter === 'TREND_GRID'
+                                  ? '首格硬止损 (%)'
+                                  : bFilter === 'REVERSE_GRID'
+                                  ? '全局止损距离 (%)'
+                                  : '价格止损 (%)'}
+                              </label>
+                              <input
+                                type="number"
+                                step="0.2"
+                                min="0.2"
+                                max="90"
+                                placeholder="留空不改 (如 3.8)"
+                                value={batchForm.grid_stop_loss_pct_str}
+                                onChange={(e) => updateBatchFieldWithLinkage('grid_stop_loss_pct_str', e.target.value)}
+                                className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
+                              />
+                            </div>
+                            {showBatchTrendTrail && (
+                              <>
+                                <div className="min-w-0">
+                                  <label className="block text-[11px] font-semibold text-dim mb-1">顺势死区倍率 (x)</label>
+                                  <input
+                                    type="number"
+                                    step="0.25"
+                                    min="0.5"
+                                    max="10"
+                                    placeholder="建议 1.25"
+                                    value={batchForm.trend_dead_zone_mult_str}
+                                    onChange={(e) => setBatchForm((prev) => ({ ...prev, trend_dead_zone_mult_str: e.target.value }))}
+                                    className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
+                                  />
+                                </div>
+                                <div className="min-w-0">
+                                  <label className="block text-[11px] font-semibold text-dim mb-1">顺势追踪倍率 (x)</label>
+                                  <input
+                                    type="number"
+                                    step="0.1"
+                                    min="0.3"
+                                    max="10"
+                                    placeholder="如 1.25"
+                                    value={batchForm.trend_trailing_mult_str}
+                                    onChange={(e) => setBatchForm((prev) => ({ ...prev, trend_trailing_mult_str: e.target.value }))}
+                                    className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-mono text-main outline-none"
+                                  />
+                                </div>
+                              </>
+                            )}
+                            {showBatchMakerPo && (
+                              <div className="min-w-0">
+                                <label className="block text-[11px] font-semibold text-dim mb-1">Maker挂单止盈</label>
+                                <select
+                                  value={batchForm.use_post_only_tp_mode}
+                                  onChange={(e) => setBatchForm((prev) => ({ ...prev, use_post_only_tp_mode: e.target.value }))}
+                                  className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-semibold text-main outline-none"
+                                >
+                                  <option value="keep">保持原状</option>
+                                  <option value="on">一键开启 (省费)</option>
+                                  <option value="off">关闭 (仅Taker)</option>
+                                </select>
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <label className="block text-[11px] font-semibold text-dim mb-1">条件止损触发价</label>
+                              <select
+                                value={batchForm.sl_trigger_px_type_mode}
+                                onChange={(e) => setBatchForm((prev) => ({ ...prev, sl_trigger_px_type_mode: e.target.value }))}
+                                className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-semibold text-main outline-none"
+                              >
+                                <option value="keep">保持原状</option>
+                                <option value="mark">标记价 Mark (推荐)</option>
+                                <option value="last">最新价 Last</option>
+                              </select>
+                            </div>
+                            {showBatchRevControls && (
+                              <>
+                                <div className="min-w-0">
+                                  <label className="block text-[11px] font-semibold text-dim mb-1">顶格 L5/S5 止盈模式</label>
+                                  <select
+                                    value={batchForm.rev_max_level_mode_mode}
+                                    onChange={(e) =>
+                                      setBatchForm((prev) => ({ ...prev, rev_max_level_mode_mode: e.target.value }))
+                                    }
+                                    className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-semibold text-main outline-none"
+                                  >
+                                    <option value="keep">保持原状</option>
+                                    <option value="CAP_TP">触及顶格 Ln/Sn 全平</option>
+                                    <option value="TRAIL_ONLY">顶格不封顶·移动追踪</option>
+                                  </select>
+                                </div>
+                                <div className="min-w-0">
+                                  <label className="block text-[11px] font-semibold text-dim mb-1">全局保本启动档</label>
+                                  <select
+                                    value={batchForm.rev_breakeven_start_level_mode}
+                                    onChange={(e) =>
+                                      setBatchForm((prev) => ({ ...prev, rev_breakeven_start_level_mode: e.target.value }))
+                                    }
+                                    className="w-full min-w-0 rounded-xl surface-subtle px-3 py-2 text-xs font-semibold text-main outline-none"
+                                  >
+                                    <option value="keep">保持原状</option>
+                                    <option value="0">关闭全局保本止盈</option>
+                                    <option value="1">穿过 S1 / L1 启动</option>
+                                    <option value="2">穿过 S2 / L2 启动 (默认)</option>
+                                    <option value="3">穿过 S3 / L3 启动</option>
+                                    <option value="4">穿过 S4 / L4 启动</option>
+                                    <option value="5">穿过 S5 / L5 启动</option>
+                                  </select>
+                                </div>
+                              </>
+                            )}
+                          </>
+                        )}
+                      </div>
+
+                      {showBatchRevControls && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-teal-500/[0.06] border border-teal-500/20 text-xs">
+                          <div className="flex items-center gap-1.5 text-main font-semibold">
+                            <Zap className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" strokeWidth={2} />
+                            <span>一键批量切换顶格 L5 / S5 止盈模式</span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={batchLoading}
+                              onClick={() =>
+                                handleBatchSymbols(
+                                  'apply',
+                                  { rev_max_level_mode: 'CAP_TP' },
+                                  checkedTabSymbols.length > 0 ? checkedTabSymbols : null
+                                )
+                              }
+                              className="btn-soft-pill px-3 py-1 text-[11px] font-semibold text-teal-700 dark:text-teal-300 disabled:opacity-50"
+                            >
+                              一键设为「触及顶格全平」
+                            </button>
+                            <button
+                              type="button"
+                              disabled={batchLoading}
+                              onClick={() =>
+                                handleBatchSymbols(
+                                  'apply',
+                                  { rev_max_level_mode: 'TRAIL_ONLY' },
+                                  checkedTabSymbols.length > 0 ? checkedTabSymbols : null
+                                )
+                              }
+                              className="btn-soft-pill px-3 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 disabled:opacity-50"
+                            >
+                              一键设为「顶格不封顶追踪」
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-4 pt-0.5">
+                        {!isLeadLagTab && (
+                          <>
+                            <label className="flex items-center gap-2 text-xs text-sub cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={batchForm.auto_link_batch}
+                                onChange={(e) => setBatchForm((prev) => ({ ...prev, auto_link_batch: e.target.checked }))}
+                                className="rounded accent-emerald-600"
+                              />
+                              <span>输入层数/步长自动联动区间与止损</span>
+                            </label>
+                            <label className="flex items-center gap-2 text-xs text-sub cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={batchForm.auto_fix_anomalies}
+                                onChange={(e) => setBatchForm((prev) => ({ ...prev, auto_fix_anomalies: e.target.checked }))}
+                                className="rounded accent-emerald-600"
+                              />
+                              <span>自动修复倒挂/精度/区间匹配</span>
+                            </label>
+                          </>
+                        )}
+                        <label className="flex items-center gap-2 text-xs text-sub cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={batchForm.only_running}
+                            onChange={(e) => setBatchForm((prev) => ({ ...prev, only_running: e.target.checked }))}
+                            className="rounded accent-emerald-600"
+                          />
+                          <span>仅作用于运行中合约</span>
+                        </label>
+                      </div>
+
+                      {batchReport && (
+                        <div className="rounded-2xl border border-line surface-subtle p-3.5 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <span className="font-bold text-main">
+                                {batchReport.action === 'apply' ? '批量更新结果' : '存量参数体检报告'}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full bg-slate-500/15 text-main font-mono">
+                                扫描 {batchReport.scanned_count ?? 0} 个
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full font-mono ${
+                                  (batchReport.anomaly_count ?? 0) > 0
+                                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                                    : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                                }`}
+                              >
+                                异常/待优化 {batchReport.anomaly_count ?? 0} 个
+                              </span>
+                              {batchReport.action === 'apply' && (
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 font-mono">
+                                  已更新 {batchReport.updated_count ?? 0} 个
+                                  {(batchReport.open_deferred_count ?? 0) > 0
+                                    ? `（${batchReport.open_deferred_count} 个待空仓重锚生效）`
+                                    : ''}
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setBatchReport(null)}
+                              className="text-[11px] text-dim hover:text-main transition"
+                            >
+                              收起报告
+                            </button>
+                          </div>
+                          <p className="text-xs text-sub">{batchReport.message}</p>
+                          {Array.isArray(batchReport.items) &&
+                            batchReport.items.some(
+                              (it) => (it.issues && it.issues.length > 0) || (it.fixes_applied && it.fixes_applied.length > 0)
+                            ) && (
+                              <div className="max-h-48 overflow-y-auto divide-y divide-line rounded-xl border border-line bg-[var(--bg-card)]">
+                                {batchReport.items
+                                  .filter(
+                                    (it) =>
+                                      (it.issues && it.issues.length > 0) ||
+                                      (it.fixes_applied && it.fixes_applied.length > 0)
+                                  )
+                                  .map((it) => (
+                                    <div
+                                      key={it.symbol}
+                                      onClick={() => requestSelectSymbol(it.symbol)}
+                                      className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs cursor-pointer hover:bg-black/5 dark:hover:bg-white/5 transition"
+                                    >
+                                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                        <span className="font-mono font-bold text-main">{it.symbol.replace('/USDT:USDT', '')}</span>
+                                        <span className="font-mono text-[11px] text-dim">
+                                          {Number(it.order_usdt || 0).toFixed(0)}U · {it.leverage || 5}x · {it.grid_levels || 5}层
+                                        </span>
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        {(it.issues || []).map((iss, idx) => (
+                                          <span
+                                            key={`i-${idx}`}
+                                            className="px-2 py-0.5 rounded-full text-[11px] bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                          >
+                                            {iss}
+                                          </span>
+                                        ))}
+                                        {(it.fixes_applied || []).map((fx, idx) => (
+                                          <span
+                                            key={`f-${idx}`}
+                                            className="px-2 py-0.5 rounded-full text-[11px] bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                          >
+                                            已修复: {fx}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  ))}
+                              </div>
+                            )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* MAIN 1-SCREEN 2-COLUMN DEDICATED STRATEGY WORKBENCH */}
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                    {/* LEFT COLUMN (5/12): SYMBOL POOL & SELECTION FOR THIS STRATEGY ONLY */}
+                    <div className="lg:col-span-5 surface-card p-4 space-y-3">
+                      {/* Exchange / Broker Filter & Quick Add Directly into THIS Strategy */}
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
+                          {[
+                            { id: 'ALL', label: '全部渠道' },
+                            { id: 'okx', label: 'OKX' },
+                            { id: 'binanceusdm', label: '币安' },
+                            { id: 'futu', label: '富途' },
+                            { id: 'moomoo', label: 'moomoo' },
+                            { id: 'ibkr', label: 'IBKR' },
+                            { id: 'schwab', label: 'Schwab' },
+                          ].map((exOpt) => (
+                            <button
+                              key={exOpt.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedExchangeFilter(exOpt.id);
+                                if (TRADITIONAL_BROKER_IDS.has(exOpt.id)) {
+                                  setSelectedSector('标普500');
+                                }
+                              }}
+                              className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition whitespace-nowrap shrink-0 cursor-pointer ${
+                                selectedExchangeFilter === exOpt.id
+                                  ? 'btn-primary-pill !py-1 !px-2.5'
+                                  : 'surface-subtle text-sub hover:text-main'
+                              }`}
+                            >
+                              {exOpt.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <div className="relative flex-1 min-w-0">
+                            <Search className="w-3.5 h-3.5 text-dim absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <input
+                              type="text"
+                              value={searchQuery}
+                              onChange={(e) => setSearchQuery(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') handleAddSymbolByCode(searchQuery, '', activeStrategyTab);
+                              }}
+                              placeholder={`输入代号直接加入「${activeTabMeta.shortLabel}」（如 BTC、SOL、NVDA）`}
+                              className="w-full rounded-full surface-subtle pl-8 pr-3 py-2 text-xs font-mono text-main outline-none"
+                            />
+                          </div>
                           <button
                             type="button"
-                            disabled={batchLoading}
-                            onClick={() => handleBatchSymbols('apply', { rev_max_level_mode: 'TRAIL_ONLY' })}
-                            className="btn-soft-pill px-3 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 disabled:opacity-50"
+                            onClick={() => handleAddSymbolByCode(searchQuery, '', activeStrategyTab)}
+                            className="btn-primary-pill px-3.5 py-2 text-xs font-bold shrink-0 flex items-center gap-1"
                           >
-                            一键设为「顶格不封顶追踪」
+                            <Plus className="w-3.5 h-3.5" strokeWidth={2.2} />
+                            <span>加入本策略</span>
                           </button>
                         </div>
                       </div>
-                    )}
 
-                    <div className="flex flex-wrap items-center gap-4 pt-0.5">
-                      <label className="flex items-center gap-2 text-xs text-sub cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={batchForm.auto_link_batch}
-                          onChange={(e) => setBatchForm((prev) => ({ ...prev, auto_link_batch: e.target.checked }))}
-                          className="rounded accent-emerald-600"
-                        />
-                        <span>
-                          {bFilter === 'TREND_GRID'
-                            ? '输入层数/间距自动联动重锚跨度与止损'
-                            : '输入层数/步长自动联动区间与止盈'}
-                        </span>
-                      </label>
-                      <label className="flex items-center gap-2 text-xs text-sub cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={batchForm.auto_fix_anomalies}
-                          onChange={(e) => setBatchForm((prev) => ({ ...prev, auto_fix_anomalies: e.target.checked }))}
-                          className="rounded accent-emerald-600"
-                        />
-                        <span>自动修复倒挂/精度/区间匹配</span>
-                      </label>
-                      <label className="flex items-center gap-2 text-xs text-sub cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={batchForm.only_running}
-                          onChange={(e) => setBatchForm((prev) => ({ ...prev, only_running: e.target.checked }))}
-                          className="rounded accent-emerald-600"
-                        />
-                        <span>仅作用于运行中合约</span>
-                      </label>
-                      <span className="text-[11px] text-dim">
-                        仅展示当前所选作用范围策略生效的参数（不在此策略生效的参数已自动隐藏）
-                      </span>
-                    </div>
-                  </>
-                );
-              })()}
-
-              {batchReport && (
-                <div className="rounded-2xl border border-line surface-subtle p-3.5 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="font-bold text-main">
-                        {batchReport.action === 'apply' ? '批量更新结果' : '存量参数体检报告'}
-                      </span>
-                      <span className="px-2 py-0.5 rounded-full bg-slate-500/15 text-main font-mono">
-                        扫描 {batchReport.scanned_count ?? 0} 个
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded-full font-mono ${
-                          (batchReport.anomaly_count ?? 0) > 0
-                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
-                            : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
-                        }`}
-                      >
-                        异常/待优化 {batchReport.anomaly_count ?? 0} 个
-                      </span>
-                      {batchReport.action === 'apply' && (
-                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 font-mono">
-                          已更新 {batchReport.updated_count ?? 0} 个
-                          {(batchReport.open_deferred_count ?? 0) > 0
-                            ? `（${batchReport.open_deferred_count} 个待空仓重锚生效）`
-                            : ''}
-                        </span>
-                      )}
-                      <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 font-mono">
-                        Maker挂单双边 {Number(batchReport.maker_round_trip_fee_pct ?? 0.07).toFixed(3)}%
-                      </span>
-                      <span className="px-2 py-0.5 rounded-full bg-sky-500/10 text-sky-600 dark:text-sky-300 font-mono">
-                        2×Taker {Number(batchReport.grid_round_trip_fee_pct ?? 0.1).toFixed(3)}%
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setBatchReport(null)}
-                      className="text-[11px] text-dim hover:text-main transition"
-                    >
-                      收起报告
-                    </button>
-                  </div>
-                  <p className="text-xs text-sub">{batchReport.message}</p>
-                  {Array.isArray(batchReport.items) &&
-                    batchReport.items.some(
-                      (it) => (it.issues && it.issues.length > 0) || (it.fixes_applied && it.fixes_applied.length > 0)
-                    ) && (
-                      <div className="max-h-48 overflow-y-auto divide-y divide-line rounded-xl border border-line bg-[var(--bg-card)]">
-                        {batchReport.items
-                          .filter(
-                            (it) =>
-                              (it.issues && it.issues.length > 0) ||
-                              (it.fixes_applied && it.fixes_applied.length > 0)
-                          )
-                          .map((it) => (
-                            <div
-                              key={it.symbol}
-                              onClick={() => setSelectedSymbol(it.symbol)}
-                              className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs cursor-pointer hover:bg-black/5 dark:hover:bg-white/5 transition"
-                            >
-                              <div className="flex flex-wrap items-center gap-2 min-w-0">
-                                <span className="font-mono font-bold text-main">{it.symbol.replace('/USDT:USDT', '')}</span>
-                                <span className="font-mono text-[11px] text-dim">
-                                  {Number(it.order_usdt || 0).toFixed(0)}U · {it.grid_levels || 5}层 · 步长{' '}
-                                  {(Number(it.grid_step_pct || 0) * 100).toFixed(2)}% · 区间 ±
-                                  {(Number(it.grid_range_pct || 0) * 100).toFixed(1)}% · 止盈{' '}
-                                  {(Number(it.grid_take_profit_pct || 0) * 100).toFixed(2)}% · 止损{' '}
-                                  {(Number(it.grid_stop_loss_pct || 0) * 100).toFixed(1)}%
-                                  {it.sl_roe_pct ? `(${it.leverage || 5}x≈${it.sl_roe_pct}%)` : ''}
-                                </span>
-                                {it.has_open_position && (
-                                  <span className="px-1.5 py-0.5 rounded text-[10px] bg-sky-500/15 text-sky-600 dark:text-sky-300">
-                                    在途持仓
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                {(it.issues || []).map((iss, idx) => (
-                                  <span
-                                    key={`i-${idx}`}
-                                    className="px-2 py-0.5 rounded-full text-[11px] bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                                  >
-                                    {iss}
-                                  </span>
-                                ))}
-                                {(it.fixes_applied || []).map((fx, idx) => (
-                                  <span
-                                    key={`f-${idx}`}
-                                    className="px-2 py-0.5 rounded-full text-[11px] bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                  >
-                                    已修复: {fx}
-                                  </span>
-                                ))}
-                              </div>
-                            </div>
-                          ))}
-                      </div>
-                    )}
-                </div>
-              )}
-            </div>
-
-            {/* Split Master-Detail Card (Matching Screenshot 3 `工单系统` 1:1) */}
-            <div className="surface-card overflow-hidden grid grid-cols-1 lg:grid-cols-12 lg:min-h-[680px]">
-              {/* Left Sidebar: Pill Search + Solid Black Add Button + Full-Height Monitored Contract List */}
-              <div className="lg:col-span-4 lg:relative border-b lg:border-b-0 lg:border-r border-line">
-                <div className="lg:absolute lg:inset-0 p-4 sm:p-6 flex flex-col">
-                  <div className="shrink-0 space-y-3 sm:space-y-3.5">
-                    {/* Exchange / Broker Selector for Picking Symbols */}
-                    <div className="surface-subtle p-2.5 sm:p-3 rounded-2xl space-y-2">
-                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">
-                        <span className="text-[11px] font-bold text-main shrink-0">选择交易所 / 券商选标的</span>
-                        <select
-                          value={selectedExchangeFilter}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setSelectedExchangeFilter(val);
-                            if (TRADITIONAL_BROKER_IDS.has(val)) {
-                              setSelectedSector('标普500');
-                            }
-                          }}
-                          className="w-full sm:w-auto sm:max-w-[64%] min-w-0 rounded-xl bg-[var(--bg-card)] border border-line px-2.5 py-1.5 sm:py-1 text-xs font-semibold text-main outline-none"
-                        >
-                          <option value="ALL">全部交易所与券商</option>
-                          <optgroup label="加密货币合约交易所">
-                            {EXCHANGE_SELECT_OPTIONS.filter((o) => o.group === 'crypto').map((o) => (
-                              <option key={o.id} value={o.id}>
-                                {o.label}
-                              </option>
-                            ))}
-                          </optgroup>
-                          <optgroup label="传统美股/标普500券商">
-                            {EXCHANGE_SELECT_OPTIONS.filter((o) => o.group === 'broker').map((o) => (
-                              <option key={o.id} value={o.id}>
-                                {o.label}
-                              </option>
-                            ))}
-                          </optgroup>
-                        </select>
-                      </div>
-                      <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
-                        {[
-                          { id: 'ALL', label: '全部' },
-                          { id: 'okx', label: 'OKX' },
-                          { id: 'binanceusdm', label: '币安' },
-                          { id: 'futu', label: '富途牛牛' },
-                          { id: 'moomoo', label: 'moomoo' },
-                          { id: 'ibkr', label: 'IBKR' },
-                          { id: 'schwab', label: 'Schwab' },
-                        ].map((exOpt) => (
-                          <button
-                            key={exOpt.id}
-                            type="button"
-                            onClick={() => {
-                              setSelectedExchangeFilter(exOpt.id);
-                              if (TRADITIONAL_BROKER_IDS.has(exOpt.id)) {
-                                setSelectedSector('标普500');
-                              }
-                            }}
-                            className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold transition whitespace-nowrap shrink-0 ${
-                              selectedExchangeFilter === exOpt.id
-                                ? 'bg-[#0f1419] text-white dark:bg-gradient-to-r dark:from-[#ebd0a3] dark:to-[#c69854] dark:text-[#12100d]'
-                                : 'bg-[var(--bg-card)] text-sub hover:text-main'
-                            }`}
-                          >
-                            {exOpt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Pill Search Input (Matching Screenshot 3 `搜索工单...`) */}
-                    <div className="relative">
-                      <Search className="w-4 h-4 text-dim absolute left-4 top-1/2 -translate-y-1/2" strokeWidth={1.75} />
-                      <input
-                        type="text"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') handleAddSymbolByCode(searchQuery);
-                        }}
-                        placeholder="搜索加密(BTC/SUI)或美股(US.NVDA/SPY/BRK.B)..."
-                        className="w-full rounded-full surface-subtle pl-10 pr-4 py-2.5 text-base sm:text-xs font-mono text-main outline-none"
-                      />
-                    </div>
-
-                    {/* Full-Width Solid Black Pill Button (Matching Screenshot 3 `+ 新建工单`) */}
-                    <button
-                      onClick={() => handleAddSymbolByCode(searchQuery)}
-                      className="btn-primary-pill w-full py-2.5 sm:py-3 text-xs"
-                    >
-                      <Plus className="w-4 h-4" strokeWidth={2} />
-                      <span>
-                        + 添加并激活监控标的
-                        {selectedExchangeFilter !== 'ALL'
-                          ? ` (${EXCHANGE_SHORT_LABEL_MAP[selectedExchangeFilter] || selectedExchangeFilter.toUpperCase()})`
-                          : ''}
-                      </span>
-                    </button>
-                  </div>
-
-                  {/* Monitored Contracts List — fills remaining full height on desktop down to Quick-Add footer */}
-                  {(() => {
-                    const hasSymPos = (sym) => {
-                      const hasPos = (snapshot?.active_positions || []).some(
-                        (p) => p && p.symbol === sym && Number(p.qty ?? p.contracts ?? 1) > 0
-                      );
-                      const tg = snapshot?.telemetry?.[sym]?.grid;
-                      const gCnt = (Number(tg?.open_long_count) || 0) + (Number(tg?.open_short_count) || 0);
-                      return hasPos || gCnt > 0 || snapshot?.telemetry?.[sym]?.state === 'HOLDING';
-                    };
-                    const openPosCount = strategies.filter((s) => hasSymPos(s.symbol)).length;
-                    const flatCount = strategies.length - openPosCount;
-                    const runningCount = strategies.filter((s) => s.is_running).length;
-                    const pausedCount = strategies.length - runningCount;
-
-                    return (
-                      <div className="flex-1 min-h-0 flex flex-col pt-3.5 sm:pt-4">
-                        <div className="shrink-0 space-y-2 mb-2 px-1">
-                          <div className="flex items-center justify-between text-xs font-bold text-dim">
-                            <span>当前监控中合约 ({strategies.length})</span>
-                            <span className="text-[11px] font-mono">
-                              持仓中 {openPosCount} / 空仓 {flatCount}
-                            </span>
-                          </div>
-                          {strategies.length > 0 && (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {runningCount > 0 && (
+                      {/* Status Filter Pills + Local List Filter + Multi-Select Controls */}
+                      {tabStrategies.length > 0 && (
+                        <div className="space-y-2 pt-1 border-t border-line/70">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {[
+                                { id: 'ALL', label: `全部 (${tabStrategies.length})` },
+                                { id: 'RUNNING', label: `运行 (${tabRunningCount})` },
+                                { id: 'HOLDING', label: `持仓 (${tabOpenCount})` },
+                                { id: 'PAUSED', label: `暂停 (${tabPausedCount})` },
+                              ].map((f) => (
                                 <button
+                                  key={f.id}
                                   type="button"
-                                  disabled={batchPauseLoading}
-                                  onClick={() =>
-                                    setBatchPausePopover((prev) => (prev === 'pause' ? null : 'pause'))
-                                  }
-                                  className={`flex-1 min-w-[105px] px-2.5 py-1.5 rounded-xl text-[11px] font-bold transition flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 ${
-                                    batchPausePopover === 'pause'
-                                      ? 'bg-amber-600 text-white shadow-sm'
-                                      : 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/30 hover:bg-amber-500/20'
+                                  onClick={() => setStrategyStatusFilter(f.id)}
+                                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition cursor-pointer ${
+                                    strategyStatusFilter === f.id
+                                      ? 'btn-primary-pill !py-1 !px-2.5'
+                                      : 'surface-subtle text-sub hover:text-main'
                                   }`}
                                 >
-                                  <PauseCircle className="w-3.5 h-3.5 shrink-0" />
-                                  <span>一键暂停 ({runningCount})</span>
+                                  {f.label}
                                 </button>
-                              )}
-                              {pausedCount > 0 && (
+                              ))}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (checkedTabSymbols.length === filteredTabStrategies.length && filteredTabStrategies.length > 0) {
+                                  setCheckedStrategySymbols(new Set());
+                                } else {
+                                  setCheckedStrategySymbols(new Set(filteredTabStrategies.map((s) => s.symbol)));
+                                }
+                              }}
+                              className="text-[11px] font-semibold text-sub hover:text-main px-2 py-1 rounded-lg surface-subtle cursor-pointer"
+                            >
+                              {checkedTabSymbols.length > 0 && checkedTabSymbols.length === filteredTabStrategies.length
+                                ? '取消全选'
+                                : '多选当前'}
+                            </button>
+                          </div>
+
+                          {tabStrategies.length > 8 && (
+                            <div className="relative">
+                              <Search className="w-3.5 h-3.5 text-dim absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                              <input
+                                type="text"
+                                value={strategyListSearch}
+                                onChange={(e) => setStrategyListSearch(e.target.value)}
+                                placeholder={`在 ${tabStrategies.length} 个「${activeTabMeta.shortLabel}」标的中快速筛选...`}
+                                className="w-full rounded-xl surface-subtle pl-8 pr-7 py-1.5 text-xs font-mono text-main outline-none"
+                              />
+                              {strategyListSearch && (
                                 <button
                                   type="button"
-                                  disabled={batchPauseLoading}
-                                  onClick={() =>
-                                    setBatchPausePopover((prev) => (prev === 'resume' ? null : 'resume'))
-                                  }
-                                  className={`flex-1 min-w-[105px] px-2.5 py-1.5 rounded-xl text-[11px] font-bold transition flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 ${
-                                    batchPausePopover === 'resume'
-                                      ? 'bg-emerald-600 text-white shadow-sm'
-                                      : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/20'
-                                  }`}
+                                  onClick={() => setStrategyListSearch('')}
+                                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-dim hover:text-main cursor-pointer"
                                 >
-                                  <PlayCircle className="w-3.5 h-3.5 shrink-0" />
-                                  <span>一键启用 ({pausedCount})</span>
+                                  <X className="w-3.5 h-3.5" />
                                 </button>
                               )}
                             </div>
                           )}
 
-                          {batchPausePopover === 'pause' && (
-                            <div className="p-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 space-y-2 text-[11px]">
-                              <div className="font-bold text-amber-800 dark:text-amber-200">
-                                确认一键暂停 {runningCount} 个运行中合约？
-                              </div>
-                              <div className="flex flex-wrap gap-1.5">
+                          {/* Multi-Select Contextual Batch Bar */}
+                          {checkedTabSymbols.length > 0 && (
+                            <div className="p-2.5 rounded-xl bg-indigo-500/[0.08] border border-indigo-500/30 flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                              <span className="font-bold text-indigo-700 dark:text-indigo-300">
+                                已勾选 {checkedTabSymbols.length} 个
+                              </span>
+                              <div className="flex flex-wrap items-center gap-1">
                                 <button
                                   type="button"
                                   disabled={batchPauseLoading}
-                                  onClick={() => handleBatchTogglePause(false, false)}
-                                  className="px-2.5 py-1 rounded-lg font-bold bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50 cursor-pointer"
+                                  onClick={() => handleBatchTogglePause(false, false, checkedTabSymbols)}
+                                  className="px-2 py-1 rounded-lg font-bold bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50 cursor-pointer"
                                 >
-                                  {batchPauseLoading ? '处理中...' : '仅暂停新开仓(保留持仓)'}
+                                  暂停已选
                                 </button>
-                                {openPosCount > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={batchPauseLoading}
+                                  onClick={() => handleBatchTogglePause(true, false, checkedTabSymbols)}
+                                  className="px-2 py-1 rounded-lg font-bold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 cursor-pointer"
+                                >
+                                  启用已选
+                                </button>
+                                {activeTabHasSelection && (
                                   <button
                                     type="button"
-                                    disabled={batchPauseLoading}
-                                    onClick={() => handleBatchTogglePause(false, true)}
-                                    className="px-2.5 py-1 rounded-lg font-bold bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-50 cursor-pointer"
+                                    disabled={syncingParamsToBatch}
+                                    onClick={() => handleSyncCurrentParamsToTargets(checkedTabSymbols)}
+                                    className="px-2 py-1 rounded-lg font-bold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50 cursor-pointer"
+                                    title="将右侧当前标的参数一键复制到这几个已勾选标的"
                                   >
-                                    {batchPauseLoading ? '处理中...' : `暂停并平仓撤单(${openPosCount}有仓)`}
+                                    {syncingParamsToBatch ? '同步中...' : '同步右侧参数给已选'}
                                   </button>
                                 )}
                                 <button
                                   type="button"
-                                  onClick={() => setBatchPausePopover(null)}
-                                  className="px-2 py-1 rounded-lg surface-card text-sub hover:text-main cursor-pointer"
+                                  onClick={() => setCheckedStrategySymbols(new Set())}
+                                  className="px-1.5 py-1 rounded-lg surface-card text-sub hover:text-main cursor-pointer"
                                 >
-                                  取消
-                                </button>
-                              </div>
-                            </div>
-                          )}
-
-                          {batchPausePopover === 'resume' && (
-                            <div className="p-2.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 space-y-2 text-[11px]">
-                              <div className="font-bold text-emerald-800 dark:text-emerald-200">
-                                确认一键恢复启用 {pausedCount} 个已暂停合约？
-                              </div>
-                              <div className="flex flex-wrap gap-1.5">
-                                <button
-                                  type="button"
-                                  disabled={batchPauseLoading}
-                                  onClick={() => handleBatchTogglePause(true, false)}
-                                  className="px-2.5 py-1 rounded-lg font-bold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 cursor-pointer"
-                                >
-                                  {batchPauseLoading ? '处理中...' : `确认启用全部 (${pausedCount}个)`}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setBatchPausePopover(null)}
-                                  className="px-2 py-1 rounded-lg surface-card text-sub hover:text-main cursor-pointer"
-                                >
-                                  取消
+                                  清空
                                 </button>
                               </div>
                             </div>
                           )}
                         </div>
-                        <div className="flex-1 min-h-0 space-y-2 max-h-[380px] sm:max-h-[440px] lg:max-h-none overflow-y-auto pr-1">
-                          {strategies.map((item) => {
-                            const active = item.symbol === currentStrategy.symbol;
+                      )}
+
+                      {/* THIS STRATEGY'S SYMBOL CARDS */}
+                      <div className="space-y-2 max-h-[520px] overflow-y-auto pr-1">
+                        {filteredTabStrategies.length === 0 ? (
+                          <div className="py-10 px-4 text-center rounded-2xl surface-subtle border border-dashed border-line space-y-1.5">
+                            <div className="text-xs font-bold text-main">
+                              {tabStrategies.length === 0
+                                ? `「${activeTabMeta.label}」暂无监控标的`
+                                : '当前筛选条件下无匹配标的'}
+                            </div>
+                            <div className="text-[11px] text-dim">
+                              {tabStrategies.length === 0
+                                ? '在上方输入代号或点击下方推荐标的，一键加入本策略'
+                                : '请清空搜索词或切换上方状态筛选标签'}
+                            </div>
+                          </div>
+                        ) : (
+                          filteredTabStrategies.map((item) => {
+                            const active = activeTabHasSelection && item.symbol === currentStrategy.symbol;
+                            const isChecked = checkedStrategySymbols.has(item.symbol);
                             const st = item.strategy_type || 'LEAD_LAG';
                             const isGrid = isGridStrategyType(st);
-                            const hasOpenPosition = hasSymPos(item.symbol);
+                            const hasOpenPosition = hasSymOpenPos(item.symbol);
                             const itemIsUsdEquity = isUsdEquityItem(item.symbol, item.exchange_id);
                             const itemNativeSym = formatBrokerNativeSymbol(item.symbol, item.exchange_id);
                             const itemAssetType =
@@ -5907,129 +6441,81 @@ export default function App() {
                               handleToggleSymbolPause(item.symbol, !item.is_running, false);
                             };
 
+                            const onToggleCheckbox = (e) => {
+                              e.stopPropagation();
+                              setCheckedStrategySymbols((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(item.symbol)) next.delete(item.symbol);
+                                else next.add(item.symbol);
+                                return next;
+                              });
+                            };
+
                             return (
                               <div
                                 key={item.symbol}
                                 onClick={() => requestSelectSymbol(item.symbol)}
-                                className={`cursor-pointer p-3 sm:p-3.5 rounded-2xl transition flex flex-col gap-2 min-w-0 ${
+                                className={`cursor-pointer p-3 rounded-2xl transition flex flex-col gap-2 min-w-0 border ${
                                   active
-                                    ? 'bg-[#0f1419] text-white dark:bg-gradient-to-br dark:from-[#2f2518] dark:to-[#16130e] dark:text-[#fbf0dc] dark:border dark:border-[#e6c07d]/60 shadow-sm dark:shadow-[0_10px_24px_-8px_rgba(230,192,125,0.32)]'
-                                    : 'surface-subtle text-main hover:opacity-90'
+                                    ? 'bg-[#0f1419] text-white border-[#0f1419] dark:bg-gradient-to-br dark:from-[#2f2518] dark:to-[#16130e] dark:text-[#fbf0dc] dark:border-[#e6c07d]/60 shadow-sm'
+                                    : isChecked
+                                    ? 'surface-subtle border-indigo-500/45 text-main'
+                                    : 'surface-subtle border-transparent text-main hover:border-line'
                                 }`}
                               >
-                                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
-                                  <div className="min-w-0 flex-1 space-y-1">
-                                    <div className="flex items-center justify-between gap-2 sm:block">
-                                      <span className="inline-flex flex-wrap items-center gap-1.5 font-mono font-bold text-sm leading-snug break-words">
-                                        <span>{itemIsUsdEquity ? itemNativeSym : item.symbol.replace(':USDT', '')}</span>
-                                        {active && hasUnsavedStrategyChanges && (
-                                          <span className="px-1.5 py-0.5 rounded-full text-[9px] font-sans font-bold bg-amber-400 text-[#0f1419]">
-                                            草稿未保存
+                                <div className="flex items-start justify-between gap-2 min-w-0">
+                                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                                    <input
+                                      type="checkbox"
+                                      checked={isChecked}
+                                      onChange={onToggleCheckbox}
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="mt-0.5 rounded accent-indigo-600 cursor-pointer shrink-0"
+                                      title="勾选用于批量暂停/启用或同步参数"
+                                    />
+                                    <div className="min-w-0 flex-1 space-y-1">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="font-mono font-bold text-sm leading-snug">
+                                          {itemIsUsdEquity ? itemNativeSym : item.symbol.replace(':USDT', '')}
+                                        </span>
+                                        <span
+                                          className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
+                                            active ? 'bg-white/15 text-white/90' : 'bg-slate-500/12 text-sub'
+                                          }`}
+                                        >
+                                          {EXCHANGE_SHORT_LABEL_MAP[item.exchange_id || 'okx'] || (item.exchange_id || 'OKX').toUpperCase()}
+                                        </span>
+                                        {itemAssetType === 'STOCK_PERP' && (
+                                          <span
+                                            className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                                              active ? 'bg-teal-400/25 text-teal-100' : 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
+                                            }`}
+                                          >
+                                            美股永续
                                           </span>
                                         )}
-                                      </span>
-                                      <div className="flex sm:hidden items-center gap-1 shrink-0">
-                                        <span
-                                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                            hasOpenPosition
-                                              ? active
-                                                ? 'bg-amber-500 text-white'
-                                                : 'bg-amber-500/15 text-amber-600'
-                                              : active
-                                              ? 'bg-white/15 text-white/80'
-                                              : 'bg-slate-500/15 text-dim'
-                                          }`}
-                                        >
-                                          {hasOpenPosition && (
-                                            <span
-                                              className={`w-1.5 h-1.5 rounded-full ${
-                                                active ? 'bg-white' : 'bg-amber-500'
-                                              } animate-pulse`}
-                                            />
-                                          )}
-                                          {hasOpenPosition ? '持仓中' : '空仓'}
-                                        </span>
-                                        <button
-                                          type="button"
-                                          disabled={isTogglingThis}
-                                          onClick={onQuickToggleClick}
-                                          title={item.is_running ? '暂停该标的' : '启用该标的'}
-                                          className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10px] font-bold transition cursor-pointer disabled:opacity-50 ${
-                                            item.is_running
-                                              ? active
-                                                ? 'bg-amber-400/25 text-amber-200 hover:bg-amber-400/40'
-                                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25'
-                                              : active
-                                              ? 'bg-emerald-500/30 text-emerald-200 hover:bg-emerald-500/45'
-                                              : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
-                                          }`}
-                                        >
-                                          {item.is_running ? (
-                                            <>
-                                              <PauseCircle className="w-2.5 h-2.5" />
-                                              <span>{isTogglingThis ? '...' : '暂停'}</span>
-                                            </>
-                                          ) : (
-                                            <>
-                                              <PlayCircle className="w-2.5 h-2.5" />
-                                              <span>{isTogglingThis ? '...' : '启用'}</span>
-                                            </>
-                                          )}
-                                        </button>
+                                        {active && hasUnsavedStrategyChanges && (
+                                          <span className="px-1.5 py-0.5 rounded-full text-[9px] font-sans font-bold bg-amber-400 text-[#0f1419]">
+                                            未保存
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className={`text-[11px] leading-snug font-mono ${active ? 'text-white/75' : 'text-dim'}`}>
+                                        {isGrid
+                                          ? `${GRID_MODE_LABEL_MAP[item.grid_side_mode || 'LONG_SHORT']} · ${item.grid_levels ?? 5}层 · ${
+                                              itemIsUsdEquity ? `$${item.order_usdt}` : `${item.order_usdt}U`
+                                            } · ${item.leverage}x`
+                                          : `${DIRECTION_LABEL_MAP[item.direction]} · ${
+                                              itemIsUsdEquity ? `$${item.order_usdt}` : `${item.order_usdt}U`
+                                            } · ${item.leverage}x`}
                                       </div>
                                     </div>
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <span
-                                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
-                                          itemIsUsdEquity
-                                            ? active
-                                              ? 'bg-indigo-400/25 text-indigo-100'
-                                              : 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                                            : itemAssetType === 'STOCK_PERP'
-                                            ? active
-                                              ? 'bg-teal-400/25 text-teal-100'
-                                              : 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
-                                            : active
-                                            ? 'bg-white/15 text-white/90'
-                                            : 'bg-slate-500/12 text-sub'
-                                        }`}
-                                      >
-                                        {itemIsUsdEquity ? '美股·USD' : itemAssetType === 'STOCK_PERP' ? '美股永续·USDT' : '加密·USDT'}
-                                      </span>
-                                      <span
-                                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
-                                          active
-                                            ? 'bg-white/15 text-white'
-                                            : TRADITIONAL_BROKER_IDS.has(item.exchange_id)
-                                            ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-                                            : 'bg-slate-500/15 text-sub'
-                                        }`}
-                                      >
-                                        {EXCHANGE_SHORT_LABEL_MAP[item.exchange_id || 'okx'] || (item.exchange_id || 'OKX').toUpperCase()}
-                                      </span>
-                                      <span
-                                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${strategyBadgeClass(
-                                          st,
-                                          active
-                                        )}`}
-                                      >
-                                        {STRATEGY_LABEL_MAP[st] || st}
-                                      </span>
-                                    </div>
-                                    <div className={`text-[11px] leading-snug break-words ${active ? 'text-white/75' : 'text-dim'}`}>
-                                      {isGrid
-                                        ? `${st === 'MANUAL_DIR_GRID' ? '手动方向选择' : GRID_MODE_LABEL_MAP[item.grid_side_mode || 'LONG_SHORT']} · ${item.grid_levels ?? 3}层 · ${
-                                            itemIsUsdEquity ? `$${item.order_usdt} USD` : `${item.order_usdt}U`
-                                          }`
-                                        : `${DIRECTION_LABEL_MAP[item.direction]} · ${
-                                            itemIsUsdEquity ? `$${item.order_usdt} USD` : `${item.order_usdt}U`
-                                          } · ${item.leverage}x`}
-                                    </div>
                                   </div>
-                                  <div className="hidden sm:flex flex-col items-end gap-1.5 shrink-0">
+
+                                  <div className="flex flex-col items-end gap-1 shrink-0">
                                     <div className="flex items-center gap-1">
                                       <span
-                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
                                           hasOpenPosition
                                             ? active
                                               ? 'bg-amber-500 text-white'
@@ -6040,16 +6526,12 @@ export default function App() {
                                         }`}
                                       >
                                         {hasOpenPosition && (
-                                          <span
-                                            className={`w-1.5 h-1.5 rounded-full ${
-                                              active ? 'bg-white' : 'bg-amber-500'
-                                            } animate-pulse`}
-                                          />
+                                          <span className={`w-1.5 h-1.5 rounded-full ${active ? 'bg-white' : 'bg-amber-500'} animate-pulse`} />
                                         )}
-                                        {hasOpenPosition ? '持仓中' : '空仓'}
+                                        {hasOpenPosition ? '持仓' : '空仓'}
                                       </span>
                                       <span
-                                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
                                           item.is_running
                                             ? active
                                               ? 'bg-emerald-500 text-white'
@@ -6059,7 +6541,7 @@ export default function App() {
                                             : 'bg-slate-500/20 text-dim'
                                         }`}
                                       >
-                                        {item.is_running ? '运行中' : '已暂停'}
+                                        {item.is_running ? '运行' : '暂停'}
                                       </span>
                                     </div>
                                     <button
@@ -6067,7 +6549,7 @@ export default function App() {
                                       disabled={isTogglingThis}
                                       onClick={onQuickToggleClick}
                                       title={item.is_running ? '单独暂停该标的' : '单独启用该标的'}
-                                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold transition cursor-pointer disabled:opacity-50 ${
+                                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold transition cursor-pointer disabled:opacity-50 ${
                                         item.is_running
                                           ? active
                                             ? 'bg-amber-400/25 text-amber-200 hover:bg-amber-400/40'
@@ -6079,13 +6561,13 @@ export default function App() {
                                     >
                                       {item.is_running ? (
                                         <>
-                                          <PauseCircle className="w-3 h-3" />
-                                          <span>{isTogglingThis ? '处理中' : '暂停'}</span>
+                                          <PauseCircle className="w-2.5 h-2.5" />
+                                          <span>{isTogglingThis ? '...' : '暂停'}</span>
                                         </>
                                       ) : (
                                         <>
-                                          <PlayCircle className="w-3 h-3" />
-                                          <span>{isTogglingThis ? '处理中' : '启用'}</span>
+                                          <PlayCircle className="w-2.5 h-2.5" />
+                                          <span>{isTogglingThis ? '...' : '启用'}</span>
                                         </>
                                       )}
                                     </button>
@@ -6129,453 +6611,396 @@ export default function App() {
                                 )}
                               </div>
                             );
+                          })
+                        )}
+                      </div>
+
+                      {/* Quick-Add Popular Contracts Footer (Adds Directly into THIS Strategy!) */}
+                      <div className="pt-3 border-t border-line space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="text-[11px] font-bold text-dim">
+                            快捷加入「{activeTabMeta.shortLabel}」
+                          </span>
+                          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                            {[
+                              { id: 'ALL', label: '热门' },
+                              { id: '标普500', label: '标普500' },
+                              { id: '公链生态', label: '公链' },
+                              { id: '高弹性Meme与中小市值', label: 'Meme' },
+                            ].map((sec) => (
+                              <button
+                                key={sec.id}
+                                type="button"
+                                onClick={() => setSelectedSector(sec.id)}
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold transition cursor-pointer ${
+                                  selectedSector === sec.id
+                                    ? 'btn-primary-pill !py-0.5 !px-2'
+                                    : 'surface-subtle text-sub hover:text-main'
+                                }`}
+                              >
+                                {sec.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                          {filteredCatalog.slice(0, 16).map((item) => {
+                            const isUsStock = item.asset_type === 'US_STOCK';
+                            const isStockPerp = item.asset_type === 'STOCK_PERP';
+                            const otherCfg = strategyBySymbol[item.symbol];
+                            const otherStratLabel = otherCfg
+                              ? STRATEGY_LABEL_MAP[otherCfg.strategy_type] || otherCfg.strategy_type
+                              : '';
+                            const chipCode =
+                              isUsStock && (selectedExchangeFilter === 'futu' || selectedExchangeFilter === 'moomoo')
+                                ? item.broker_codes?.[selectedExchangeFilter] || `US.${item.base}`
+                                : item.base;
+                            return (
+                              <button
+                                key={`${item.asset_type || 'c'}-${item.symbol}`}
+                                type="button"
+                                onClick={() => handleAddSymbolByCode(item.symbol, '', activeStrategyTab)}
+                                title={
+                                  otherCfg
+                                    ? `当前位于「${otherStratLabel}」(${otherCfg.is_running ? '运行中受保护' : '已暂停可点击迁入'})`
+                                    : `点击直接添加 ${item.symbol} 到「${activeTabMeta.label}」`
+                                }
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full hover:opacity-85 text-[11px] font-mono transition cursor-pointer ${
+                                  otherCfg
+                                    ? 'surface-subtle text-dim border border-dashed border-line'
+                                    : isUsStock
+                                    ? 'bg-indigo-500/12 border border-indigo-500/25 text-indigo-700 dark:text-indigo-300'
+                                    : isStockPerp
+                                    ? 'bg-teal-500/12 border border-teal-500/25 text-teal-700 dark:text-teal-300'
+                                    : 'surface-subtle text-main'
+                                }`}
+                              >
+                                <Plus className="w-3 h-3 shrink-0" strokeWidth={2} />
+                                <span className="font-bold">{chipCode}</span>
+                                {otherCfg ? (
+                                  <span className="text-[9px] font-sans px-1 rounded bg-black/5 dark:bg-white/10">
+                                    {otherStratLabel}
+                                  </span>
+                                ) : (
+                                  <span className="text-[9px] font-sans opacity-75">
+                                    {isUsStock ? '美股' : isStockPerp ? '永续' : '币'}
+                                  </span>
+                                )}
+                              </button>
+                            );
                           })}
                         </div>
                       </div>
-                    );
-                  })()}
-
-                  {/* Quick-Add Recommended Contract Chips */}
-                  <div className="shrink-0 pt-4 mt-4 border-t border-line">
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <div className="text-xs font-bold text-dim">
-                        一键快速添加推荐标的
-                        {selectedExchangeFilter !== 'ALL'
-                          ? ` · ${EXCHANGE_SHORT_LABEL_MAP[selectedExchangeFilter] || selectedExchangeFilter.toUpperCase()}`
-                          : ''}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setSelectedSector((prev) => (prev === '标普500' ? 'ALL' : '标普500'))
-                        }
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold transition ${
-                          selectedSector === '标普500'
-                            ? 'bg-indigo-600 text-white'
-                            : 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
-                        }`}
-                      >
-                        {selectedSector === '标普500' ? '显示全部板块' : '标普500专区'}
-                      </button>
                     </div>
-                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
-                      {filteredCatalog.slice(0, 18).map((item) => {
-                        const isUsStock = item.asset_type === 'US_STOCK';
-                        const isStockPerp = item.asset_type === 'STOCK_PERP';
-                        const chipCode =
-                          isUsStock && (selectedExchangeFilter === 'futu' || selectedExchangeFilter === 'moomoo')
-                            ? item.broker_codes?.[selectedExchangeFilter] || `US.${item.base}`
-                            : item.base;
+
+                    {/* RIGHT COLUMN (7/12): DEDICATED PARAMETER EDITOR FOR THIS STRATEGY */}
+                    <div className="lg:col-span-7 surface-card p-4 sm:p-5 lg:p-6 flex flex-col justify-between">
+                      {activeTabHasSelection ? (() => {
+                        const curIsUsdEquity = isUsdEquityItem(currentStrategy.symbol, currentStrategy.exchange_id);
+                        const curNativeCode = formatBrokerNativeSymbol(currentStrategy.symbol, currentStrategy.exchange_id);
+                        const curQuoteCcy = curIsUsdEquity ? 'USD' : 'USDT';
+                        const curTelRef = snapshot?.telemetry?.[currentStrategy.symbol] || {};
+                        const curAssetType =
+                          curTelRef.asset_type || (curIsUsdEquity ? 'US_STOCK' : 'CRYPTO_PERP');
+                        const curRefMid = Number(curTelRef.follower_mid || 0);
+                        const estUsShares =
+                          curIsUsdEquity && curRefMid > 0
+                            ? Number(currentStrategy.order_usdt || 0) / curRefMid
+                            : 0;
+                        const syncTargetCount =
+                          checkedTabSymbols.length > 0 ? checkedTabSymbols.length : tabStrategies.length;
                         return (
-                          <button
-                            key={`${item.asset_type || 'c'}-${item.symbol}`}
-                            onClick={() => handleAddSymbolByCode(item.symbol)}
-                            title={
-                              isUsStock
-                                ? `美股正股 (USD) · ${chipCode} ${item.name_cn || ''}`
-                                : isStockPerp
-                                ? `美股永续合约 (USDT) · ${item.symbol} ${item.name_cn || ''}`
-                                : `加密永续合约 (USDT) · ${item.symbol}`
-                            }
-                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full hover:opacity-80 text-xs font-mono transition ${
-                              isUsStock
-                                ? 'bg-indigo-500/12 border border-indigo-500/25 text-indigo-700 dark:text-indigo-300'
-                                : isStockPerp
-                                ? 'bg-teal-500/12 border border-teal-500/25 text-teal-700 dark:text-teal-300'
-                                : 'surface-subtle text-main'
-                            }`}
-                          >
-                            <Plus className="w-3 h-3 shrink-0" strokeWidth={2} />
-                            <span className="font-bold">{chipCode}</span>
-                            {item.name_cn && (
-                              <span className="text-[10px] font-sans opacity-80">
-                                {item.name_cn.split(' ')[0]}
-                              </span>
-                            )}
-                            <span className="text-[9px] font-sans px-1 py-0.2 rounded bg-black/5 dark:bg-white/10">
-                              {isUsStock ? '美股·USD' : isStockPerp ? '永续·U' : '币·U'}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-              </div>
+                        <div className="space-y-5">
+                          <div className="flex flex-col gap-3 pb-4 border-b border-line">
+                            <div className="flex flex-wrap items-center justify-between gap-2.5">
+                              <div className="flex items-center gap-3 min-w-0">
+                                <div className="icon-box w-10 h-10 font-mono font-bold text-xs text-main shrink-0">
+                                  {currentStrategy.symbol.replace(/^US\./, '').split('/')[0]}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <h3 className="text-base font-bold font-mono text-main truncate">
+                                      {curIsUsdEquity ? curNativeCode : currentStrategy.symbol}
+                                    </h3>
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                        curIsUsdEquity
+                                          ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                                          : curAssetType === 'STOCK_PERP'
+                                          ? 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
+                                          : 'surface-subtle text-sub'
+                                      }`}
+                                    >
+                                      {curIsUsdEquity
+                                        ? `美股正股 · ${curQuoteCcy}`
+                                        : curAssetType === 'STOCK_PERP'
+                                        ? `美股永续 · ${curQuoteCcy}`
+                                        : `加密永续 · ${curQuoteCcy}`}
+                                    </span>
+                                    {hasUnsavedStrategyChanges ? (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35">
+                                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                                        未保存 ({unsavedDiffLabels.length}项)
+                                      </span>
+                                    ) : (
+                                      <span
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                          savedCurrentStrategy.is_running
+                                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                                            : 'bg-slate-500/15 text-dim'
+                                        }`}
+                                      >
+                                        <Check className="w-3 h-3 shrink-0" strokeWidth={2.2} />
+                                        {savedCurrentStrategy.is_running ? '已与实盘同步' : '已暂停'}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
 
-              {/* Right Detail Area: Selected Contract Strategy & Parameter Editor */}
-              <div className="lg:col-span-8 p-4 sm:p-6 lg:p-7 flex flex-col justify-between">
-                {currentStrategy && currentStrategy.symbol ? (() => {
-                  const curIsUsdEquity = isUsdEquityItem(currentStrategy.symbol, currentStrategy.exchange_id);
-                  const curNativeCode = formatBrokerNativeSymbol(currentStrategy.symbol, currentStrategy.exchange_id);
-                  const curQuoteCcy = curIsUsdEquity ? 'USD' : 'USDT';
-                  const curTelRef = snapshot?.telemetry?.[currentStrategy.symbol] || {};
-                  const curAssetType =
-                    curTelRef.asset_type || (curIsUsdEquity ? 'US_STOCK' : 'CRYPTO_PERP');
-                  const curRefMid = Number(curTelRef.follower_mid || 0);
-                  const estUsShares =
-                    curIsUsdEquity && curRefMid > 0
-                      ? Number(currentStrategy.order_usdt || 0) / curRefMid
-                      : 0;
-                  return (
-                  <div className="space-y-5 sm:space-y-6">
-                    <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-3.5 sm:gap-4 pb-4 sm:pb-5 border-b border-line">
-                      <div className="flex items-center gap-3 sm:gap-3.5 min-w-0">
-                        <div className="icon-box w-10 h-10 sm:w-12 sm:h-12 font-mono font-bold text-xs sm:text-sm text-main">
-                          {currentStrategy.symbol.replace(/^US\./, '').split('/')[0]}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h3 className="text-base sm:text-lg font-bold font-mono text-main truncate">
-                              {curIsUsdEquity ? curNativeCode : currentStrategy.symbol}
-                            </h3>
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                curIsUsdEquity
-                                  ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                                  : curAssetType === 'STOCK_PERP'
-                                  ? 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
-                                  : 'surface-subtle text-sub'
-                              }`}
-                            >
-                              {curIsUsdEquity
-                                ? `美股正股 · ${curQuoteCcy} (${currentStrategy.symbol})`
-                                : curAssetType === 'STOCK_PERP'
-                                ? `美股永续合约 · ${curQuoteCcy} (${curNativeCode})`
-                                : `加密永续合约 · ${curQuoteCcy}`}
-                            </span>
-                            {hasUnsavedStrategyChanges ? (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35">
-                                <AlertTriangle className="w-3 h-3 shrink-0" />
-                                未保存草稿 ({unsavedDiffLabels.length}项 · 实盘未变更)
-                              </span>
-                            ) : (
-                              <span
-                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                  savedCurrentStrategy.is_running
-                                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
-                                    : 'bg-slate-500/15 text-dim'
-                                }`}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {hasUnsavedStrategyChanges && (
+                                  <button
+                                    type="button"
+                                    onClick={handleDiscardStrategyDraft}
+                                    className="btn-soft-pill px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+                                  >
+                                    <RefreshCw className="w-3.5 h-3.5" />
+                                    <span>还原</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteSymbol(currentStrategy.symbol)}
+                                  className="btn-soft-pill px-3 py-1.5 text-xs text-rose-600"
+                                  title="移除该监控合约"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>移除</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveSymbol(currentStrategy)}
+                                  className={`btn-primary-pill px-4 py-1.5 text-xs ${
+                                    hasUnsavedStrategyChanges ? 'ring-2 ring-amber-400/80 shadow-md' : ''
+                                  }`}
+                                >
+                                  {hasUnsavedStrategyChanges ? `保存并生效 (${unsavedDiffLabels.length})` : '保存参数'}
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Compact Action Row: Exchange / Direction / Explicit Migrate Strategy / Sync Params to Strategy */}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <select
+                                value={currentStrategy.exchange_id || 'okx'}
+                                onChange={(e) => updateCurrentStrategyField({ exchange_id: e.target.value })}
+                                title="执行交易所或传统券商通道"
+                                className="input-field !py-1.5 !px-2.5 text-xs font-semibold w-auto"
                               >
-                                <Check className="w-3 h-3 shrink-0" strokeWidth={2.2} />
-                                {savedCurrentStrategy.is_running ? '已与实盘运行参数同步' : '已暂停 · 参数已同步'}
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-xs text-dim mt-0.5 leading-snug">
-                            {currentStrategy.strategy_type === 'TREND_GRID'
-                              ? '顺势突破网格 · 涨破死区/布林带上轨追多、跌破下轨追空，递减金字塔重底仓 + 利弗莫尔保本上移止损 + 移动追踪止盈'
-                              : currentStrategy.strategy_type === 'MANUAL_DIR_GRID'
-                              ? '多空方向选择 · 内置 OKX 前 100 标的池（美股 + 加密永续），仅在您手动点击「一键开多」或「一键开空」时同时建仓，止盈/止损后自动暂停待命'
-                              : currentStrategy.strategy_type === 'REVERSE_GRID'
-                              ? '多空震荡网格 · 涨破 L1 锁定多头、跌破 S1 锁定空头，逆向震荡逐格 Maker 挂单止盈 + 顺势加仓组移动止盈 + 深跌全局保本止盈'
-                              : currentStrategy.strategy_type === 'LONG_SHORT_GRID'
-                              ? '传统多空动态网格 · 在中心价格上下对称铺网（跌破接多、涨破开空），逐格固定止盈捕获震荡利润'
-                              : '跨所脉冲狙击策略 · 独立毫秒级脉冲检测窗口、保留价滑点保护与动态收敛系数'}
-                          </p>
-                        </div>
-                      </div>
+                                <optgroup label="加密货币合约交易所">
+                                  {EXCHANGE_SELECT_OPTIONS.filter((o) => o.group === 'crypto').map((o) => (
+                                    <option key={o.id} value={o.id}>
+                                      {o.label}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                                <optgroup label="传统美股/标普500券商">
+                                  {EXCHANGE_SELECT_OPTIONS.filter((o) => o.group === 'broker').map((o) => (
+                                    <option key={o.id} value={o.id}>
+                                      {o.label}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              </select>
 
-                      <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 sm:gap-2.5 w-full sm:w-auto">
-                        <select
-                          value={currentStrategy.exchange_id || 'okx'}
-                          onChange={(e) => updateCurrentStrategyField({ exchange_id: e.target.value })}
-                          title="选择该标的绑定的执行交易所或传统券商通道"
-                          className="col-span-2 sm:col-span-1 input-field min-w-0 py-2 px-3 sm:px-3.5 text-sm sm:text-xs font-semibold sm:w-auto"
-                        >
-                          <optgroup label="加密货币合约交易所">
-                            {EXCHANGE_SELECT_OPTIONS.filter((o) => o.group === 'crypto').map((o) => (
-                              <option key={o.id} value={o.id}>
-                                {o.label}
-                              </option>
-                            ))}
-                          </optgroup>
-                          <optgroup label="传统美股/标普500券商">
-                            {EXCHANGE_SELECT_OPTIONS.filter((o) => o.group === 'broker').map((o) => (
-                              <option key={o.id} value={o.id}>
-                                {o.label}
-                              </option>
-                            ))}
-                          </optgroup>
-                        </select>
-                        {currentStrategy.strategy_type === 'MANUAL_DIR_GRID' ? (
-                          <span className="inline-flex items-center px-3 py-2 rounded-xl surface-subtle text-xs font-bold text-indigo-600 dark:text-indigo-300 border border-indigo-500/25">
-                            手动一键选多/选空
-                          </span>
-                        ) : isGridStrategyType(currentStrategy.strategy_type || 'LEAD_LAG') ? (
-                          <select
-                            value={currentStrategy.grid_side_mode || 'LONG_SHORT'}
-                            onChange={(e) => updateCurrentStrategyField({ grid_side_mode: e.target.value })}
-                            className="input-field min-w-0 py-2 px-3 sm:px-3.5 text-sm sm:text-xs font-semibold sm:w-auto"
-                          >
-                            <option value="LONG_SHORT">多空双开网格</option>
-                            <option value="LONG_ONLY">仅做多网格</option>
-                            <option value="SHORT_ONLY">仅做空网格</option>
-                          </select>
-                        ) : (
-                          <select
-                            value={currentStrategy.direction || 'BOTH'}
-                            onChange={(e) => updateCurrentStrategyField({ direction: e.target.value })}
-                            className="input-field min-w-0 py-2 px-3 sm:px-3.5 text-sm sm:text-xs font-semibold sm:w-auto"
-                          >
-                            <option value="BOTH">多空双向狙击</option>
-                            <option value="LONG_ONLY">仅限做多</option>
-                            <option value="SHORT_ONLY">仅限做空</option>
-                          </select>
-                        )}
+                              {isGridStrategyType(currentStrategy.strategy_type || 'LEAD_LAG') ? (
+                                <select
+                                  value={currentStrategy.grid_side_mode || 'LONG_SHORT'}
+                                  onChange={(e) => updateCurrentStrategyField({ grid_side_mode: e.target.value })}
+                                  className="input-field !py-1.5 !px-2.5 text-xs font-semibold w-auto"
+                                >
+                                  <option value="LONG_SHORT">多空双开网格</option>
+                                  <option value="LONG_ONLY">仅做多网格</option>
+                                  <option value="SHORT_ONLY">仅做空网格</option>
+                                </select>
+                              ) : (
+                                <select
+                                  value={currentStrategy.direction || 'BOTH'}
+                                  onChange={(e) => updateCurrentStrategyField({ direction: e.target.value })}
+                                  className="input-field !py-1.5 !px-2.5 text-xs font-semibold w-auto"
+                                >
+                                  <option value="BOTH">多空双向狙击</option>
+                                  <option value="LONG_ONLY">仅限做多</option>
+                                  <option value="SHORT_ONLY">仅限做空</option>
+                                </select>
+                              )}
 
-                        {hasUnsavedStrategyChanges && (
-                          <button
-                            type="button"
-                            onClick={handleDiscardStrategyDraft}
-                            className="btn-soft-pill px-3.5 sm:px-4 py-2 text-xs text-amber-700 dark:text-amber-300"
-                            title="放弃当前页面的未保存草稿，恢复显示后台实盘已保存参数"
-                          >
-                            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.85} />
-                            <span>还原已保存</span>
-                          </button>
-                        )}
+                              <select
+                                value={currentStrategy.strategy_type || activeStrategyTab}
+                                onChange={(e) => updateCurrentStrategyField({ strategy_type: e.target.value })}
+                                title="如需将该标的迁移到其他策略，可在此选择后点「保存并生效」"
+                                className="input-field !py-1.5 !px-2.5 text-xs font-semibold w-auto text-sub"
+                              >
+                                <option value="REVERSE_GRID">策略：多空震荡网格</option>
+                                <option value="TREND_GRID">策略：顺势突破网格</option>
+                                <option value="LONG_SHORT_GRID">策略：传统震荡网格</option>
+                                <option value="LEAD_LAG">策略：跨所脉冲狙击</option>
+                              </select>
 
-                        <button
-                          onClick={() => handleDeleteSymbol(currentStrategy.symbol)}
-                          className="btn-soft-pill px-3.5 sm:px-4 py-2 text-xs text-rose-600"
-                          title="移除该监控合约"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                          <span>移除合约</span>
-                        </button>
-
-                        <button
-                          onClick={() => handleSaveSymbol(currentStrategy)}
-                          className={`col-span-2 sm:col-span-1 btn-primary-pill px-6 py-2.5 text-xs ${
-                            hasUnsavedStrategyChanges ? 'ring-2 ring-amber-400/80 shadow-md' : ''
-                          }`}
-                        >
-                          {hasUnsavedStrategyChanges ? `保存并生效 (${unsavedDiffLabels.length}项)` : '保存策略参数'}
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Paused / Auto-Disabled Notice Banner (distinguishes Manual Pause vs Risk Auto-Disable) */}
-                    {!savedCurrentStrategy.is_running && savedCurrentStrategy.auto_disabled_reason && (() => {
-                      const isManualPause = String(savedCurrentStrategy.auto_disabled_reason || '').includes('手动暂停') ||
-                        String(savedCurrentStrategy.auto_disabled_reason || '').includes('一键暂停');
-                      return (
-                        <div
-                          className={`p-3.5 rounded-2xl border text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 ${
-                            isManualPause
-                              ? 'border-slate-400/35 bg-slate-500/10'
-                              : 'border-rose-500/30 bg-rose-500/10'
-                          }`}
-                        >
-                          <div
-                            className={`flex items-start gap-2 ${
-                              isManualPause ? 'text-sub' : 'text-rose-700 dark:text-rose-300'
-                            }`}
-                          >
-                            {isManualPause ? (
-                              <PauseCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                            ) : (
-                              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                            )}
-                            <div className="leading-relaxed">
-                              <span className="font-bold text-main">
-                                {isManualPause ? '当前合约已手动暂停：' : '风控自动熔断暂停原因：'}
-                              </span>
-                              <span>{savedCurrentStrategy.auto_disabled_reason}</span>
+                              {tabStrategies.length > 1 &&
+                                (!syncParamsConfirm ? (
+                                  <button
+                                    type="button"
+                                    disabled={syncingParamsToBatch}
+                                    onClick={() => setSyncParamsConfirm(true)}
+                                    className="btn-soft-pill px-3 py-1.5 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 ml-auto cursor-pointer"
+                                    title="将当前右侧参数一键同步应用到本策略的其他标的"
+                                  >
+                                    同步此参数给{checkedTabSymbols.length > 0 ? `已选(${checkedTabSymbols.length})` : `本策略全部(${tabStrategies.length})`}
+                                  </button>
+                                ) : (
+                                  <div className="flex items-center gap-1 ml-auto">
+                                    <button
+                                      type="button"
+                                      disabled={syncingParamsToBatch}
+                                      onClick={() =>
+                                        handleSyncCurrentParamsToTargets(
+                                          checkedTabSymbols.length > 0 ? checkedTabSymbols : null
+                                        )
+                                      }
+                                      className="px-3 py-1.5 rounded-full text-[11px] font-bold bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer disabled:opacity-50"
+                                    >
+                                      {syncingParamsToBatch ? '同步中...' : `确认同步 (${syncTargetCount}个)`}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setSyncParamsConfirm(false)}
+                                      className="btn-soft-pill px-2.5 py-1.5 text-[11px]"
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
+                                ))}
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            disabled={togglingSymbolKey === savedCurrentStrategy.symbol}
-                            onClick={() => handleToggleSymbolPause(savedCurrentStrategy.symbol, true, false)}
-                            className="px-3.5 py-1.5 rounded-full text-[11px] font-bold bg-emerald-600 hover:bg-emerald-500 text-white shrink-0 flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          >
-                            <PlayCircle className="w-3.5 h-3.5" />
-                            <span>立即恢复启用</span>
-                          </button>
-                        </div>
-                      );
-                    })()}
 
-                    {/* Unsaved Draft Isolation Notice Banner */}
-                    {hasUnsavedStrategyChanges && (
-                      <div className="p-3.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
-                        <div className="flex items-start gap-2 text-amber-800 dark:text-amber-200 min-w-0">
-                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                          <div className="leading-relaxed">
-                            <span className="font-bold">当前有 {unsavedDiffLabels.length} 项未保存修改：</span>
-                            <span className="font-semibold">
-                              {unsavedDiffLabels.slice(0, 6).join('、')}
-                              {unsavedDiffLabels.length > 6 ? ` 等 ${unsavedDiffLabels.length} 项` : ''}
-                            </span>
-                            <span className="ml-1 opacity-90">
-                              — 未点击保存前仅保留在当前草稿中，<strong>后台实盘策略仍按原已保存参数运行</strong>。
-                            </span>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={handleDiscardStrategyDraft}
-                            className="btn-soft-pill px-3 py-1.5 text-[11px] font-semibold"
-                          >
-                            放弃修改
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleSaveSymbol(currentStrategy)}
-                            className="btn-primary-pill px-4 py-1.5 text-[11px]"
-                          >
-                            立即保存生效
-                          </button>
-                        </div>
-                      </div>
-                    )}
+                          {/* Paused / Auto-Disabled Notice Banner (distinguishes Manual Pause vs Risk Auto-Disable) */}
+                          {!savedCurrentStrategy.is_running && savedCurrentStrategy.auto_disabled_reason && (() => {
+                            const isManualPause = String(savedCurrentStrategy.auto_disabled_reason || '').includes('手动暂停') ||
+                              String(savedCurrentStrategy.auto_disabled_reason || '').includes('一键暂停');
+                            return (
+                              <div
+                                className={`p-3.5 rounded-2xl border text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 ${
+                                  isManualPause
+                                    ? 'border-slate-400/35 bg-slate-500/10'
+                                    : 'border-rose-500/30 bg-rose-500/10'
+                                }`}
+                              >
+                                <div
+                                  className={`flex items-start gap-2 ${
+                                    isManualPause ? 'text-sub' : 'text-rose-700 dark:text-rose-300'
+                                  }`}
+                                >
+                                  {isManualPause ? (
+                                    <PauseCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                                  ) : (
+                                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                                  )}
+                                  <div className="leading-relaxed">
+                                    <span className="font-bold text-main">
+                                      {isManualPause ? '当前合约已手动暂停：' : '风控自动熔断暂停原因：'}
+                                    </span>
+                                    <span>{savedCurrentStrategy.auto_disabled_reason}</span>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={togglingSymbolKey === savedCurrentStrategy.symbol}
+                                  onClick={() => handleToggleSymbolPause(savedCurrentStrategy.symbol, true, false)}
+                                  className="px-3.5 py-1.5 rounded-full text-[11px] font-bold bg-emerald-600 hover:bg-emerald-500 text-white shrink-0 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                >
+                                  <PlayCircle className="w-3.5 h-3.5" />
+                                  <span>立即恢复启用</span>
+                                </button>
+                              </div>
+                            );
+                          })()}
 
-                    {/* Traditional Broker USD Equity Notice Banner */}
-                    {curIsUsdEquity && (
-                      <div className="surface-subtle p-3.5 rounded-2xl border border-indigo-500/25 text-xs space-y-1.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-bold text-indigo-700 dark:text-indigo-300">
-                            传统美股券商通道 · {EXCHANGE_SHORT_LABEL_MAP[currentStrategy.exchange_id] || currentStrategy.exchange_id?.toUpperCase()} · 官方代码 <span className="font-mono">{curNativeCode}</span>（美元 USD 结算）
-                          </span>
-                          {curRefMid > 0 && (
-                            <span
-                              className={`font-mono font-semibold text-[11px] px-2 py-0.5 rounded-full ${
-                                estUsShares >= 1
-                                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
-                                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                              }`}
-                            >
-                              单笔约 {estUsShares >= 1 ? `${Math.floor(estUsShares)} 股` : `${estUsShares.toFixed(2)} 股 (不足1股)`}
-                            </span>
+                          {/* Unsaved Draft Isolation Notice Banner */}
+                          {hasUnsavedStrategyChanges && (
+                            <div className="p-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                              <div className="flex items-start gap-2 text-amber-800 dark:text-amber-200 min-w-0">
+                                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                                <div className="leading-relaxed">
+                                  <span className="font-bold">有 {unsavedDiffLabels.length} 项未保存修改：</span>
+                                  <span className="font-semibold">
+                                    {unsavedDiffLabels.slice(0, 6).join('、')}
+                                    {unsavedDiffLabels.length > 6 ? ` 等` : ''}
+                                  </span>
+                                  <span className="ml-1 opacity-90">— 后台实盘仍按原参数运行。</span>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={handleDiscardStrategyDraft}
+                                  className="btn-soft-pill px-3 py-1 text-[11px] font-semibold"
+                                >
+                                  放弃
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveSymbol(currentStrategy)}
+                                  className="btn-primary-pill px-3.5 py-1 text-[11px]"
+                                >
+                                  保存生效
+                                </button>
+                              </div>
+                            </div>
                           )}
-                        </div>
-                        <div className="text-[11px] text-sub leading-relaxed">
-                          • 官方协议说明：富途/moomoo 使用 <span className="font-mono">US.{currentStrategy.symbol.split('/')[0]}</span>，IBKR 须按 <span className="font-mono">conid</span> 下单，Schwab 仅支持整数股（<span className="font-mono">EQUITY</span>）；现金账户建议设 1x 与「仅做多网格」。
-                          <br />
-                          • 实盘通道隔离：当前传统券商通道支持<strong>影子模拟回测与网关连通验证</strong>；实盘模式下引擎会严格隔离拦截，<strong>绝不会误发往 OKX 执行</strong>。
-                        </div>
-                      </div>
-                    )}
 
-                    {/* Per-Symbol Strategy Type Selector (5 Strategies incl. Reverse Oscillating Grid, Trend & Manual Directional Choice) */}
-                    <div className="surface-subtle p-3.5 sm:p-4 flex flex-col gap-3">
-                      <div className="text-xs">
-                        <div className="font-bold text-main">该币种运行策略选择（支持传统网格 / 多空震荡网格 / 顺势突破 / 多空方向选择）</div>
-                        <div className="text-[11px] text-dim mt-0.5">
-                          可为不同币种独立指定策略，点击「保存策略参数」即时生效；选择「多空方向选择」可通过标的池一键同时开多/开空，止盈/止损后自动暂停待命
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => updateCurrentStrategyField({ strategy_type: 'LEAD_LAG' })}
-                          className={`px-3.5 py-2.5 rounded-xl text-xs font-semibold text-left ${
-                            (currentStrategy.strategy_type || 'LEAD_LAG') === 'LEAD_LAG'
-                              ? 'btn-primary-pill shadow-sm'
-                              : 'surface-card interactive-card text-sub hover:text-main'
-                          }`}
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <Zap className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-                            <span>跨所脉冲狙击</span>
-                          </div>
-                          <div className="text-[10px] opacity-75 font-normal mt-0.5">LEAD_LAG 高频价差</div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => updateCurrentStrategyField({ strategy_type: 'LONG_SHORT_GRID' })}
-                          className={`px-3.5 py-2.5 rounded-xl text-xs font-semibold text-left ${
-                            currentStrategy.strategy_type === 'LONG_SHORT_GRID'
-                              ? 'bg-sky-600 text-white shadow-md hover:bg-sky-500'
-                              : 'surface-card interactive-card text-sub hover:text-main'
-                          }`}
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <Grid className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-                            <span>传统震荡网格</span>
-                          </div>
-                          <div className="text-[10px] opacity-80 font-normal mt-0.5">跌破接多 / 涨破开空</div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => updateCurrentStrategyField({ strategy_type: 'REVERSE_GRID' })}
-                          className={`px-3.5 py-2.5 rounded-xl text-xs font-semibold text-left ${
-                            currentStrategy.strategy_type === 'REVERSE_GRID'
-                              ? 'bg-teal-600 text-white shadow-md hover:bg-teal-500'
-                              : 'surface-card interactive-card text-sub hover:text-main'
-                          }`}
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <Layers className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-                            <span>多空震荡网格</span>
-                          </div>
-                          <div className="text-[10px] opacity-80 font-normal mt-0.5">跌破开空 / 涨破开多</div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => updateCurrentStrategyField({ strategy_type: 'TREND_GRID' })}
-                          className={`px-3.5 py-2.5 rounded-xl text-xs font-semibold text-left ${
-                            currentStrategy.strategy_type === 'TREND_GRID'
-                              ? 'bg-violet-600 text-white shadow-md hover:bg-violet-500'
-                              : 'surface-card interactive-card text-sub hover:text-main'
-                          }`}
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <TrendingUp className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-                            <span>顺势突破网格</span>
-                          </div>
-                          <div className="text-[10px] opacity-80 font-normal mt-0.5">涨破追多 / 追踪止盈</div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => updateCurrentStrategyField({ strategy_type: 'MANUAL_DIR_GRID' })}
-                          className={`px-3.5 py-2.5 rounded-xl text-xs font-semibold text-left ${
-                            currentStrategy.strategy_type === 'MANUAL_DIR_GRID'
-                              ? 'bg-indigo-600 text-white shadow-md hover:bg-indigo-500'
-                              : 'surface-card interactive-card text-sub hover:text-main'
-                          }`}
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <Activity className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-                            <span>多空方向选择</span>
-                          </div>
-                          <div className="text-[10px] opacity-80 font-normal mt-0.5">标的池一键开多/开空</div>
-                        </button>
-                      </div>
-                    </div>
+                          {/* Traditional Broker USD Equity Notice Banner */}
+                          {curIsUsdEquity && (
+                            <div className="surface-subtle p-3 rounded-2xl border border-indigo-500/25 text-xs space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-bold text-indigo-700 dark:text-indigo-300">
+                                  传统美股券商通道 · {EXCHANGE_SHORT_LABEL_MAP[currentStrategy.exchange_id] || currentStrategy.exchange_id?.toUpperCase()} · {curNativeCode}（USD）
+                                </span>
+                                {curRefMid > 0 && (
+                                  <span className="font-mono font-semibold text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">
+                                    单笔约 {estUsShares >= 1 ? `${Math.floor(estUsShares)} 股` : `${estUsShares.toFixed(2)} 股`}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          )}
 
-                    {isGridStrategyType(currentStrategy.strategy_type) ? (() => {
-                      const st = currentStrategy.strategy_type || 'LONG_SHORT_GRID';
-                      const isTrendGrid = st === 'TREND_GRID';
-                      const isManualDirGrid = st === 'MANUAL_DIR_GRID';
-                      const isReverseGrid = st === 'REVERSE_GRID';
-                      const isRevLikeGrid = isReverseGrid || isManualDirGrid;
-                      const isLongShortGrid = st === 'LONG_SHORT_GRID';
-                      const showFixedTpInput = isLongShortGrid;
-                      const showRangeInput = (!isTrendGrid && !isRevLikeGrid) || Boolean(currentStrategy.grid_recenter_enabled ?? true);
-                      const showMrRangeFittingButtons = isLongShortGrid;
-                      const showMakerPostOnlySwitch = !isTrendGrid;
-                      const symTel = snapshot?.telemetry?.[currentStrategy.symbol] || {};
-                      const gridDiag = buildGridPreviewAndDiagnostics(
-                        currentStrategy,
-                        Number(symTel.okx_min_notional_usdt || 0),
-                        Number(symTel.follower_mid || 0)
-                      );
-                      const fitLevelsByRange = Math.max(1, Math.min(30, Math.floor((gridDiag.rng + 1e-9) / gridDiag.step)));
-                      const fitStepByRange = Number(Math.max(0.0005, gridDiag.rng / gridDiag.n).toFixed(4));
-                      const gridToggleOptions = [
-                        {
-                          field: 'is_running',
-                          title: '启用该合约策略运行',
-                          desc: isManualDirGrid
-                            ? '开启后允许接收手动一键开多/开空指令；未手动点击前绝不自动建仓'
-                            : '关闭后暂停该合约的新网格开仓触发',
-                        },
-                        ...(!isManualDirGrid
-                          ? [
+                          {isGridStrategyType(currentStrategy.strategy_type) ? (() => {
+                            const st = currentStrategy.strategy_type || 'LONG_SHORT_GRID';
+                            const isTrendGrid = st === 'TREND_GRID';
+                            const isManualDirGrid = st === 'MANUAL_DIR_GRID';
+                            const isReverseGrid = st === 'REVERSE_GRID';
+                            const isRevLikeGrid = isReverseGrid || isManualDirGrid;
+                            const isLongShortGrid = st === 'LONG_SHORT_GRID';
+                            const showFixedTpInput = isLongShortGrid;
+                            const showRangeInput = (!isTrendGrid && !isRevLikeGrid) || Boolean(currentStrategy.grid_recenter_enabled ?? true);
+                            const showMrRangeFittingButtons = isLongShortGrid;
+                            const showMakerPostOnlySwitch = !isTrendGrid;
+                            const symTel = snapshot?.telemetry?.[currentStrategy.symbol] || {};
+                            const gridDiag = buildGridPreviewAndDiagnostics(
+                              currentStrategy,
+                              Number(symTel.okx_min_notional_usdt || 0),
+                              Number(symTel.follower_mid || 0)
+                            );
+                            const fitLevelsByRange = Math.max(1, Math.min(30, Math.floor((gridDiag.rng + 1e-9) / gridDiag.step)));
+                            const fitStepByRange = Number(Math.max(0.0005, gridDiag.rng / gridDiag.n).toFixed(4));
+                            const gridToggleOptions = [
+                              {
+                                field: 'is_running',
+                                title: '启用该合约策略运行',
+                                desc: '关闭后暂停该合约的新网格开仓触发',
+                              },
                               {
                                 field: 'grid_recenter_enabled',
                                 title: isTrendGrid
@@ -6585,85 +7010,19 @@ export default function App() {
                                   ? '无持仓偏离中枢超过重锚跨度或顺势止盈平仓后，自动以最新价重锚'
                                   : '无持仓且价格突破 ±铺网区间总跨度时，自动以最新盘口价重置网格中枢',
                               },
-                            ]
-                          : []),
-                        ...(showMakerPostOnlySwitch
-                          ? [
-                              {
-                                field: 'use_post_only_tp',
-                                title: '真实 Maker Post-Only 挂单止盈 + OKX 条件止损',
-                                desc: '成交即在交易所挂出被动限价止盈单（省 60% 平仓费）与条件止损单防断网插针',
-                              },
-                            ]
-                          : []),
-                      ];
-                      return (
-                      <>
-                        {/* Single-Symbol Manual Directional Action Bar (decoupled from OKX Top-100 Pool Console!) */}
-                        {isManualDirGrid && (
-                          <div className="p-4 rounded-2xl border border-indigo-500/30 bg-indigo-500/[0.05] space-y-3 text-xs">
-                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                              <div className="min-w-0">
-                                <div className="font-bold text-main flex items-center gap-1.5">
-                                  <Activity className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                                  <span>
-                                    单标的手动方向控制 · 仅作用于 {currentStrategy.symbol.replace(':USDT', '')}
-                                  </span>
-                                </div>
-                                <div className="text-[11px] text-dim mt-1 leading-relaxed">
-                                  当前页面仅修改 <strong>{currentStrategy.symbol.replace(':USDT', '')}</strong> 这一单个标的的参数（需点击右上角「保存并生效」后才生效）。如需批量操作 <strong>OKX 前 100 标的池一键多币种同时开多/开空</strong>，请直接使用顶部导航栏的「多空一键开仓」工作台：
-                                </div>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                                {savedCurrentStrategy.strategy_type === 'MANUAL_DIR_GRID' && !hasUnsavedStrategyChanges && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      disabled={quickManualLaunchingKey === `${currentStrategy.symbol}:LONG`}
-                                      onClick={() => handleQuickManualDirLaunch(currentStrategy.symbol, 'LONG')}
-                                      className="px-3.5 py-2 rounded-full text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1 disabled:opacity-50 cursor-pointer"
-                                    >
-                                      <ArrowUpRight className="w-3.5 h-3.5" />
-                                      <span>一键开多 (仅本标的)</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={quickManualLaunchingKey === `${currentStrategy.symbol}:SHORT`}
-                                      onClick={() => handleQuickManualDirLaunch(currentStrategy.symbol, 'SHORT')}
-                                      className="px-3.5 py-2 rounded-full text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1 disabled:opacity-50 cursor-pointer"
-                                    >
-                                      <ArrowDownRight className="w-3.5 h-3.5" />
-                                      <span>一键开空 (仅本标的)</span>
-                                    </button>
-                                  </>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (hasUnsavedStrategyChanges && savedCurrentStrategy.strategy_type !== 'MANUAL_DIR_GRID') {
-                                      setStrategyDraft(null);
-                                      setActiveTab('manual_dir');
-                                      window.scrollTo({ top: 0, behavior: 'smooth' });
-                                    } else {
-                                      requestSwitchTab('manual_dir');
-                                      window.scrollTo({ top: 0, behavior: 'smooth' });
-                                    }
-                                  }}
-                                  className="px-3.5 py-2 rounded-full text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm flex items-center gap-1.5 cursor-pointer"
-                                >
-                                  <Layers className="w-3.5 h-3.5" />
-                                  <span>前往顶部「多空一键开仓」工作台</span>
-                                </button>
-                              </div>
-                            </div>
-                            {hasUnsavedStrategyChanges && (
-                              <div className="text-[11px] text-amber-700 dark:text-amber-300 font-medium">
-                                提示：日常使用 OKX 前 100 标的池一键开多/开空，直接点顶部导航栏「多空一键开仓」即可一屏完成；点击右侧蓝色按钮会自动还原 {currentStrategy.symbol.replace(':USDT', '')} 原配置并直达该页。
-                              </div>
-                            )}
-                          </div>
-                        )}
-                        {/* Auto-Linkage Control Bar */}
+                              ...(showMakerPostOnlySwitch
+                                ? [
+                                    {
+                                      field: 'use_post_only_tp',
+                                      title: '真实 Maker Post-Only 挂单止盈 + OKX 条件止损',
+                                      desc: '成交即在交易所挂出被动限价止盈单（省 60% 平仓费）与条件止损单防断网插针',
+                                    },
+                                  ]
+                                : []),
+                            ];
+                            return (
+                            <>
+                              {/* Auto-Linkage Control Bar */}
                         <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-2xl surface-subtle text-xs">
                           <label className="flex items-center gap-2 cursor-pointer select-none font-semibold text-main">
                             <input
@@ -7947,15 +8306,58 @@ export default function App() {
                   </div>
                   );
                 })() : (
-                  <div className="h-full flex flex-col items-center justify-center text-center py-20">
-                    <div className="icon-box w-16 h-16 mb-3">
-                      <Sliders className="w-7 h-7" strokeWidth={1.6} />
+                  <div className="py-10 px-4 sm:px-6 flex flex-col items-center justify-center text-center space-y-4">
+                    <div className="icon-box w-14 h-14">
+                      <ActiveTabIcon className="w-6 h-6 text-main" strokeWidth={1.8} />
                     </div>
-                    <div className="text-base font-bold text-main">请在左侧选择监控合约查看详情</div>
+                    <div className="space-y-1 max-w-md">
+                      <div className="text-base font-bold text-main">
+                        {tabStrategies.length === 0
+                          ? `开始配置「${activeTabMeta.label}」`
+                          : '请在左侧点击任意标的调整参数'}
+                      </div>
+                      <p className="text-xs text-dim leading-relaxed">{activeTabMeta.desc}</p>
+                    </div>
+                    {tabStrategies.length === 0 && (
+                      <div className="w-full max-w-lg surface-subtle p-4 rounded-2xl space-y-2.5 text-left">
+                        <div className="text-[11px] font-bold text-sub">
+                          点击下方热门标的，一键加入「{activeTabMeta.label}」并打开参数编辑：
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                          {quickStarterSymbols.map((qs) => {
+                            const existing = strategyBySymbol[qs.sym];
+                            const exLabel = existing ? STRATEGY_LABEL_MAP[existing.strategy_type] || existing.strategy_type : '';
+                            return (
+                              <button
+                                key={qs.sym}
+                                type="button"
+                                onClick={() => handleAddSymbolByCode(qs.sym, 'okx', activeStrategyTab)}
+                                className={`p-2 rounded-xl border text-left transition cursor-pointer ${
+                                  existing
+                                    ? 'surface-card border-dashed border-line text-dim hover:text-main'
+                                    : 'surface-card border-line/70 hover:border-indigo-500/50 text-main'
+                                }`}
+                              >
+                                <div className="font-mono font-bold text-xs flex items-center justify-between">
+                                  <span>{qs.base}</span>
+                                  <Plus className="w-3 h-3 shrink-0 opacity-70" />
+                                </div>
+                                <div className="text-[10px] text-dim truncate mt-0.5">
+                                  {existing ? `在${exLabel}` : qs.tag}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
-              </div>
-            </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         )}
 

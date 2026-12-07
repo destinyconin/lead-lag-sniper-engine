@@ -3076,12 +3076,20 @@ class BidirectionalSniperEngine:
         updated_count = 0
         open_deferred_count = 0
 
+        symbol_filter = (
+            {canonicalize_unified_symbol(s) for s in req.symbols if str(s).strip()}
+            if req.symbols
+            else None
+        )
+
         for sym, cfg in sorted(self.strategies.items()):
+            if symbol_filter is not None and sym not in symbol_filter:
+                continue
             if req.only_running and not cfg.is_running:
                 continue
             if req.strategy_filter == "ALL_GRID" and not is_grid_strategy(cfg.strategy_type):
                 continue
-            if req.strategy_filter in ("MANUAL_DIR_GRID", "TREND_GRID", "LONG_SHORT_GRID", "REVERSE_GRID") and cfg.strategy_type != req.strategy_filter:
+            if req.strategy_filter in ("MANUAL_DIR_GRID", "TREND_GRID", "LONG_SHORT_GRID", "REVERSE_GRID", "LEAD_LAG") and cfg.strategy_type != req.strategy_filter:
                 continue
 
             issues: List[str] = []
@@ -3216,6 +3224,27 @@ class BidirectionalSniperEngine:
                         new_cfg.order_usdt = round(float(req.order_usdt), 2)
                         fixes.append(f"名义金额→{new_cfg.order_usdt:g}U")
                         changed = True
+                    if req.leverage is not None and int(new_cfg.leverage) != int(req.leverage):
+                        new_cfg.leverage = int(req.leverage)
+                        fixes.append(f"杠杆→{new_cfg.leverage}x")
+                        changed = True
+                    if (
+                        req.grid_side_mode is not None
+                        and is_grid_strategy(new_cfg.strategy_type)
+                        and new_cfg.strategy_type != "MANUAL_DIR_GRID"
+                        and str(new_cfg.grid_side_mode or "LONG_SHORT") != str(req.grid_side_mode)
+                    ):
+                        new_cfg.grid_side_mode = req.grid_side_mode
+                        fixes.append(f"网格方向→{req.grid_side_mode}")
+                        changed = True
+                    if (
+                        req.direction is not None
+                        and not is_grid_strategy(new_cfg.strategy_type)
+                        and str(new_cfg.direction or "BOTH") != str(req.direction)
+                    ):
+                        new_cfg.direction = req.direction
+                        fixes.append(f"方向→{req.direction}")
+                        changed = True
                     if req.grid_levels is not None and int(new_cfg.grid_levels) != int(req.grid_levels):
                         new_cfg.grid_levels = int(req.grid_levels)
                         fixes.append(f"层数→{new_cfg.grid_levels}层")
@@ -3348,6 +3377,32 @@ class BidirectionalSniperEngine:
                         thinnest_leg_usdt = round(float(new_cfg.order_usdt) * int(new_cfg.grid_levels) * min(w_list2), 2)
                     else:
                         thinnest_leg_usdt = round(float(new_cfg.order_usdt), 2)
+
+            elif req.action == "apply":
+                if req.order_usdt is not None and abs(new_cfg.order_usdt - req.order_usdt) > 1e-4:
+                    new_cfg.order_usdt = round(float(req.order_usdt), 2)
+                    fixes.append(f"名义金额→{new_cfg.order_usdt:g}U")
+                    changed = True
+                if req.leverage is not None and int(new_cfg.leverage) != int(req.leverage):
+                    new_cfg.leverage = int(req.leverage)
+                    fixes.append(f"杠杆→{new_cfg.leverage}x")
+                    changed = True
+                if req.direction is not None and str(new_cfg.direction or "BOTH") != str(req.direction):
+                    new_cfg.direction = req.direction
+                    fixes.append(f"方向→{req.direction}")
+                    changed = True
+                for attr_ll, lbl_ll in (
+                    ("window_ms", "检测窗口"),
+                    ("min_jump_pct", "最小跳变"),
+                    ("adaptive_z_score", "Z-Score"),
+                    ("take_profit_pct", "止盈"),
+                    ("stop_loss_pct", "止损"),
+                ):
+                    rv = getattr(req, attr_ll, None)
+                    if rv is not None and getattr(new_cfg, attr_ll, None) != rv:
+                        setattr(new_cfg, attr_ll, rv)
+                        fixes.append(f"{lbl_ll}→已更新")
+                        changed = True
 
             if issues:
                 anomaly_symbols += 1
