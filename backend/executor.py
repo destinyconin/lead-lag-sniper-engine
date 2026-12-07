@@ -473,9 +473,14 @@ class ExecutionAdapter:
     @staticmethod
     def _parse_okx_usdt_balance(data_list: List[dict]) -> Tuple[float, float, bool]:
         """
-        Extracts `(total_eq, usdt_avail, has_usdt_avail)` from OKX `/api/v5/account/balance` `data`.
-        Never uses Python truthiness `or` across `availEq` -> `cashBal`, which would falsely treat
-        `availEq == "0"` (100% margin frozen) as `cashBal`!
+        Extracts `(total_eq, avail_margin_usd, has_avail)` from OKX `/api/v5/account/balance` `data`.
+        - Multi-Currency Margin (`acctLv=3`) & Portfolio Margin (`acctLv=4`): OKX populates top-level
+          `adjEq` (effective cross-currency collateral in USD) and `imr` (initial margin used in USD).
+          USDT-SWAP cross orders draw from `max(0.0, adjEq - imr)` even when `details[USDT].availEq == "0"`
+          (e.g., BTC/ETH collateral with negative USDT liability).
+        - Single-Currency Margin (`acctLv=2`): top-level `adjEq` is empty `""`, so we parse
+          `details[ccy == "USDT"]` (`availEq` -> `availBal` -> `cashBal`) without truthiness fallback
+          so `availEq == "0"` (100% margin frozen) is never misread as `cashBal`.
         """
         total_eq = 0.0
         usdt_avail = 0.0
@@ -488,6 +493,21 @@ class ExecutionAdapter:
                     total_eq = max(0.0, float(raw_eq))
                 except (TypeError, ValueError):
                     total_eq = 0.0
+
+            # Multi-Currency (acctLv=3) / Portfolio Margin (acctLv=4): top-level `adjEq` is non-empty!
+            raw_adj_eq = d0.get("adjEq")
+            cross_avail: Optional[float] = None
+            if raw_adj_eq not in (None, ""):
+                try:
+                    adj_eq_val = float(raw_adj_eq)
+                    raw_imr = d0.get("imr")
+                    imr_val = float(raw_imr) if raw_imr not in (None, "") else 0.0
+                    cross_avail = max(0.0, adj_eq_val - max(0.0, imr_val))
+                except (TypeError, ValueError):
+                    cross_avail = None
+
+            det_avail = 0.0
+            has_det_avail = False
             for det in d0.get("details", []) or []:
                 if not isinstance(det, dict) or det.get("ccy") != "USDT":
                     continue
@@ -495,8 +515,8 @@ class ExecutionAdapter:
                     raw_v = det.get(field_name)
                     if raw_v not in (None, ""):
                         try:
-                            usdt_avail = max(0.0, float(raw_v))
-                            has_usdt_avail = True
+                            det_avail = max(0.0, float(raw_v))
+                            has_det_avail = True
                             break
                         except (TypeError, ValueError):
                             continue
@@ -508,6 +528,13 @@ class ExecutionAdapter:
                         except (TypeError, ValueError):
                             pass
                 break
+
+            if cross_avail is not None:
+                usdt_avail = cross_avail
+                has_usdt_avail = True
+            elif has_det_avail:
+                usdt_avail = det_avail
+                has_usdt_avail = True
         return total_eq, usdt_avail, has_usdt_avail
 
     async def refresh_okx_account_balance(

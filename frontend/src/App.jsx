@@ -1101,7 +1101,6 @@ export default function App() {
   );
 
   const [quickManualLaunchingKey, setQuickManualLaunchingKey] = useState('');
-  const [showManualDirConsole, setShowManualDirConsole] = useState(false);
   const [togglingSymbolKey, setTogglingSymbolKey] = useState('');
   const [symbolPauseConfirmSym, setSymbolPauseConfirmSym] = useState('');
   const [batchPauseLoading, setBatchPauseLoading] = useState(false);
@@ -1151,7 +1150,7 @@ export default function App() {
         setTogglingSymbolKey('');
       }
     },
-    [authToken, currentUser, authHeaders, showToast]
+    [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode]
   );
 
   const handleBatchTogglePause = useCallback(
@@ -1195,7 +1194,7 @@ export default function App() {
         setBatchPauseLoading(false);
       }
     },
-    [authToken, currentUser, authHeaders, showToast]
+    [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode]
   );
 
   const handleQuickManualDirLaunch = useCallback(
@@ -1205,7 +1204,7 @@ export default function App() {
         setAuthModalOpen(true);
         return;
       }
-      if (!currentUser.can_use_live) {
+      if (snapshot.risk?.trading_mode === 'LIVE' && !currentUser.can_use_live) {
         showToast('实盘一键开仓需开通 VIP 会员', 'error');
         setActiveTab('membership');
         return;
@@ -1239,7 +1238,7 @@ export default function App() {
         setQuickManualLaunchingKey('');
       }
     },
-    [authToken, currentUser, authHeaders, showToast]
+    [authToken, currentUser, authHeaders, showToast, snapshot.risk?.trading_mode]
   );
 
   const openAuthModal = useCallback((mode = 'login') => {
@@ -3059,6 +3058,7 @@ export default function App() {
     () =>
       [
         { id: 'radar', label: '矩阵观察', shortLabel: '观察', icon: Radar, visible: true },
+        { id: 'manual_dir', label: '多空一键开仓', shortLabel: '一键多空', icon: Layers, visible: true },
         { id: 'watchlist', label: `策略参数矩阵 (${strategies.length})`, shortLabel: '策略', icon: Sliders, visible: true },
         { id: 'exchanges', label: '交易所与风控', shortLabel: '风控', icon: Shield, visible: Boolean(currentUser) },
         { id: 'analytics', label: '盈亏统计与诊断', shortLabel: '盈亏', icon: BarChart2, visible: true },
@@ -3081,7 +3081,9 @@ export default function App() {
   );
 
   const mobileBottomTabs = useMemo(() => {
-    const coreIds = currentUser ? ['radar', 'watchlist', 'analytics', 'exchanges'] : ['radar', 'watchlist', 'analytics', 'membership'];
+    const coreIds = currentUser
+      ? ['radar', 'manual_dir', 'watchlist', 'analytics']
+      : ['radar', 'manual_dir', 'watchlist', 'membership'];
     return coreIds.map((id) => navTabs.find((t) => t.id === id)).filter(Boolean);
   }, [navTabs, currentUser]);
 
@@ -5157,6 +5159,27 @@ export default function App() {
           </div>
         )}
 
+        {/* ==================== VIEW 1.5: TOP-LEVEL ONE-CLICK MANUAL DIRECTIONAL WORKBENCH ==================== */}
+        {activeTab === 'manual_dir' && (
+          <ManualDirectionalPanel
+            authFetch={authFetch}
+            currentUser={currentUser}
+            onSyncStrategiesAndSnapshot={(data) => {
+              if (Array.isArray(data?.strategies)) setStrategies(data.strategies);
+              if (data?.snapshot) setSnapshot(data.snapshot);
+            }}
+            showToast={showToast}
+            onOpenAuth={openAuthModal}
+            onStartTrading={handleStartTrading}
+            onClearKillSwitch={async () => {
+              if (snapshot.risk?.kill_switch_active) {
+                await handleKillSwitch();
+              }
+            }}
+            onRefreshBalance={handleRefreshBalance}
+          />
+        )}
+
         {/* ==================== VIEW 2: WATCHLIST & STRATEGY CONFIG (Screenshot 3 Split Master-Detail Style) ==================== */}
         {activeTab === 'watchlist' && (
           <div className="space-y-4 sm:space-y-5">
@@ -5169,18 +5192,6 @@ export default function App() {
                 </p>
               </div>
               <div className="flex items-center gap-1.5 text-xs overflow-x-auto no-scrollbar sm:flex-wrap w-full sm:w-auto pb-0.5 sm:pb-0">
-                <button
-                  type="button"
-                  onClick={() => setShowManualDirConsole((v) => !v)}
-                  className={`px-3 sm:px-3.5 py-1.5 rounded-full font-bold transition whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
-                    showManualDirConsole
-                      ? 'bg-indigo-600 text-white shadow-sm'
-                      : 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/25 border border-indigo-500/30'
-                  }`}
-                >
-                  <Activity className="w-3.5 h-3.5" strokeWidth={2} />
-                  <span>{showManualDirConsole ? '收起多空方向标的池' : '多空方向选择 · 一键开多/空'}</span>
-                </button>
                 {[
                   { id: 'ALL', label: '全部热门' },
                   { id: '标普500', label: '标普500 (S&P 500)' },
@@ -5200,23 +5211,6 @@ export default function App() {
                 ))}
               </div>
             </div>
-
-            {showManualDirConsole && (
-              <ManualDirectionalPanel
-                authFetch={authFetch}
-                currentUser={currentUser}
-                onSyncStrategiesAndSnapshot={(data) => {
-                  if (Array.isArray(data?.strategies)) setStrategies(data.strategies);
-                  if (data?.snapshot) setSnapshot(data.snapshot);
-                }}
-                showToast={showToast}
-                onSelectSymbol={(sym) => {
-                  setShowManualDirConsole(false);
-                  requestSelectSymbol(sym);
-                }}
-                onOpenAuth={openAuthModal}
-              />
-            )}
 
             {/* Batch Audit & One-Click Bulk Update Panel */}
             <div className="surface-card p-4 sm:p-5 space-y-3.5">
@@ -6617,7 +6611,7 @@ export default function App() {
                                   </span>
                                 </div>
                                 <div className="text-[11px] text-dim mt-1 leading-relaxed">
-                                  当前页面仅修改 <strong>{currentStrategy.symbol.replace(':USDT', '')}</strong> 这一单个标的的参数（需点击右上角「保存并生效」后才生效）。如需操作 <strong>OKX 前 100 标的池一键多币种同时开多/开空</strong> 且不改动本标的设置，请打开独立标的池工作台：
+                                  当前页面仅修改 <strong>{currentStrategy.symbol.replace(':USDT', '')}</strong> 这一单个标的的参数（需点击右上角「保存并生效」后才生效）。如需批量操作 <strong>OKX 前 100 标的池一键多币种同时开多/开空</strong>，请直接使用顶部导航栏的「多空一键开仓」工作台：
                                 </div>
                               </div>
                               <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -6647,21 +6641,24 @@ export default function App() {
                                   type="button"
                                   onClick={() => {
                                     if (hasUnsavedStrategyChanges && savedCurrentStrategy.strategy_type !== 'MANUAL_DIR_GRID') {
-                                      handleDiscardStrategyDraft();
+                                      setStrategyDraft(null);
+                                      setActiveTab('manual_dir');
+                                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                                    } else {
+                                      requestSwitchTab('manual_dir');
+                                      window.scrollTo({ top: 0, behavior: 'smooth' });
                                     }
-                                    setShowManualDirConsole(true);
-                                    window.scrollTo({ top: 0, behavior: 'smooth' });
                                   }}
                                   className="px-3.5 py-2 rounded-full text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm flex items-center gap-1.5 cursor-pointer"
                                 >
                                   <Layers className="w-3.5 h-3.5" />
-                                  <span>打开多标的池独立工作台 (不改本标的)</span>
+                                  <span>前往顶部「多空一键开仓」工作台</span>
                                 </button>
                               </div>
                             </div>
                             {hasUnsavedStrategyChanges && (
                               <div className="text-[11px] text-amber-700 dark:text-amber-300 font-medium">
-                                提示：如您只是想使用 OKX 前 100 标的池批量开多/开空，直接点击右侧蓝色「打开多标的池独立工作台 (不改本标的)」即可，系统会自动还原 {currentStrategy.symbol.replace(':USDT', '')} 的原策略，不会修改它的任何配置。
+                                提示：日常使用 OKX 前 100 标的池一键开多/开空，直接点顶部导航栏「多空一键开仓」即可一屏完成；点击右侧蓝色按钮会自动还原 {currentStrategy.symbol.replace(':USDT', '')} 原配置并直达该页。
                               </div>
                             )}
                           </div>

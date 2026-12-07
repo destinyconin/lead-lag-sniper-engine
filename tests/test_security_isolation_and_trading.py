@@ -9400,6 +9400,123 @@ def test_manual_dir_template_sync_paused_takeover_side_mode_and_watchlist_pause_
     asyncio.run(_run())
 
 
+def test_okx_multi_currency_margin_parsing_and_launch_error_surfacing():
+    """
+    Regression test for live one-click manual launch failure on OKX Multi-Currency Margin (acctLv=3):
+    1) `_parse_okx_usdt_balance` uses top-level `max(0.0, adjEq - imr)` when `adjEq` is non-empty
+       (Multi-Currency / Portfolio Margin), even when `details[USDT].availEq == "0"` due to BTC/ETH collateral.
+    2) Single-Currency Margin (`adjEq == ""`) preserves exact zero `availEq == "0"` without falling back to `cashBal`.
+    3) `launch_manual_directional` returns `ok=False` and surfaces the exact underlying `_last_grid_entry_error`
+       when all synchronous entries fail instead of returning a generic `ok=True` message.
+    """
+    from backend.executor import ExecutionAdapter, OrderResult
+    from backend.sniper_engine import BidirectionalSniperEngine
+    from backend.models import ManualDirLaunchRequest
+
+    # 1) Multi-Currency Margin (acctLv=3): BTC collateral + negative USDT -> adjEq - imr = 185.86 USD
+    mc_payload = [
+        {
+            "totalEq": "280.47",
+            "adjEq": "260.03",
+            "imr": "74.17",
+            "details": [
+                {"ccy": "BTC", "eq": "0.0218", "eqUsd": "1022.18", "availEq": "0.0218"},
+                {"ccy": "USDT", "eq": "-742.36", "availEq": "0", "availBal": "0", "cashBal": "-742.36"},
+            ],
+        }
+    ]
+    total_eq, avail_usd, known = ExecutionAdapter._parse_okx_usdt_balance(mc_payload)
+    assert abs(total_eq - 280.47) < 1e-6
+    assert abs(avail_usd - 185.86) < 1e-4
+    assert known is True
+
+    # 2) Multi-Currency Margin 100% utilized (imr > adjEq) -> clamps to 0.0
+    mc_full = [{"totalEq": "120.0", "adjEq": "100.0", "imr": "120.0", "details": [{"ccy": "USDT", "availEq": "0"}]}]
+    _, avail_full, known_full = ExecutionAdapter._parse_okx_usdt_balance(mc_full)
+    assert avail_full == 0.0
+    assert known_full is True
+
+    # 3) Single-Currency Margin (acctLv=2, adjEq == "") with frozen 0 availEq MUST NOT read cashBal
+    sc_zero = [
+        {
+            "totalEq": "200.0",
+            "adjEq": "",
+            "imr": "",
+            "details": [{"ccy": "USDT", "availEq": "0", "availBal": "0", "cashBal": "200.0"}],
+        }
+    ]
+    t_sc0, a_sc0, k_sc0 = ExecutionAdapter._parse_okx_usdt_balance(sc_zero)
+    assert abs(t_sc0 - 200.0) < 1e-6
+    assert a_sc0 == 0.0
+    assert k_sc0 is True
+
+    # 4) Single-Currency Margin (acctLv=2) normal positive availEq
+    sc_ok = [
+        {
+            "totalEq": "150.0",
+            "adjEq": "",
+            "imr": "",
+            "details": [{"ccy": "USDT", "availEq": "123.45", "availBal": "120.0", "cashBal": "150.0"}],
+        }
+    ]
+    t_sc1, a_sc1, k_sc1 = ExecutionAdapter._parse_okx_usdt_balance(sc_ok)
+    assert abs(t_sc1 - 150.0) < 1e-6
+    assert abs(a_sc1 - 123.45) < 1e-6
+    assert k_sc1 is True
+
+    # 5) launch_manual_directional surfaces exact failure reason & ok=False when all synchronous entries fail
+    async def _run_fail_surface():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = AsyncDatabaseManager(db_path=os.path.join(tmpdir, "manual_fail.db"))
+            adb.init_sync()
+            adb.ensure_user_workspace_sync(702)
+            eng = BidirectionalSniperEngine(adb, user_id=702)
+            eng.risk_config = GlobalRiskConfig(trading_mode="SHADOW", feed_source="REAL_WS", max_exposure_usdt=2000.0)
+            eng.trading_active_by_mode["SHADOW"] = True
+            eng.manual_dir_pool = ["SOL/USDT:USDT", "ETH/USDT:USDT"]
+            for sym, px in (("SOL/USDT:USDT", 85.0), ("ETH/USDT:USDT", 2100.0)):
+                eng.add_or_update_symbol(
+                    SymbolStrategy(symbol=sym, strategy_type="MANUAL_DIR_GRID", is_running=True, order_usdt=20.0, leverage=5)
+                )
+                eng.math_states[sym].on_follower_tick(px - 0.05, px + 0.05, 50.0, 50.0)
+
+            specific_err = "OKX 实盘报单未成 (51008): 账户保证金不足"
+            with patch.object(
+                eng.executor,
+                "place_entry_ioc",
+                new=AsyncMock(
+                    return_value=OrderResult(
+                        order_id="miss-1",
+                        status="MISSED",
+                        filled_qty=0.0,
+                        avg_price=0.0,
+                        latency_ms=12.0,
+                        is_maker=False,
+                        raw_msg=specific_err,
+                    )
+                ),
+            ):
+                res = await eng.launch_manual_directional(
+                    ManualDirLaunchRequest(
+                        side="LONG",
+                        symbols=["SOL/USDT:USDT", "ETH/USDT:USDT"],
+                        sync_template=False,
+                        dry_run=False,
+                    )
+                )
+            assert res["ok"] is False
+            assert res["filled_count"] == 0
+            assert res["failed_count"] == 2
+            assert specific_err in res["error"]
+            assert specific_err in res["message"]
+            assert len(res["results"]) == 2
+            assert all(r["status"] == "FAILED" and specific_err in r["message"] for r in res["results"])
+            await eng.executor.aclose()
+
+    asyncio.run(_run_fail_surface())
+
+
+
 
 
 

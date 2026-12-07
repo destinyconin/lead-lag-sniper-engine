@@ -228,6 +228,7 @@ class BidirectionalSniperEngine:
         }
         self._last_live_cred_warn_mono: float = 0.0
         self._grid_block_log_ts: Dict[str, float] = {}
+        self._last_grid_entry_error: Dict[str, str] = {}
         self._finalized_grid_order_ids: deque[str] = deque(maxlen=2000)
         self._flat_reconcile_inflight: set[str] = set()
         self._flat_reconcile_retry_until: Dict[str, float] = {}
@@ -4522,10 +4523,11 @@ class BidirectionalSniperEngine:
 
                 if not tracker._has_active_slots() and getattr(tracker.strategy, "cycle_phase", "") == "LAUNCHING":
                     tracker.pause_to_standby(outcome="LAUNCH_FAILED", current_mid=mid_now, cfg=cfg)
+                exact_err = str(self._last_grid_entry_error.pop(sym, "") or "").strip()
                 return {
                     "symbol": sym,
                     "status": "FAILED",
-                    "message": "首单未成交或触发风控/保证金拦截，已退回暂停待命",
+                    "message": exact_err or "首单未成交或触发风控/保证金拦截，已退回暂停待命",
                 }
 
         # For <= 15 symbols, await exact fills inline; for larger waves (up to 100+), run tracked background wave
@@ -4551,14 +4553,22 @@ class BidirectionalSniperEngine:
                 "results": list(res_list),
             }
             self._save_open_strategy_state()
+            first_fail_reason = next(
+                (str(r.get("message") or "") for r in res_list if r.get("status") == "FAILED" and r.get("message")),
+                "",
+            )
             msg = f"一键{side_cn}完成：成功建仓 {filled_cnt}/{len(prepared_items)} 个" + (
                 f"，失败/拦截 {failed_cnt} 个" if failed_cnt > 0 else ""
             ) + (f"，待对账 {uncertain_cnt} 个" if uncertain_cnt > 0 else "") + (
                 f"，跳过 {len(skipped) + skipped_exec} 个" if (len(skipped) + skipped_exec) > 0 else ""
             )
+            if filled_cnt == 0 and failed_cnt > 0 and first_fail_reason:
+                msg = f"一键{side_cn}未成功（0/{len(prepared_items)} 成交）：{first_fail_reason}"
+            all_failed = filled_cnt == 0 and uncertain_cnt == 0 and failed_cnt > 0
             return {
                 **preview_payload,
-                "ok": True,
+                "ok": not all_failed,
+                "error": msg if all_failed else "",
                 "async_batch": False,
                 "batch_id": batch_id,
                 "filled_count": filled_cnt,
@@ -5735,6 +5745,7 @@ class BidirectionalSniperEngine:
                 if not lv_pre or lv_pre.get("status") != "ENTERING":
                     return
                 if not self.is_owner_vip_valid_realtime():
+                    self._last_grid_entry_error[sym] = "VIP 会员未开通或已到期"
                     tracker.mark_entry_missed(slot_id, backoff_ms=60_000.0)
                     await self.enforce_vip_expired_stop()
                     return
@@ -5747,6 +5758,19 @@ class BidirectionalSniperEngine:
                         cfg, extra_order_usdt=slot_order_usdt, exclude_slot=(sym, slot_id)
                     )
                 ):
+                    if self.risk_config.kill_switch_active:
+                        blk_msg = "全局紧急熔断 (Kill Switch) 已开启"
+                    elif not self.trading_active_by_mode.get(exec_mode, False):
+                        blk_msg = "策略总开关未启动"
+                    elif not cfg.is_running:
+                        blk_msg = "合约已暂停运行"
+                    elif self.stats["daily_net_pnl"] <= -abs(self.risk_config.max_daily_loss_usdt):
+                        blk_msg = f"触发单日最大亏损上限 ({self.risk_config.max_daily_loss_usdt:g}U)"
+                    elif self.executor.effective_rtt_ms() > self.risk_config.latency_circuit_breaker_ms:
+                        blk_msg = f"实盘 RTT 延迟({self.executor.effective_rtt_ms():.0f}ms)超过熔断阈值({self.risk_config.latency_circuit_breaker_ms:g}ms)"
+                    else:
+                        blk_msg = f"全局风控拦截（总敞口上限 {self.risk_config.max_exposure_usdt:g}U 或连亏冷却）"
+                    self._last_grid_entry_error[sym] = blk_msg
                     tracker.mark_entry_missed(slot_id, backoff_ms=3000.0)
                     return
 
@@ -5828,6 +5852,7 @@ class BidirectionalSniperEngine:
                         )
 
                 if entry_res.filled_qty <= 0 or entry_res.status == "MISSED":
+                    self._last_grid_entry_error[sym] = raw_reason or "IOC 限价未成交（盘口价格波动超出滑点容忍）"
                     if is_structural_block:
                         # Back off 60s on impossible size/margin blocks so we don't spam SQLite or logs every 1.2s
                         tracker.mark_entry_missed(slot_id, backoff_ms=60_000.0)
