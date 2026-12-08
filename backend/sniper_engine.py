@@ -4570,6 +4570,7 @@ class BidirectionalSniperEngine:
         est_full_grid_notional = 0.0
         snapped_count = 0
         takeover_count = 0
+        osc_under_min_notes: List[str] = []
 
         for sym in target_syms:
             spec = get_okx_instrument_spec(sym)
@@ -4722,6 +4723,14 @@ class BidirectionalSniperEngine:
             if will_takeover_paused:
                 takeover_count += 1
 
+            active_s_ratios = [float(r) for r in s_ratios if float(r) > 1e-6]
+            if use_live and min_notional > 0 and active_s_ratios:
+                thinnest_s_usdt = eff_order * min(active_s_ratios)
+                if min_notional > thinnest_s_usdt * 1.35:
+                    osc_under_min_notes.append(
+                        f"{sym.split('/')[0]}(S档{thinnest_s_usdt:.1f}U<最小{min_notional:.1f}U)"
+                    )
+
             base_margin = base_notional / eff_lev
             full_grid_mult = sum(l_ratios) + sum(s_ratios) + max(0.0, eff_c_pct / 100.0)
             est_base_notional += base_notional
@@ -4769,6 +4778,13 @@ class BidirectionalSniperEngine:
             warnings.append("未能读取到大于 0 的 OKX 可用 USDT 保证金，请先点击刷新余额确认账户可用资金")
         if snapped_count > 0:
             warnings.append(f"已自动按 OKX 最小开仓额向上补齐 {snapped_count} 个高价合约的单格金额")
+        if osc_under_min_notes:
+            sample_txt = "、".join(osc_under_min_notes[:6]) + (
+                f" 等 {len(osc_under_min_notes)} 个" if len(osc_under_min_notes) > 6 else ""
+            )
+            warnings.append(
+                f"逆向震荡档金额低于 OKX 最小开仓额：{sample_txt}（价格逆向波动时 S1~S{tpl['grid_levels']} 将无法低吸/补仓拉均价，建议调高单格金额或提高逆向 S 档权重）"
+            )
         if takeover_count > 0:
             warnings.append(f"包含 {takeover_count} 个原已暂停且空仓的其他策略标的，确认建仓时将自动切换为【多空方向选择】并应用下方策略参数")
 
@@ -6294,6 +6310,9 @@ class BidirectionalSniperEngine:
                         blk_msg = f"全局风控拦截（总敞口上限 {self.risk_config.max_exposure_usdt:g}U 或连亏冷却）"
                     self._last_grid_entry_error[sym] = blk_msg
                     tracker.mark_entry_missed(slot_id, backoff_ms=3000.0)
+                    mode_stats["total_signals"] = max(0, int(mode_stats.get("total_signals", 0)) - 1)
+                    st_blk = _get_or_init_symbol_stat(mode_stats, sym)
+                    st_blk["signals"] = max(0, int(st_blk.get("signals", 0)) - 1)
                     return
 
                 entry_mode = str(slot_info.get("entry_mode") or "IOC").upper()
@@ -6424,22 +6443,26 @@ class BidirectionalSniperEngine:
                 if entry_res.filled_qty <= 0 or entry_res.status == "MISSED":
                     self._last_grid_entry_error[sym] = raw_reason or "IOC 限价未成交（盘口价格波动超出滑点容忍）"
                     if is_structural_block:
-                        # Back off 60s on impossible size/margin blocks so we don't spam SQLite or logs every 1.2s
-                        tracker.mark_entry_missed(slot_id, backoff_ms=60_000.0)
+                        # Local pre-flight size/margin block (zero order sent to exchange!):
+                        # back off 120s and NEVER pollute `ioc_missed_count` / `total_signals` as fake "撤单"!
+                        tracker.mark_entry_missed(slot_id, backoff_ms=120_000.0)
                         if cfg.strategy_type == "MANUAL_DIR_GRID" and getattr(tracker.strategy, "cycle_phase", "") == "LAUNCHING":
                             tracker.pause_to_standby(outcome="LAUNCH_ABORTED", cfg=cfg)
                             self._sync_manual_dir_paused_state(cfg, tracker)
+                        mode_stats["total_signals"] = max(0, int(mode_stats.get("total_signals", 0)) - 1)
+                        st_sb = _get_or_init_symbol_stat(mode_stats, sym)
+                        st_sb["signals"] = max(0, int(st_sb.get("signals", 0)) - 1)
                         now_m = mono_ms()
                         if now_m - self._grid_block_log_ts.get(sym, 0.0) >= 300_000.0:
                             self._grid_block_log_ts[sym] = now_m
                             self.append_log(
                                 "WARN",
                                 sym,
-                                f"[网格下单受限] {sym} [{slot_id}] {raw_reason}（已自动降频，调高每格下单额或补充保证金后恢复）",
+                                f"[网格下单受限] {sym} [{slot_id}] {raw_reason}（已自动降频，调高每格下单额或调大该档权重/补充保证金后恢复）",
                                 mode=exec_mode,
                             )
-                    else:
-                        tracker.mark_entry_missed(slot_id, backoff_ms=1200.0)
+                        return
+                    tracker.mark_entry_missed(slot_id, backoff_ms=1200.0)
                     mode_stats["ioc_missed_count"] += 1
                     _get_or_init_symbol_stat(mode_stats, sym)["missed"] += 1
                     return

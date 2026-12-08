@@ -10022,6 +10022,126 @@ def test_manual_dir_standby_is_running_sync_exit_summary_and_last_launched_persi
     asyncio.run(_run())
 
 
+def test_structural_block_does_not_inflate_ioc_missed_and_warns_thin_osc_layer():
+    """
+    Regression test for the HYPE `224成 / 2661撤` incident:
+    1) Local pre-flight structural blocks (`is_structural_block`, e.g. 4.0U S1-S5 < 6.2U OKX min notional)
+       MUST NOT increment `ioc_missed_count` / `symbol_stats['missed']` and MUST roll back the
+       premature `total_signals` increment (zero fake '撤单' pollution!).
+    2) Real non-structural exchange IOC misses DO still increment `ioc_missed_count`.
+    3) `launch_manual_directional(dry_run=True)` warns upfront when `S1..S5` oscillation notional
+       falls below `OKX min_notional / 1.35`.
+    """
+    from backend.executor import OrderResult
+    from backend.models import ManualDirLaunchRequest
+    from backend.sniper_engine import BidirectionalSniperEngine, _get_or_init_symbol_stat
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = AsyncDatabaseManager(db_path=os.path.join(tmpdir, "struct_block_stats.db"))
+            adb.init_sync()
+            adb.ensure_user_workspace_sync(712)
+            eng = BidirectionalSniperEngine(adb, user_id=712)
+            eng.risk_config = GlobalRiskConfig(trading_mode="LIVE", feed_source="REAL_WS", max_exposure_usdt=5000.0)
+            eng.trading_active_by_mode["LIVE"] = True
+            eng._owner_is_admin = True
+            eng.exchanges["okx"] = {
+                "exchange_id": "okx",
+                "display_name": "OKX Swap",
+                "role": "follower",
+                "is_active": True,
+                "auth_status": "VERIFIED",
+                "api_key": "k",
+                "api_secret": "s",
+                "passphrase": "p",
+                "taker_fee": 0.0005,
+                "maker_fee": 0.0002,
+            }
+            eng.executor._usdt_avail_by_key["k"] = 500.0
+
+            hype_cfg = SymbolStrategy(
+                symbol="HYPE/USDT:USDT",
+                strategy_type="MANUAL_DIR_GRID",
+                is_running=True,
+                order_usdt=10.0,
+                leverage=5,
+                rev_l_pcts="100,100,100,100,0",
+                rev_s_pcts="40,40,40,40,40",
+            )
+            eng._register_symbol_internal(hype_cfg)
+            eng.gateway.real_follower_bbo["HYPE/USDT:USDT"] = (62.0, 62.02, 100.0, 100.0)
+            trk = eng.grid_trackers["HYPE/USDT:USDT"]
+            trk.sync_config(hype_cfg, current_mid=62.01)
+
+            # 1) Pre-flight structural block (min notional 6.2U > 4.0U * 1.35) -> 0 missed, 0 signal leak!
+            trk.levels["Q"]["status"] = "ENTERING"
+            eng.stats_by_mode["LIVE"]["total_signals"] += 1
+            _get_or_init_symbol_stat(eng.stats_by_mode["LIVE"], "HYPE/USDT:USDT")["signals"] += 1
+            slot_item = {**trk.levels["Q"], "order_usdt": 4.0, "reservation_price": 62.02, "trigger_exec_price": 62.01, "entry_mode": "IOC"}
+            with patch.object(
+                eng.executor,
+                "place_entry_ioc",
+                new=AsyncMock(
+                    return_value=OrderResult(
+                        order_id="blk-1",
+                        status="MISSED",
+                        filled_qty=0.0,
+                        avg_price=0.0,
+                        latency_ms=0.5,
+                        is_maker=False,
+                        raw_msg="OKX 实盘下单元数据校验拦截: 单笔金额 4.00U 小于 OKX 最小开仓额 6.20U",
+                    )
+                ),
+            ):
+                await eng._run_grid_entry(hype_cfg, trk, slot_item, "LIVE")
+            assert eng.stats_by_mode["LIVE"]["ioc_missed_count"] == 0
+            assert eng.stats_by_mode["LIVE"]["total_signals"] == 0
+            assert _get_or_init_symbol_stat(eng.stats_by_mode["LIVE"], "HYPE/USDT:USDT")["missed"] == 0
+            assert _get_or_init_symbol_stat(eng.stats_by_mode["LIVE"], "HYPE/USDT:USDT")["signals"] == 0
+
+            # 2) True non-structural exchange IOC miss -> DOES increment ioc_missed_count to 1
+            trk.levels["Q"]["status"] = "ENTERING"
+            eng.stats_by_mode["LIVE"]["total_signals"] += 1
+            _get_or_init_symbol_stat(eng.stats_by_mode["LIVE"], "HYPE/USDT:USDT")["signals"] += 1
+            with patch.object(
+                eng.executor,
+                "place_entry_ioc",
+                new=AsyncMock(
+                    return_value=OrderResult(
+                        order_id="real-miss-1",
+                        status="MISSED",
+                        filled_qty=0.0,
+                        avg_price=0.0,
+                        latency_ms=42.0,
+                        is_maker=False,
+                        raw_msg="IOC 未成交撤单",
+                    )
+                ),
+            ):
+                await eng._run_grid_entry(hype_cfg, trk, slot_item, "LIVE")
+            assert eng.stats_by_mode["LIVE"]["ioc_missed_count"] == 1
+            assert _get_or_init_symbol_stat(eng.stats_by_mode["LIVE"], "HYPE/USDT:USDT")["missed"] == 1
+
+            # 3) Dry-run launch warns when S1..S5 (4.0U) < OKX min_notional (6.20U) / 1.35
+            fake_spec = {"instId": "HYPE-USDT-SWAP", "ctVal": 1.0, "minSz": 0.1, "lotSz": 0.1, "tickSz": 0.001}
+            with patch("backend.sniper_engine.get_okx_instrument_spec", return_value=fake_spec):
+                prev = await eng.launch_manual_directional(
+                    ManualDirLaunchRequest(
+                        side="LONG",
+                        symbols=["HYPE/USDT:USDT"],
+                        template={"order_usdt": 10.0, "leverage": 5, "rev_s_pcts": "40,40,40,40,40"},
+                        dry_run=True,
+                    )
+                )
+            assert prev["ok"] is True
+            assert any("逆向震荡档金额低于 OKX 最小开仓额" in w and "HYPE" in w for w in prev["warnings"])
+
+            await eng.executor.aclose()
+
+    asyncio.run(_run())
+
+
+
 
 
 

@@ -725,6 +725,11 @@ export default function ManualDirectionalPanel({
   const tplN = Math.max(1, Math.min(20, Math.round(Number(templateDraft.grid_levels ?? 5) || 5)));
   const tplLPcts = parsePctArray(templateDraft.rev_l_pcts, tplN, DEFAULT_L_PCT_LIST, 1);
   const tplSPcts = parsePctArray(templateDraft.rev_s_pcts, tplN, DEFAULT_S_PCT_LIST, 0);
+  const minActiveOscUsdt = useMemo(() => {
+    const pos = tplSPcts.filter((v) => Number(v) > 0);
+    if (!pos.length) return 0;
+    return (Math.max(1, Number(templateDraft.order_usdt || 10)) * Math.min(...pos)) / 100;
+  }, [tplSPcts, templateDraft.order_usdt]);
   const rawTrig = Number(templateDraft.rev_trail_start_level ?? 2);
   const effTrig = rawTrig <= 0 || rawTrig > tplN ? tplN : Math.round(rawTrig);
   const effMaxMode = effTrig >= tplN ? 'TRAIL_ONLY' : templateDraft.rev_max_level_mode || 'CAP_TP';
@@ -1239,6 +1244,9 @@ export default function ManualDirectionalPanel({
                 const cm = CATEGORY_META[item.category] || CATEGORY_META.CRYPTO;
                 const isRunning = item.status === 'RUNNING_LONG' || item.status === 'RUNNING_SHORT';
                 const isPendingLimit = item.status === 'PENDING_LONG' || item.status === 'PENDING_SHORT';
+                const oscTooSmall =
+                  minActiveOscUsdt > 0 &&
+                  Number(item.min_notional_usdt || 0) > minActiveOscUsdt * 1.35;
                 return (
                   <div
                     key={item.symbol}
@@ -1261,6 +1269,14 @@ export default function ManualDirectionalPanel({
                           <span className="font-mono font-bold text-main text-xs">{item.base}</span>
                           <span className={`px-1 rounded text-[9px] font-bold ${cm.cls}`}>{cm.label}</span>
                           {renderStatusPill(item)}
+                          {oscTooSmall && (
+                            <span
+                              className="px-1 py-0.5 rounded text-[9px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                              title={`逆向 S 档(${minActiveOscUsdt.toFixed(1)}U)低于 OKX 最小开仓额(${item.min_notional_usdt}U)，逆向波动时 S1~S${tplN} 无法低吸补仓，建议提高单格金额或 S 档权重`}
+                            >
+                              S档&lt;最小额
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-1.5 text-[10px] text-dim mt-0.5 truncate">
                           <span className="truncate">{item.name}</span>
